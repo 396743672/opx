@@ -19,7 +19,7 @@
 - 不扫描任意端口或任意 URL，不把接口探测扩展为安全风险。
 - 不承诺业务代码一定保存事务数据；优雅关闭只保证进入 JVM/Spring 的关闭流程，业务保存逻辑仍由应用负责。
 - 不为所有未知 JAR 强行追加 Spring Boot 参数。
-- 本次不新增保存明文 Actuator 认证密码的配置；需要认证的接口只作为不可用通道，继续走后备流程。
+- 不把 Actuator 认证密码保存到 apps.json、普通配置文件、JVM 参数、启动命令行或日志；认证失败仍必须继续走后备停止流程。
 
 ## 现状和约束
 
@@ -64,7 +64,25 @@ POST http://127.0.0.1:<app.port>/actuator/shutdown
 
 Actuator 请求只负责发起关闭；`server.shutdown=graceful` 负责 Spring WebServer 在 ApplicationContext 关闭时停止新请求并等待在途请求。二者不是互相替代的两个关闭动作。
 
-### 3. 等待和后备顺序
+### 3. Actuator 地址与认证配置
+
+应用配置增加以下字段：
+
+- `actuator_url`：可选的完整 POST 停止地址；为空时按已记录端口生成 `http://127.0.0.1:<port>/actuator/shutdown`。
+- `actuator_username`：可选的 HTTP Basic 用户名。
+- Actuator 密码：只保存到当前用户的系统凭据存储；Windows 使用 Credential Manager，macOS 使用 Keychain，Linux 使用 Secret Service/keyring。应用列表只返回“密码已保存”的布尔状态，不返回密码。
+
+安全边界：
+
+- 只允许 `127.0.0.1`、`localhost`、`::1` 回环地址；禁止把 OPX 配置成远程停止器。
+- HTTP 客户端关闭环境代理、禁止自动跟随重定向，连接/请求使用短超时。
+- 未配置用户名时先尝试无认证；配置了用户名和密码时使用 HTTP Basic。
+- `401/403`、404、连接失败、超时和其他非 2xx 响应均不阻断后备停止；日志只记录状态和原因，不记录密码。
+- 本机单用户且应用只监听回环地址时，Actuator 认证默认可以不启用；多用户机器或应用对外监听时建议配置认证。
+
+`actuator_url` 只负责发起关闭，不能替代 PID 退出确认；成功响应后仍必须等待真实目标进程退出。
+
+### 4. 等待和后备顺序
 
 所有停止请求严格串行，前一层触发后先等待真实进程退出：
 
@@ -79,7 +97,7 @@ Actuator（一次）
 
 等待使用 `stop_timeout_secs`，范围限制为 1–600 秒。Actuator 已接受后，不马上并发发送 Attach/SIGTERM；否则会打断应用正在执行的关闭流程。
 
-### 4. 平台通道
+### 5. 平台通道
 
 - Windows：
   - 绑定 JDK 时使用该 JDK；绑定 JRE 时按现有规则选择已安装 JDK，优先同主版本。
@@ -94,7 +112,7 @@ Actuator（一次）
   - 只有确认进程已经退出才注销进程注册表并更新为 `Stopped`。
   - 强杀失败或进程仍存活时返回错误，保留 `Stopping`/`Error` 状态和 PID，禁止伪造成功。
 
-### 5. 结果模型和界面
+### 6. 结果模型和界面
 
 继续区分“停止成功”和“是否优雅”：
 

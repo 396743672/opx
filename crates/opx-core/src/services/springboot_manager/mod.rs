@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::models::springboot::{AppGroup, AppStatus, CreateAppParams, SpringBootApp, SpringBootStore, UpdateAppParams};
 use crate::utils::paths;
+use crate::services::springboot_credentials;
 
 pub struct SpringBootManager {
     store: RwLock<SpringBootStore>,
@@ -56,6 +57,7 @@ impl SpringBootManager {
         drop(store);
         for app in &mut apps {
             Self::resolve_app_paths(app);
+            app.actuator_password_set = springboot_credentials::has_password(&app.id);
         }
         apps
     }
@@ -71,6 +73,7 @@ impl SpringBootManager {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("未找到应用: {}", id))?;
         Self::resolve_app_paths(&mut app);
+        app.actuator_password_set = springboot_credentials::has_password(&app.id);
         Ok(app)
     }
 
@@ -127,6 +130,11 @@ impl SpringBootManager {
         let port = params.port.or_else(|| read_port_from_jar(
             &paths::data_dir().join(&jar_path).to_string_lossy().to_string()
         ));
+        if params.actuator_password.as_deref().is_some_and(|password| !password.is_empty())
+            && params.actuator_username.trim().is_empty()
+        {
+            anyhow::bail!("配置 Actuator 密码时必须同时填写用户名");
+        }
         let app = SpringBootApp {
             id: Uuid::new_v4().to_string(),
             name: params.name,
@@ -152,8 +160,19 @@ impl SpringBootManager {
             jdk_type: params.jdk_type,
             stop_timeout_secs: params.stop_timeout_secs,
             local_ip: params.local_ip,
+            actuator_url: params.actuator_url,
+            actuator_username: params.actuator_username,
+            actuator_password_set: false,
         };
-        let app_clone = app.clone();
+        if let Some(password) = params.actuator_password.as_deref() {
+            if password.is_empty() {
+                springboot_credentials::clear_password(&app.id).map_err(|e| anyhow::anyhow!(e))?;
+            } else {
+                springboot_credentials::set_password(&app.id, password).map_err(|e| anyhow::anyhow!(e))?;
+            }
+        }
+        let mut app_clone = app.clone();
+        app_clone.actuator_password_set = springboot_credentials::has_password(&app.id);
         {
             let mut store = self.store.write().unwrap();
             store.applications.push(app);
@@ -163,13 +182,38 @@ impl SpringBootManager {
     }
 
     pub fn update_app(&self, id: &str, params: UpdateAppParams) -> Result<SpringBootApp> {
+        // 先在候选副本上修改，凭据库或 apps.json 写入失败时不污染内存中的配置。
         let mut store = self.store.write().unwrap();
-        let app = store.applications.iter_mut()
+        let mut candidate = store.clone();
+        let app = candidate
+            .applications
+            .iter_mut()
             .find(|a| a.id == id)
             .ok_or_else(|| anyhow::anyhow!("未找到应用: {}", id))?;
         if matches!(app.status, AppStatus::Running | AppStatus::Starting) {
             anyhow::bail!("运行中的应用不可修改配置");
         }
+
+        let password_change = match params.actuator_password {
+            Some(password) => Some(password),
+            None if params
+                .actuator_username
+                .as_deref()
+                .is_some_and(|username| username.trim().is_empty()) => Some(String::new()),
+            None => None,
+        };
+        let effective_username = params
+            .actuator_username
+            .as_deref()
+            .unwrap_or(app.actuator_username.as_str());
+        if password_change
+            .as_deref()
+            .is_some_and(|password| !password.is_empty())
+            && effective_username.trim().is_empty()
+        {
+            anyhow::bail!("配置 Actuator 密码时必须同时填写用户名");
+        }
+
         if let Some(v) = params.name { app.name = v; }
         if let Some(v) = params.jdk_installed_id { app.jdk_installed_id = v; }
         if let Some(v) = params.jvm_opts { app.jvm_opts = v; }
@@ -186,12 +230,28 @@ impl SpringBootManager {
         if let Some(v) = params.startup_order { app.startup_order = v; }
         if let Some(v) = params.auto_restart { app.auto_restart = v; }
         if let Some(v) = params.group { app.group = v; }
-		if let Some(v) = params.jdk_type { app.jdk_type = v; }
+        if let Some(v) = params.jdk_type { app.jdk_type = v; }
         if let Some(v) = params.stop_timeout_secs { app.stop_timeout_secs = v.clamp(1, 600); }
         if let Some(v) = params.local_ip { app.local_ip = v; }
+        if let Some(v) = params.actuator_url { app.actuator_url = v; }
+        if let Some(v) = params.actuator_username { app.actuator_username = v; }
+
+        let app_id = app.id.clone();
         let cloned = app.clone();
-        Self::save_store(&store)?;
-        Ok(cloned)
+        if let Some(password) = password_change {
+            if password.is_empty() {
+                springboot_credentials::clear_password(&app_id).map_err(|e| anyhow::anyhow!(e))?;
+            } else {
+                springboot_credentials::set_password(&app_id, &password)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+            }
+        }
+        Self::save_store(&candidate)?;
+        *store = candidate;
+
+        let mut result = cloned;
+        result.actuator_password_set = springboot_credentials::has_password(&app_id);
+        Ok(result)
     }
 
     pub fn delete_app(&self, id: &str) -> Result<()> {
@@ -203,6 +263,8 @@ impl SpringBootManager {
             anyhow::bail!("运行中的应用不可删除");
         }
         let app_name = app.name.clone();
+        let app_id = app.id.clone();
+        springboot_credentials::clear_password(&app_id).map_err(|e| anyhow::anyhow!(e))?;
         store.applications.remove(pos);
         // ponytail: 删除应用目录（jar/logs/config等）
         let app_dir = paths::data_dir().join("springboot").join(&app_name);

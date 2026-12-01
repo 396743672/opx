@@ -61,6 +61,15 @@ pub struct SpringBootApp {
     /// 显式填写则强制该应用使用此 IP（经 Spring Cloud InetUtils 参数）。
     #[serde(default)]
     pub local_ip: String,
+    /// Actuator 停机地址；为空时按应用端口使用本机 /actuator/shutdown。
+    #[serde(default)]
+    pub actuator_url: String,
+    /// Actuator HTTP Basic 用户名；密码只存系统凭据库。
+    #[serde(default)]
+    pub actuator_username: String,
+    /// 仅用于前端显示是否已保存密码，不序列化到 apps.json。
+    #[serde(default, skip_deserializing)]
+    pub actuator_password_set: bool,
 }
 
 /// 从 JAR 读出的元信息（供表单展示，不落库）。
@@ -186,6 +195,15 @@ pub struct CreateAppParams {
     /// 本机 IP（留空则启动自动探测真实网卡，剔除虚拟网卡）
     #[serde(default)]
     pub local_ip: String,
+    /// Actuator 停机地址；为空时按应用端口使用本机 /actuator/shutdown。
+    #[serde(default)]
+    pub actuator_url: String,
+    /// Actuator HTTP Basic 用户名；密码只写入系统凭据库。
+    #[serde(default)]
+    pub actuator_username: String,
+    /// 新建时可选的 Actuator 密码；不会写入 apps.json 或启动参数。
+    #[serde(default)]
+    pub actuator_password: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -207,6 +225,13 @@ pub struct UpdateAppParams {
     pub stop_timeout_secs: Option<u64>,
     /// 本机 IP（留空则启动自动探测真实网卡，剔除虚拟网卡）
     pub local_ip: Option<String>,
+    /// Actuator 停机地址；传空字符串可恢复默认地址。
+    pub actuator_url: Option<String>,
+    /// Actuator HTTP Basic 用户名。
+    pub actuator_username: Option<String>,
+    /// None 保留原密码，空字符串清除密码，非空字符串更新密码。
+    #[serde(default)]
+    pub actuator_password: Option<String>,
 }
 
 /// 某个 GC 在本机运行时上不可用的原因。

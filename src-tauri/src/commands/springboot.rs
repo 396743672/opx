@@ -788,6 +788,10 @@ pub async fn import_springboot_config(
                             jdk_type: Some(imported.jdk_type.clone()),
                             stop_timeout_secs: Some(imported.stop_timeout_secs),
                             local_ip: None,
+                            actuator_url: Some(imported.actuator_url.clone()),
+                            actuator_username: Some(imported.actuator_username.clone()),
+                            // 密码只存在系统凭据库，导出/导入不会覆盖本机已保存的密码。
+                            actuator_password: None,
                         },
                     )
                     .map_err(|e| e.to_string())
@@ -817,7 +821,11 @@ pub async fn import_springboot_config(
                         group: imported.group.clone(),
                         jdk_type: imported.jdk_type.clone(),
                         stop_timeout_secs: imported.stop_timeout_secs,
-                        local_ip: String::new(),
+                        local_ip: imported.local_ip.clone(),
+                        actuator_url: imported.actuator_url.clone(),
+                        actuator_username: imported.actuator_username.clone(),
+                        // 密码只存在系统凭据库，导出/导入不会复制明文密码。
+                        actuator_password: None,
                     })
                     .map_err(|e| e.to_string())
             };
