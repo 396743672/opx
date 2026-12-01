@@ -145,6 +145,30 @@ pub async fn list_installed_software(
     Ok(list)
 }
 
+/// 扫描当前便携目录中的软件、配置和 Java 可用性，不修改文件。
+#[tauri::command]
+pub async fn scan_installation_repair(
+    manager: State<'_, Arc<SoftwareManager>>,
+) -> Result<opx_core::services::software_manager::repair::InstallationRepairReport, String> {
+    let manager = manager.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        manager.scan_installation_repair().map_err(|e| format!("{e:#}"))
+    }).await.map_err(|e| format!("安装检查任务失败：{e}"))?
+}
+
+/// 仅应用用户在扫描报告中选择的项目；核心会重新校验、备份并支持失败回滚。
+#[tauri::command]
+pub async fn apply_installation_repair(
+    manager: State<'_, Arc<SoftwareManager>>,
+    item_ids: Vec<String>,
+) -> Result<opx_core::services::software_manager::repair::InstallationRepairResult, String> {
+    let manager = manager.inner().clone();
+    audited_async!("repair_installations", "installed software", format!("items={}", item_ids.len()), {
+        tauri::async_runtime::spawn_blocking(move || {
+            manager.apply_installation_repair(&item_ids).map_err(|e| format!("{e:#}"))
+        }).await.map_err(|e| format!("安装修复任务失败：{e}"))?
+    })
+}
 /// 安装预置软件（在线镜像）
 #[tauri::command]
 pub async fn install_software(

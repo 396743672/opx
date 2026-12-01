@@ -500,6 +500,9 @@
             <div class="flex flex-col gap-1 min-w-0">
               <span class="text-sm">{{ $t('webTokenLabel') }}</span>
               <div class="text-xs text-muted-foreground font-mono break-all">{{ webToken || '—' }}</div>
+              <span v-if="isLegacyWebToken" class="text-xs text-muted-foreground">
+                {{ $t('webLegacyTokenHint') }}
+              </span>
             </div>
             <div class="flex items-center gap-2 flex-shrink-0">
               <button class="btn text-xs h-7 px-2" :disabled="!webToken" @click="openWebUi">
@@ -594,6 +597,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { Icon } from '@iconify/vue'
 import QRCode from 'qrcode'
+import { openUrl } from '@tauri-apps/plugin-opener'
 import { invoke } from '@/utils/ipc'
 import { listen, isDesktop, getTransport, type UnlistenFn } from '@/utils/transport'
 import { toast } from '@/composables/useToast'
@@ -684,6 +688,7 @@ const localAddresses = ref<
   { address: string; interface: string; loopback: boolean; ipv6: boolean }[]
 >([])
 const webToken = ref('')
+const isLegacyWebToken = computed(() => /^[0-9a-fA-F]{64}$/.test(webToken.value))
 const webServerErrorMsg = ref('')
 const webResetConfirming = ref(false)
 const webResetting = ref(false)
@@ -708,12 +713,27 @@ async function loadLocalAddresses() {
 
 async function openWebUi() {
   if (!webToken.value) return
-  const port = webPortValue.value || 17580
-  // fragment 传 token：不随请求上送、不入访问日志（设计 D3 / ADR §3.4）。
-  // router 兼容形态 `#/?token=`：裸 `#token=` 会被 hash 路由当路径改写销毁
-  const url = `http://127.0.0.1:${port}/#/?token=${webToken.value}`
-  // Web 模式无 Tauri opener 插件，window.open 两端通用（桌面 WebView 走系统浏览器）
-  window.open(url, '_blank', 'noopener')
+  try {
+    const port = webPortValue.value || 17580
+    // fragment 传 token：不随请求上送、不入访问日志（设计 D3 / ADR §3.4）。
+    // router 兼容形态 `#/?token=`：裸 `#token=` 会被 hash 路由当路径改写销毁
+    // 桌面端仅在明确开启 LAN 访问时使用当前网卡地址；否则服务只监听 loopback。
+    let desktopBase = `http://127.0.0.1:${port}/`
+    if (isDesktop && webLanAccessValue.value) {
+      const urls = await invoke<string[]>('get_web_access_urls')
+      desktopBase = urls.find((url) => !url.includes('//127.0.0.1')) ?? desktopBase
+    }
+    const target = new URL(isDesktop ? desktopBase : '/', window.location.origin)
+    target.hash = `/?${new URLSearchParams({ token: webToken.value }).toString()}`
+    if (isDesktop) {
+      await openUrl(target.toString())
+    } else {
+      window.open(target.toString(), '_blank', 'noopener')
+    }
+  } catch (e) {
+    console.error('open web UI failed:', e)
+    toast(t('webOpenBrowserFailed'), 'err')
+  }
 }
 
 async function resetWebToken() {

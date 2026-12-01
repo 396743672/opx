@@ -12,12 +12,16 @@
         <button class="btn" @click="loadInstalled" :disabled="loading">
           <Icon icon="mdi:refresh" /> {{ $t('refresh') }}
         </button>
+        <button class="btn" @click="showRepair = true">
+          <Icon icon="mdi:hammer-wrench" /> {{ $t('installationRepair') }}
+        </button>
         <button class="btn" @click="showLogSearch = true">
           <Icon icon="mdi:magnify" /> {{ $t('globalLogSearch') }}
         </button>
       </template>
     </PageHeader>
 
+    <InstallationRepairDialog v-if="showRepair" @close="showRepair = false" @repaired="loadInstalled" />
     <GlobalLogSearchDialog v-if="showLogSearch" @close="showLogSearch = false" />
 
     <div v-if="loading && installed.length === 0">
@@ -153,6 +157,7 @@ import CustomStartCommandDialog from '../components/CustomStartCommandDialog.vue
 import UninstallBlockedDialog from '../components/UninstallBlockedDialog.vue'
 import LogViewerDialog from '../components/LogViewerDialog.vue'
 import GlobalLogSearchDialog from '../components/GlobalLogSearchDialog.vue'
+import InstallationRepairDialog from '../components/InstallationRepairDialog.vue'
 import BackupRestoreDialog from '../components/BackupRestoreDialog.vue'
 import InstallProgressDialog from '../components/InstallProgressDialog.vue'
 import { useLifecycleStore } from '../stores/lifecycle'
@@ -165,6 +170,7 @@ const { t } = useI18n()
 
 const installed = ref<InstalledSoftware[]>([])
 const showLogSearch = ref(false)
+const showRepair = ref(false)
 const loading = ref(false)
 const configTarget = ref<InstalledSoftware | null>(null)
 const startupTarget = ref<InstalledSoftware | null>(null)

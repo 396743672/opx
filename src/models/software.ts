@@ -315,3 +315,29 @@ export interface SnapshotMeta {
   /** 用户自定义备注 */
   note: string | null
 }
+
+export interface InstallationRepairItem {
+  id: string
+  installed_id: string | null
+  key: string
+  name: string
+  version: string
+  current_path: string
+  detected_path: string | null
+  problems: string[]
+  changes: string[]
+  java_version: string | null
+  repairable: boolean
+}
+
+export interface InstallationRepairReport {
+  root_path: string
+  items: InstallationRepairItem[]
+  warnings: string[]
+}
+
+export interface InstallationRepairResult {
+  repaired_count: number
+  backup_path: string
+  report: InstallationRepairReport
+}

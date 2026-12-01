@@ -107,6 +107,8 @@ pub fn run() {
             commands::software::list_available_software,
             commands::software::refresh_catalog,
             commands::software::list_installed_software,
+            commands::software::scan_installation_repair,
+            commands::software::apply_installation_repair,
             commands::software::install_software,
             commands::software::upgrade_software,
             commands::software::rollback_software,

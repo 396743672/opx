@@ -187,6 +187,21 @@ pub fn build_registry<R: tauri::Runtime>(handle: &tauri::AppHandle<R>) -> Regist
         })
     });
     let h = handle.clone();
+    reg.register("scan_installation_repair", move |_ctx, _args| {
+        let h = h.clone();
+        Box::pin(async move {
+            ok(software::scan_installation_repair(h.state::<Arc<SoftwareManager>>()).await)
+        })
+    });
+    let h = handle.clone();
+    reg.register("apply_installation_repair", move |_ctx, args| {
+        let h = h.clone();
+        Box::pin(async move {
+            let item_ids: Vec<String> = arg(&args, "item_ids")?;
+            ok(software::apply_installation_repair(h.state::<Arc<SoftwareManager>>(), item_ids).await)
+        })
+    });
+    let h = handle.clone();
     reg.register("check_upgrades", move |_ctx, _args| {
         let h = h.clone(); // Fn 闭包按调用克隆（future 须 'static）
         Box::pin(async move {
