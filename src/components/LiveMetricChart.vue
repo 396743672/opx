@@ -1,16 +1,77 @@
 <template>
   <div
-    class="relative w-full overflow-hidden"
+    ref="container"
+    class="relative w-full cursor-crosshair overflow-hidden"
     :style="{ height: `${height}px` }"
     role="img"
     :aria-label="ariaLabel"
+    @mousemove="onChartMove"
+    @mouseleave="onChartLeave"
   >
-    <svg viewBox="0 0 100 100" preserveAspectRatio="none" class="h-full w-full" aria-hidden="true">
-      <line v-for="y in gridLines" :key="y" x1="0" :y1="y" x2="100" :y2="y" class="chart-grid" />
-      <path v-if="areaPath" :d="areaPath" class="chart-area" :style="{ fill: color }" />
-      <path v-if="linePath" :d="linePath" class="chart-line" :style="{ stroke: color }" />
+    <svg
+      v-if="viewportWidth > 0"
+      class="pointer-events-none absolute inset-0 h-full w-full"
+      :viewBox="`0 0 ${viewportWidth} ${height}`"
+      preserveAspectRatio="none"
+      aria-hidden="true"
+    >
+      <line
+        v-for="y in gridLines"
+        :key="y"
+        x1="0"
+        :y1="y * height / 100"
+        :x2="viewportWidth"
+        :y2="y * height / 100"
+        class="chart-grid"
+      />
+      <line
+        v-if="hover"
+        class="chart-crosshair"
+        :x1="hover.x"
+        y1="0"
+        :x2="hover.x"
+        :y2="height"
+      />
     </svg>
-    <div v-if="!props.points.length" class="absolute inset-0 flex items-center justify-center text-xs text-muted-foreground">
+    <div
+      v-if="curveWidth > 0"
+      class="pointer-events-none absolute inset-y-0 left-0"
+      :style="{
+        width: `${curveWidth}px`,
+        transform: `translate3d(${offsetX.toFixed(2)}px, 0, 0)`,
+        willChange: 'transform',
+      }"
+    >
+      <svg
+        class="block h-full"
+        :width="curveWidth"
+        :height="height"
+        :viewBox="`0 0 ${curveWidth} ${height}`"
+        preserveAspectRatio="none"
+        aria-hidden="true"
+      >
+        <path v-if="areaPath" :d="areaPath" class="chart-area" :style="{ fill: color }" />
+        <path v-if="linePath" :d="linePath" class="chart-line" :style="{ stroke: color }" />
+      </svg>
+    </div>
+    <template v-if="hover">
+      <div
+        class="chart-hover-dot"
+        :style="{ left: hover.dotX, top: hover.dotY, background: color }"
+      />
+      <div class="chart-hover-tip" :style="hover.tipStyle">
+        <div class="chart-hover-head">{{ hover.ageLabel }}</div>
+        <div class="chart-hover-row">
+          <i :style="{ background: color }" />
+          <span>{{ hover.seriesLabel }}</span>
+          <b>{{ hover.valueLabel }}</b>
+        </div>
+      </div>
+    </template>
+    <div
+      v-if="!props.points?.length"
+      class="absolute inset-0 flex items-center justify-center text-xs text-muted-foreground"
+    >
       {{ $t('noData') }}
     </div>
     <div v-else class="absolute right-1 top-1 text-[10px] text-muted-foreground tnum">
@@ -22,11 +83,10 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { useSettingsStore } from '@/stores/settings'
+import { useScrollClock } from '@/composables/useScrollClock'
 import type { SystemInfo } from '@/models/system'
 
 const { t } = useI18n()
-const settingsStore = useSettingsStore()
 
 interface Props {
   points: SystemInfo[]
@@ -42,16 +102,10 @@ const props = withDefaults(defineProps<Props>(), {
   max: 100,
 })
 
-const frame = ref(0)
-const transitionStartedAt = ref(0)
-const fromValue = ref<number | null>(null)
-const toValue = ref<number | null>(null)
-// Snapshots of the whole trace: every sample glides toward its new value,
-// not just the newest one at the right edge.
-const fromValues = ref<number[]>([])
-const toValues = ref<number[]>([])
-let animationFrame: number | null = null
-let lastFrameAt = 0
+const { end, intervalSetting, lagMs, spanMs, accept } = useScrollClock()
+const container = ref<HTMLElement | null>(null)
+const viewportWidth = ref(0)
+let observer: ResizeObserver | null = null
 
 const gridLines = [25, 50, 75]
 const color = computed(() => {
@@ -63,35 +117,35 @@ function valueFor(point: SystemInfo): number {
   return Math.max(0, Math.min(props.max, props.metric === 'cpu' ? point.cpu_usage : point.memory_usage))
 }
 
-function fps(): number {
-  const value = settingsStore.settings?.monitor_chart_fps
-  return value === '15' ? 15 : value === '30' ? 30 : 60
+// The prop is typed as an array, but the store that feeds it can be undefined
+// for a tick (store re-initialisation / HMR). Every runtime read goes through
+// this boundary guard instead of trusting the type.
+function safePoints(): SystemInfo[] {
+  return Array.isArray(props.points) ? props.points : []
 }
 
-function animationDuration(): number {
-  const mode = settingsStore.settings?.monitor_animation_mode ?? 'balanced'
-  if (mode === 'smooth') return 1000
-  if (mode === 'power_saver') return 220
-  if (mode === 'off') return 0
-  return 450
-}
+// Keep the raster (the SVG path) just wider than the visible window plus the
+// clock's lag. Old samples outside that window never enter the path again.
+const visiblePoints = computed<SystemInfo[]>(() => {
+  const points = safePoints()
+  if (!points.length) return []
+  const latest = points[points.length - 1]!.sampled_at
+  const cutoff = latest - spanMs.value - lagMs.value - 2 * intervalSetting.value
+  let start = points.findIndex((point) => point.sampled_at >= cutoff)
+  if (start < 0 || start > points.length - 2) start = Math.max(0, points.length - 2)
+  return points.slice(start)
+})
 
-const animatedValues = computed(() => {
-  const target = toValues.value
-  if (!target.length) return []
-  const start = fromValues.value
-  const duration = animationDuration()
-  if (start.length !== target.length || duration <= 0) return target
-  const progress = Math.max(0, Math.min(1, (frame.value - transitionStartedAt.value) / duration))
-  if (progress >= 1) return target
-  return target.map((value, index) => {
-    // The rightmost sample keeps using the scalar endpoints so the readout
-    // and the curve tip stay in lockstep.
-    const from = index === target.length - 1 && fromValue.value !== null && toValue.value !== null
-      ? fromValue.value
-      : start[index]!
-    return from + (value - from) * progress
-  })
+const geometryStart = computed(() => visiblePoints.value[0]?.sampled_at ?? 0)
+const pxPerMs = computed(() => viewportWidth.value / spanMs.value)
+const curveWidth = computed(() => {
+  const points = visiblePoints.value
+  if (!points.length || viewportWidth.value <= 0) return 0
+  const last = points[points.length - 1]!.sampled_at
+  return Math.max(
+    viewportWidth.value,
+    (last - geometryStart.value + intervalSetting.value) * pxPerMs.value,
+  )
 })
 
 interface Point {
@@ -99,9 +153,19 @@ interface Point {
   y: number
 }
 
-// Fritsch–Carlson tangents (harmonic mean where slopes share a sign, zero at
-// extrema): the interpolant never overshoots its samples, so the curve stays
-// inside the 0–100 box and cannot invent impossible utilization values.
+const clampY = (y: number) => Math.max(0, Math.min(props.height, y))
+
+const curvePoints = computed<Point[]>(() => {
+  const points = visiblePoints.value
+  const start = geometryStart.value
+  const scale = pxPerMs.value
+  return points.map((point) => ({
+    x: (point.sampled_at - start) * scale,
+    y: clampY((100 - (valueFor(point) / props.max) * 100) / 100 * props.height),
+  }))
+})
+
+// Fritsch–Carlson tangents: the interpolant never overshoots its samples.
 function curveTangents(points: Point[]): number[] {
   const n = points.length
   if (n < 2) return []
@@ -127,23 +191,14 @@ function curveTangents(points: Point[]): number[] {
   return tangent
 }
 
-const clampY = (y: number) => Math.max(0, Math.min(100, y))
-
-const curvePoints = computed<Point[]>(() => {
-  const values = animatedValues.value
-  const denominator = Math.max(1, values.length - 1)
-  return values.map((value, index) => ({
-    x: (index / denominator) * 100,
-    y: clampY(100 - (value / props.max) * 100),
-  }))
-})
-
+// Rebuilt only when samples arrive (or the viewport is resized); the rAF loop
+// never touches this string, it only moves the wrapper holding this SVG.
 const linePath = computed(() => {
   const points = curvePoints.value
   if (!points.length) return ''
   if (points.length === 1) {
     const y = points[0]!.y.toFixed(2)
-    return `M 0 ${y} L 100 ${y}`
+    return `M 0 ${y} L ${curveWidth.value.toFixed(2)} ${y}`
   }
   const tangent = curveTangents(points)
   let path = `M ${points[0]!.x.toFixed(2)} ${points[0]!.y.toFixed(2)}`
@@ -160,71 +215,113 @@ const linePath = computed(() => {
 
 const areaPath = computed(() => {
   if (!linePath.value) return ''
-  return `${linePath.value} L 100 100 L 0 100 Z`
+  return `${linePath.value} L ${curveWidth.value.toFixed(2)} ${props.height} L 0 ${props.height} Z`
+})
+
+const offsetX = computed(() => {
+  if (!visiblePoints.value.length || end.value <= 0) return 0
+  return -(end.value - spanMs.value - geometryStart.value) * pxPerMs.value
 })
 
 const latestValue = computed(() => {
-  const values = animatedValues.value
-  return values.length ? values[values.length - 1]! : 0
+  const points = safePoints()
+  return points.length ? valueFor(points[points.length - 1]!) : 0
 })
 
 const ariaLabel = computed(() => `${t(props.metric === 'cpu' ? 'cpuUsage' : 'memoryUsage')}: ${latestValue.value.toFixed(0)}%`)
 
-function startAnimation() {
-  if (animationFrame !== null) return
-  const tick = (timestamp: number) => {
-    animationFrame = null
-    const duration = animationDuration()
-    const elapsed = transitionStartedAt.value > 0 ? timestamp - transitionStartedAt.value : duration
-    const interval = 1000 / fps()
-    if (timestamp - lastFrameAt >= interval || (duration > 0 && elapsed >= duration)) {
-      lastFrameAt = timestamp
-      // Land exactly on progress 1 so a paused loop never leaves the curve
-      // a fraction short of the newest sample.
-      frame.value = duration > 0 && elapsed >= duration
-        ? transitionStartedAt.value + duration
-        : timestamp
-    }
-    if (duration > 0 && transitionStartedAt.value > 0 && elapsed < duration) {
-      animationFrame = window.requestAnimationFrame(tick)
-    }
-  }
-  animationFrame = window.requestAnimationFrame(tick)
-}
-
-function beginTransition() {
-  const values = props.points.map(valueFor)
-  // Read the snapshot before switching targets: at this instant the computed
-  // still holds exactly what is on screen, even though props.points changed.
-  const rendered = animatedValues.value.slice()
-  fromValues.value = rendered.length === values.length ? rendered : values.slice()
-  toValues.value = values
-  const next = values[values.length - 1]
-  if (next !== undefined) {
-    fromValue.value = rendered.length ? rendered[rendered.length - 1]! : next
-    toValue.value = next
-  }
-  transitionStartedAt.value = performance.now()
-  frame.value = transitionStartedAt.value
-  if (animationDuration() > 0) startAnimation()
-}
-
-watch(() => props.points, beginTransition, { deep: true })
-watch(() => [props.max, props.metric], beginTransition)
 watch(
-  () => [settingsStore.settings?.monitor_animation_mode, settingsStore.settings?.monitor_chart_fps],
-  () => {
-    if (animationDuration() > 0) startAnimation()
+  () => props.points,
+  (points) => {
+    if (!Array.isArray(points)) return
+    const last = points[points.length - 1]
+    if (last) accept(last.sampled_at)
   },
+  { deep: true },
 )
 
+// Hover is resolved from the pointer's CSS x against the same continuous time
+// axis as the curve, then re-resolved on every clock tick so the readout rides
+// the moving line instead of drifting away from it.
+const pointerX = ref<number | null>(null)
+
+function nearestSampleIndex(xCss: number): number | null {
+  const points = safePoints()
+  if (!points.length || pxPerMs.value <= 0) return null
+  const at = end.value - spanMs.value + xCss / pxPerMs.value
+  let best = -1
+  let gap = Infinity
+  for (let i = 0; i < points.length; i++) {
+    const distance = Math.abs((points[i]!.sampled_at ?? 0) - at)
+    if (distance < gap) {
+      gap = distance
+      best = i
+    }
+  }
+  return best >= 0 ? best : null
+}
+
+const hover = computed(() => {
+  const x = pointerX.value
+  const points = safePoints()
+  if (x === null || !points.length) return null
+  const index = nearestSampleIndex(x)
+  if (index === null) return null
+  const point = points[index]!
+  const value = valueFor(point)
+  // Screen x: the curve wrapper is translated by offsetX, so a sample sits at
+  // (sampled_at - end + spanMs) * pxPerMs — not at its untranslated geometry x.
+  const clampX = (v: number) => Math.max(0, Math.min(viewportWidth.value, v))
+  const pointer = clampX(x)
+  const dotX = clampX((point.sampled_at - end.value + spanMs.value) * pxPerMs.value)
+  const dotY = clampY((100 - (value / props.max) * 100) / 100 * props.height)
+  const age = Math.max(0, Math.round((Date.now() - point.sampled_at) / 1000))
+  // The crosshair rides the pointer (snapping it to samples would make the line
+  // jump once per sample while the cursor is still); the dot stays on the data.
+  const flip = pointer > viewportWidth.value / 2
+  return {
+    x: pointer,
+    dotX: `${dotX.toFixed(2)}px`,
+    dotY: `${dotY.toFixed(2)}px`,
+    ageLabel: age === 0 ? t('latestSample') : t('secondsAgo', { n: age }),
+    seriesLabel: t(props.metric === 'cpu' ? 'cpuUsage' : 'memoryUsage'),
+    valueLabel: `${value.toFixed(0)}%`,
+    tipStyle: flip
+      ? { right: `calc(${(viewportWidth.value - pointer).toFixed(2)}px + 12px)` }
+      : { left: `calc(${pointer.toFixed(2)}px + 12px)` },
+  }
+})
+
+function onChartMove(event: MouseEvent) {
+  const element = container.value
+  if (!element) return
+  const rect = element.getBoundingClientRect()
+  if (!rect.width) return
+  pointerX.value = Math.max(0, Math.min(rect.width, event.clientX - rect.left))
+}
+
+function onChartLeave() {
+  pointerX.value = null
+}
+
 onMounted(() => {
-  beginTransition()
-  if (typeof window !== 'undefined') startAnimation()
+  const element = container.value
+  if (element) {
+    viewportWidth.value = Math.max(1, element.clientWidth)
+    observer = new ResizeObserver((entries) => {
+      const entry = entries[0]
+      if (entry) viewportWidth.value = Math.max(1, entry.contentRect.width)
+    })
+    observer.observe(element)
+  }
+  const points = safePoints()
+  const last = points[points.length - 1]
+  if (last) accept(last.sampled_at)
 })
 
 onUnmounted(() => {
-  if (animationFrame !== null) window.cancelAnimationFrame(animationFrame)
+  observer?.disconnect()
+  observer = null
 })
 </script>
 
@@ -244,5 +341,57 @@ onUnmounted(() => {
 }
 .chart-area {
   opacity: 0.1;
+}
+.chart-crosshair {
+  stroke: color-mix(in srgb, var(--color-foreground) 30%, transparent);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+  pointer-events: none;
+}
+.chart-hover-dot {
+  position: absolute;
+  width: 9px;
+  height: 9px;
+  border: 2px solid var(--color-card);
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--color-foreground) 15%, transparent);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+.chart-hover-tip {
+  position: absolute;
+  top: 8px;
+  z-index: 2;
+  min-width: 92px;
+  padding: 6px 8px;
+  border: 1px solid var(--color-border);
+  border-radius: 7px;
+  background: var(--color-card);
+  box-shadow: 0 4px 12px color-mix(in srgb, var(--color-foreground) 8%, transparent);
+  font-size: 11px;
+  pointer-events: none;
+}
+.chart-hover-head {
+  color: var(--color-muted-foreground);
+}
+.chart-hover-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 5px;
+}
+.chart-hover-row i {
+  width: 10px;
+  height: 2px;
+  flex: none;
+}
+.chart-hover-row span {
+  color: var(--color-muted-foreground);
+}
+.chart-hover-row b {
+  margin-left: auto;
+  padding-left: 8px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 </style>
