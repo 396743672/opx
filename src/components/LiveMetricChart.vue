@@ -245,43 +245,39 @@ watch(
 // the moving line instead of drifting away from it.
 const pointerX = ref<number | null>(null)
 
-function nearestSampleIndex(xCss: number): number | null {
-  const points = safePoints()
-  if (!points.length || pxPerMs.value <= 0) return null
-  const at = end.value - spanMs.value + xCss / pxPerMs.value
-  let best = -1
-  let gap = Infinity
+/** 在 at 时刻线性插值读数：光标不动、曲线在动时读数连续变化，不会在相邻采样之间跳 */
+function valueAt(points: SystemInfo[], at: number): number | null {
+  let lo = -1
   for (let i = 0; i < points.length; i++) {
-    const distance = Math.abs((points[i]!.sampled_at ?? 0) - at)
-    if (distance < gap) {
-      gap = distance
-      best = i
-    }
+    if ((points[i]!.sampled_at ?? 0) <= at) lo = i
+    else break
   }
-  return best >= 0 ? best : null
+  const a = lo >= 0 ? valueFor(points[lo]!) : null
+  const b = lo + 1 < points.length ? valueFor(points[lo + 1]!) : null
+  if (a != null && b != null) {
+    const t0 = points[lo]!.sampled_at ?? 0
+    const t1 = points[lo + 1]!.sampled_at ?? 0
+    const ratio = t1 > t0 ? Math.max(0, Math.min(1, (at - t0) / (t1 - t0))) : 0
+    return a + (b - a) * ratio
+  }
+  return a ?? b
 }
 
 const hover = computed(() => {
   const x = pointerX.value
   const points = safePoints()
   if (x === null || !points.length) return null
-  const index = nearestSampleIndex(x)
-  if (index === null) return null
-  const point = points[index]!
-  const value = valueFor(point)
-  // Screen x: the curve wrapper is translated by offsetX, so a sample sits at
-  // (sampled_at - end + spanMs) * pxPerMs — not at its untranslated geometry x.
-  const clampX = (v: number) => Math.max(0, Math.min(viewportWidth.value, v))
-  const pointer = clampX(x)
-  const dotX = clampX((point.sampled_at - end.value + spanMs.value) * pxPerMs.value)
+  // 十字线和圆点都锁在指针 x 上；只有读数随时间变化，指针不动点就不会“飞”。
+  const pointer = Math.max(0, Math.min(viewportWidth.value, x))
+  const at = end.value - spanMs.value + pointer / pxPerMs.value
+  const value = valueAt(points, at)
+  if (value == null) return null
   const dotY = clampY((100 - (value / props.max) * 100) / 100 * props.height)
-  const age = Math.max(0, Math.round((Date.now() - point.sampled_at) / 1000))
-  // The crosshair rides the pointer (snapping it to samples would make the line
-  // jump once per sample while the cursor is still); the dot stays on the data.
+  const age = Math.max(0, Math.round((Date.now() - at) / 1000))
   const flip = pointer > viewportWidth.value / 2
   return {
     x: pointer,
-    dotX: `${dotX.toFixed(2)}px`,
+    dotX: `${pointer.toFixed(2)}px`,
     dotY: `${dotY.toFixed(2)}px`,
     ageLabel: age === 0 ? t('latestSample') : t('secondsAgo', { n: age }),
     seriesLabel: t(props.metric === 'cpu' ? 'cpuUsage' : 'memoryUsage'),

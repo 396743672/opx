@@ -19,9 +19,10 @@ import {visibleGpuAdapters,type SystemInfo,type DiskInfo,type NetworkInterfaceIn
 const {t}=useI18n(),store=useSystemStore(),info=computed(()=>store.systemInfo),history=computed(()=>Array.isArray(store.liveHistory)?store.liveHistory.slice(-600):[]),selectedId=ref('cpu'),clock=ref(Date.now()),visibleGpus=computed(()=>visibleGpuAdapters(info.value?.gpus??[]))
 let timer:number|null=null
 // 标题区不再显示「最近采样 Ns」：实时状态由下方曲线与「实时」标签表达
-const windowLabel=computed(()=>{let h=history.value;return Array.isArray(h)&&h.length>1?Math.max(0,Math.round((h[h.length-1]!.sampled_at-h[0]!.sampled_at)/1000))+'s':'0s'})
+const windowLabel=computed(()=>Math.round(spanMs.value/1000)+'s')
 
 const {end:clockEnd,intervalSetting,lagMs,spanMs,accept}=useScrollClock()
+// 看起来就像「被截断」，也和坐标轴上显示的实际秒数对不上。
 const chartEl=ref<HTMLElement|null>(null),chartWidth=ref(600),chartHeight=ref(160),pxPerMs=computed(()=>chartWidth.value/spanMs.value)
 // The curve SVG uses a fixed viewBox height of 160 but stretches to the CSS
 // box height, so viewBox-space y has to be scaled before it can be used as a
@@ -166,38 +167,50 @@ const pointerX=ref<number|null>(null)
 function chartY(n:number,max:number,bottom=150){return bottom-Math.min(max,Math.max(0,n))/max*(bottom-10)}
 function valid(n:number|null|undefined):n is number{return n!==null&&n!==undefined&&Number.isFinite(n)}
 function sampleText(d:Device,n:number){return d.type==='network'?formatRate(n):d.unit==='%'?n.toFixed(1)+'%':n.toFixed(1)+(d.unit?' '+d.unit:'')}
-function nearestSample(xCss:number):number|null{
-  const h=visibleHistory.value,d=selected.value
-  if(!Array.isArray(h)||!h.length||!d)return null
-  const at=clockEnd.value-spanMs.value+xCss/pxPerMs.value
-  const primaryValues=Array.isArray(values(d))?values(d):[],secondaryValues=d.secondaryLabel&&Array.isArray(values(d,true))?values(d,true):[]
-  let best=-1,gap=Infinity
+/** 在 at 时刻线性插值读数；两端点任一无效时退回最近的有效样本 */
+function valueAt(ts:(number|null)[],at:number):number|null{
+  const h=visibleHistory.value
+  if(!Array.isArray(h)||!h.length)return null
+  let lo=-1
   for(let i=0;i<h.length;i++){
-    if(!valid(primaryValues[i])&&!(d.secondaryLabel&&valid(secondaryValues[i])))continue
-    const distance=Math.abs(h[i]!.sampled_at-at)
-    if(distance<gap){gap=distance;best=i}
+    if(h[i]!.sampled_at<=at)lo=i
+    else break
   }
-  return best>=0?best:null
+  const a=lo>=0&&valid(ts[lo])?(ts[lo] as number):null
+  const b=lo+1<h.length&&valid(ts[lo+1])?(ts[lo+1] as number):null
+  if(a!=null&&b!=null){
+    const t0=h[lo]!.sampled_at,t1=h[lo+1]!.sampled_at
+    const ratio=t1>t0?Math.max(0,Math.min(1,(at-t0)/(t1-t0))):0
+    return a+(b-a)*ratio
+  }
+  if(a!=null)return a
+  if(b!=null)return b
+  let best:number|null=null,gap=Infinity
+  for(let i=0;i<h.length;i++){
+    if(!valid(ts[i]))continue
+    const d=Math.abs(h[i]!.sampled_at-at)
+    if(d<gap){gap=d;best=ts[i] as number}
+  }
+  return best
 }
+// 十字线与圆点都锁在指针 x 上：曲线在动、指针不动时只有读数变化，
+// 点位不会在采样之间来回跳（之前“焦点乱飞”就是吸附到采样点造成的）。
 const hover=computed(()=>{
   const x=pointerX.value,d=selected.value
   if(x===null||!d||!Array.isArray(visibleHistory.value)||!visibleHistory.value.length)return null
-  const idx=nearestSample(x)
-  if(idx===null)return null
-  const max=chartMax.value,sample=visibleHistory.value[idx]!
-  const primaryValues=Array.isArray(values(d))?values(d):[],secondaryValues=d.secondaryLabel&&Array.isArray(values(d,true))?values(d,true):[]
-  // Screen x: the curve wrapper is translated by offsetX, so a sample's
-  // on-screen position is (sampled_at - clockEnd + spanMs) * pxPerMs.
   const clampX=(v:number)=>Math.max(0,Math.min(chartWidth.value,v))
-  const pointer=clampX(x),sx=clampX((sample.sampled_at-clockEnd.value+spanMs.value)*pxPerMs.value)
+  const pointer=clampX(x)
+  const at=clockEnd.value-spanMs.value+pointer/pxPerMs.value
+  const max=chartMax.value
   const dots:{label:string;color:string;value:string;left:string;top:string}[]=[]
-  const primaryValue=primaryValues[idx],secondaryValue=secondaryValues[idx]
-  if(valid(primaryValue))dots.push({label:d.primaryLabel,color:d.color,value:sampleText(d,primaryValue),left:`${sx.toFixed(2)}px`,top:`${(chartY(primaryValue,max)*yScale.value).toFixed(2)}px`})
-  if(d.secondaryLabel&&valid(secondaryValue))dots.push({label:d.secondaryLabel,color:d.secondaryColor,value:sampleText(d,secondaryValue),left:`${sx.toFixed(2)}px`,top:`${(chartY(secondaryValue,max)*yScale.value).toFixed(2)}px`})
+  const primaryValue=valueAt(values(d),at)
+  if(primaryValue!=null)dots.push({label:d.primaryLabel,color:d.color,value:sampleText(d,primaryValue),left:`${pointer.toFixed(2)}px`,top:`${(chartY(primaryValue,max)*yScale.value).toFixed(2)}px`})
+  if(d.secondaryLabel){
+    const secondaryValue=valueAt(values(d,true),at)
+    if(secondaryValue!=null)dots.push({label:d.secondaryLabel,color:d.secondaryColor,value:sampleText(d,secondaryValue),left:`${pointer.toFixed(2)}px`,top:`${(chartY(secondaryValue,max)*yScale.value).toFixed(2)}px`})
+  }
   if(!dots.length)return null
-  // The crosshair rides the pointer (snapping it to samples would make the line
-  // jump once per sample while the cursor is still); the dots stay on the data.
-  const age=Math.max(0,Math.round((clock.value-sample.sampled_at)/1000)),flip=pointer>chartWidth.value/2
+  const age=Math.max(0,Math.round((clock.value-at)/1000)),flip=pointer>chartWidth.value/2
   return{x:pointer,dots,ageLabel:age===0?t('latestSample'):t('secondsAgo',{n:age}),tipStyle:flip?{right:`calc(${(chartWidth.value-pointer).toFixed(2)}px + 12px)`}:{left:`calc(${pointer.toFixed(2)}px + 12px)`}}
 })
 function onChartMove(e:MouseEvent){
@@ -209,15 +222,27 @@ function onChartMove(e:MouseEvent){
 }
 function onChartLeave(){pointerX.value=null}
 watch(selectedId,()=>{pointerX.value=null})
+// 🚨 图表在 v-if="info" 里面，挂载时还不存在：onMounted 里取 chartEl 会拿到 null，
+// 于是 chartWidth 永远停在初始的 600。曲线被画在 600 宽的 SVG 里、容器却有 800+ 宽，
+// 右边就空一截（看着像被截断）；十字线走 viewBox 缩放、圆点走 CSS 像素，两者也就错位
+// （悬停“焦点乱飞”）。改为监听模板 ref，元素出现时再挂 ResizeObserver。
+function bindChartObserver(element:HTMLElement|null){
+  chartObserver?.disconnect()
+  chartObserver=null
+  if(!element)return
+  chartWidth.value=Math.max(1,element.clientWidth)
+  chartHeight.value=Math.max(1,element.clientHeight)
+  chartObserver=new ResizeObserver(entries=>{
+    const entry=entries[0]
+    if(entry){chartWidth.value=Math.max(1,entry.contentRect.width);chartHeight.value=Math.max(1,entry.contentRect.height)}
+  })
+  chartObserver.observe(element)
+}
+watch(chartEl,bindChartObserver,{flush:'post'})
+
 onMounted(()=>{
   store.startPolling();timer=window.setInterval(()=>clock.value=Date.now(),1000)
-  const element=chartEl.value
-  if(element){
-    chartWidth.value=Math.max(1,element.clientWidth)
-    chartHeight.value=Math.max(1,element.clientHeight)
-    chartObserver=new ResizeObserver(entries=>{const entry=entries[0];if(entry){chartWidth.value=Math.max(1,entry.contentRect.width);chartHeight.value=Math.max(1,entry.contentRect.height)}})
-    chartObserver.observe(element)
-  }
+  bindChartObserver(chartEl.value)
   const h=Array.isArray(history.value)?history.value:[]
   const last=h[h.length-1]
   if(last)accept(last.sampled_at)

@@ -65,6 +65,18 @@ export function useScrollClock() {
     return Math.min(source + Math.max(0, nowMs - anchor), latest + lag) - lag
   }
 
+  /**
+   * 右沿时间戳只允许前进。
+   *
+   * `clockEnd` 在新采样到达时会比上一帧更小（`min(接收时刻, 最新+lag) - lag` 减去
+   * lag 后落后于上一帧已被钳制到的 `latest`），直接发布就会让整条曲线每秒往回
+   * 缩一下——观感就是“滑动一顿一顿、末端像被截断”。这里把倒退吃掉。
+   */
+  function publish(value: number) {
+    if (value <= 0) return
+    if (value > end.value) end.value = value
+  }
+
   function schedule() {
     if (disposed || frameId !== null || refreshHz() <= 0) return
     frameId = window.requestAnimationFrame(tick)
@@ -76,7 +88,7 @@ export function useScrollClock() {
     const period = 1000 / refreshHz()
     if (nowMs - lastPaint >= period - 1) {
       lastPaint = nowMs
-      end.value = clockEnd(nowMs)
+      publish(clockEnd(nowMs))
     }
     schedule()
   }
@@ -92,7 +104,7 @@ export function useScrollClock() {
     latest = timestamp
     anchor = performance.now()
     interval = intervalSetting.value
-    end.value = clockEnd(anchor)
+    publish(clockEnd(anchor))
     lastPaint = anchor
     schedule()
   }
@@ -109,7 +121,7 @@ export function useScrollClock() {
         if (frameId !== null) window.cancelAnimationFrame(frameId)
         frameId = null
       }
-      end.value = clockEnd(performance.now())
+      publish(clockEnd(performance.now()))
       schedule()
     },
   )
