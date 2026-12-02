@@ -101,11 +101,31 @@ export const useSystemStore = defineStore('system', () => {
       : DEFAULT_BACKGROUND_INTERVAL_MS
   }
 
+  // A live chart shows a fixed window of CHART_SAMPLES samples; its right
+  // edge lags the wall clock by (2 intervals + 250 ms), and the raster keeps
+  // two extra samples of overscan beyond the left edge. History must cover all
+  // of it, otherwise the left edge periodically walks past the oldest sample
+  // and the curve blinks in and out there — the "falling back" effect.
+  // These mirror useScrollClock.ts so the store and the chart agree.
+  const CHART_SAMPLES = 60
+  const CHART_LAG_INTERVALS = 2
+  const CHART_LAG_SLACK_MS = 250
+  const CHART_OVERSCAN_INTERVALS = 3
+
+  function chartWindowMs(intervalMs: number): number {
+    return intervalMs * (CHART_SAMPLES - 1 + CHART_LAG_INTERVALS + CHART_OVERSCAN_INTERVALS)
+      + CHART_LAG_SLACK_MS
+  }
+
   function historyWindowMs(): number {
     const seconds = settingsStore.settings?.monitor_history_window_secs
-    return ([60, 300, 900, 3600] as number[]).includes(seconds ?? -1)
+    const configured = ([60, 300, 900, 3600] as number[]).includes(seconds ?? -1)
       ? (seconds as number) * 1000
       : 60_000
+    // Use the foreground interval: the chart's span never changes when the
+    // window is hidden, so widening history here would only make the cutoff
+    // jump around on every visibility change.
+    return Math.max(configured, chartWindowMs(foregroundInterval()))
   }
 
   function recordLiveSample(info: SystemInfo) {
