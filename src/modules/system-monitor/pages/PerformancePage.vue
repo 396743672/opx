@@ -1,6 +1,6 @@
 <template>
 <section class="performance-page animate-fade-in">
-<header class="page-heading"><div><div class="live-label"><i></i>{{ $t('liveNow') }}</div><h1>{{ $t('performance') }}</h1><p>{{ info?.hostname || '—' }} · {{ $t('lastSample') }} {{ sampleAge }}</p></div><span class="device-count">{{ $t('devices') }} · {{ devices.length }}</span></header>
+<header class="page-heading"><div><div class="live-label"><i></i>{{ $t('liveNow') }}</div><h1>{{ $t('performance') }}</h1></div><span class="device-count">{{ $t('devices') }} · {{ devices.length }}</span></header>
 <div v-if="info" class="performance-grid">
 <aside class="panel"><div class="panel-heading"><div><h2>{{ $t('devices') }}</h2><p>{{ devices.length }} {{ $t('deviceDetails') }}</p></div></div><div v-if="devices.length" class="device-list"><button v-for="d in devices" :key="d.id" class="device-row" :class="{active:selectedId===d.id}" @click="selectedId=d.id"><Icon :icon="d.icon" class="device-icon" :style="{color:d.color}"/><span class="device-copy"><b>{{ d.name }}</b><small>{{ d.caption }}</small></span><span class="device-spark"><b>{{ d.value }}<span v-if="d.unit"> {{ d.unit }}</span></b><svg viewBox="0 0 72 22" preserveAspectRatio="none"><polyline v-if="spark(d.values,d.max)" :points="spark(d.values,d.max)" :stroke="d.color"/></svg></span></button></div><div v-else class="empty">{{ $t('noDeviceData') }}</div></aside>
 <div class="main-column">
@@ -25,7 +25,7 @@ import {formatBytes,formatRate} from '@/utils/format'
 import {visibleGpuAdapters} from '@/models/system'
 const {t}=useI18n(),store=useSystemStore(),info=computed(()=>store.systemInfo),history=computed(()=>Array.isArray(store.liveHistory)?store.liveHistory.slice(-600):[]),selectedId=ref('cpu'),clock=ref(Date.now()),visibleGpus=computed(()=>visibleGpuAdapters(info.value?.gpus??[]))
 let timer:number|null=null
-const sampleAge=computed(()=>store.lastUpdated?Math.max(0,Math.floor((clock.value-store.lastUpdated)/1000))+'s':'—')
+// 标题区不再显示「最近采样 Ns」：实时状态由下方曲线与「实时」标签表达
 const windowLabel=computed(()=>{let h=history.value;return Array.isArray(h)&&h.length>1?Math.max(0,Math.round((h[h.length-1]!.sampled_at-h[0]!.sampled_at)/1000))+'s':'0s'})
 
 const {end:clockEnd,intervalSetting,lagMs,spanMs,accept}=useScrollClock()
