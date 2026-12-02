@@ -3,7 +3,7 @@
 <div v-if="info" class="performance-grid">
 <aside class="panel"><div class="panel-heading"><div><h2>{{ $t('devices') }}</h2><p>{{ devices.length }} {{ $t('deviceDetails') }}</p></div></div><div v-if="devices.length" class="device-list"><button v-for="d in devices" :key="d.id" class="device-row" :class="{active:selectedId===d.id}" @click="selectedId=d.id"><Icon :icon="d.icon" class="device-icon" :style="{color:d.color}"/><span class="device-copy"><b>{{ d.name }}</b><small>{{ d.caption }}</small></span><span class="device-spark"><b>{{ d.value }}<span v-if="d.unit"> {{ d.unit }}</span></b><svg viewBox="0 0 72 22" preserveAspectRatio="none"><polyline v-if="spark(d.values,d.max)" :points="spark(d.values,d.max)" :stroke="d.color"/></svg></span></button></div><div v-else class="empty">{{ $t('noDeviceData') }}</div></aside>
 <div class="main-column">
-<main class="panel detail"><div class="panel-heading"><div class="detail-title"><span class="detail-icon" :style="{color:selected?.color}"><Icon :icon="selected?.icon||'mdi:chart-line'"/></span><div><h2>{{ selected?.name||$t('deviceDetails') }}</h2><p>{{ selected?.caption }}</p></div></div><div class="detail-value">{{ selected?.value }}<small v-if="selected?.unit">{{ selected.unit }}</small></div></div><div v-if="selected" class="detail-content"><div class="chart-label"><span>{{ selected.chartLabel }}</span><b>{{ selected.value }}<span v-if="selected.unit"> {{ selected.unit }}</span></b></div><div ref="chartEl" class="chart" @mousemove="onChartMove" @mouseleave="onChartLeave"><svg v-if="chartWidth > 0" class="chart-static" :viewBox="`0 0 ${chartWidth} 160`" preserveAspectRatio="none" role="img" :aria-label="selected?.chartLabel || $t('utilization')"><g class="grid"><line v-for="y in [20,60,100,140]" :key="y" x1="0" :y1="y" :x2="chartWidth" :y2="y"/></g><line v-if="hover" class="crosshair" :x1="hover.x" y1="0" :x2="hover.x" y2="160"/></svg><div v-if="curveWidth > 0" class="chart-scroll" :style="{ width: `${curveWidth}px`, transform: `translate3d(${offsetX.toFixed(2)}px, 0, 0)` }"><svg class="chart-curves" :width="curveWidth" height="160" :viewBox="`0 0 ${curveWidth} 160`" preserveAspectRatio="none" aria-hidden="true"><path v-if="area" :d="area" :fill="selected.color" opacity=".09"/><path v-if="primary" :d="primary" fill="none" :stroke="selected.color" stroke-width="2.4" vector-effect="non-scaling-stroke"/><path v-if="secondary" :d="secondary" fill="none" :stroke="selected.secondaryColor" stroke-width="2" stroke-dasharray="5 4" vector-effect="non-scaling-stroke"/></svg></div><template v-if="hover"><div v-for="dot in hover.dots" :key="dot.label" class="chart-dot" :style="{ left: dot.left, top: dot.top, background: dot.color }"></div><div class="chart-tip" :style="hover.tipStyle"><div class="chart-tip-head">{{ hover.ageLabel }}</div><div v-for="dot in hover.dots" :key="dot.label" class="chart-tip-row"><i :style="{ background: dot.color }"></i><span>{{ dot.label }}</span><b>{{ dot.value }}</b></div></div></template><div v-if="!primary" class="chart-empty">{{ selected.unavailable||$t('noTelemetry') }}</div></div><div class="chart-axis"><span>{{ windowLabel }}</span><span>{{ $t('liveNow') }}</span></div><div v-if="selected.secondaryLabel" class="legend"><span><i :style="{background:selected.color}"/>{{ selected.primaryLabel }}</span><span><i :style="{background:selected.secondaryColor}"/>{{ selected.secondaryLabel }}</span></div><div class="stats"><div v-for="s in selected.stats" :key="s.label"><span>{{ s.label }}</span><b>{{ s.value }}</b></div></div></div></main>
+<main class="panel detail"><div class="panel-heading"><div class="detail-title"><span class="detail-icon" :style="{color:selected?.color}"><Icon :icon="selected?.icon||'mdi:chart-line'"/></span><div><h2>{{ selected?.name||$t('deviceDetails') }}</h2><p>{{ selected?.caption }}</p></div></div><div class="detail-value">{{ selected?.value }}<small v-if="selected?.unit">{{ selected.unit }}</small></div></div><div v-if="selected" class="detail-content"><div class="chart-label"><span>{{ selected.chartLabel }}</span><b>{{ selected.value }}<span v-if="selected.unit"> {{ selected.unit }}</span></b></div><div ref="chartEl" class="chart" @mousemove="onChartMove" @mouseleave="onChartLeave"><svg v-if="chartWidth > 0" class="chart-static" :viewBox="`0 0 ${chartWidth} 160`" preserveAspectRatio="none" role="img" :aria-label="selected?.chartLabel || $t('utilization')"><g class="grid"><line v-for="y in [20,60,100,140]" :key="y" x1="0" :y1="y" :x2="chartWidth" :y2="y"/></g><line v-if="hover" class="crosshair" :x1="hover.x" y1="0" :x2="hover.x" y2="160"/></svg><div v-if="curveWidth > 0" class="chart-scroll" :style="{ width: `${curveWidth}px`, transform: `translate3d(${offsetX.toFixed(2)}px, 0, 0)` }"><svg class="chart-curves" :width="curveWidth" height="160" :viewBox="`0 0 ${curveWidth} 160`" preserveAspectRatio="none" aria-hidden="true"><path v-if="area" :d="area" :fill="selected.color" opacity=".09"/><path v-if="primary" :d="primary" fill="none" :stroke="selected.color" stroke-width="2.4" vector-effect="non-scaling-stroke"/><path v-if="secondary" :d="secondary" fill="none" :stroke="selected.secondaryColor" stroke-width="2" stroke-dasharray="5 4" vector-effect="non-scaling-stroke"/></svg></div><template v-if="hover"><div v-for="dot in hover.dots" :key="dot.label" class="chart-dot" :style="{ left: dot.left, top: dot.top, background: dot.color }"></div><div class="chart-tip" :style="hover.tipStyle"><div class="chart-tip-head">{{ hover.ageLabel }}</div><div v-for="dot in hover.dots" :key="dot.label" class="chart-tip-row"><i :style="{ background: dot.color }"></i><span>{{ dot.label }}</span><b>{{ dot.value }}</b></div></div></template><div v-if="!primary" class="chart-empty">{{ selected.unavailable||$t('noTelemetry') }}</div></div><div class="chart-axis"><span>{{ windowLabel }}</span><span>{{ $t('liveNow') }}</span></div><div v-if="selected.secondaryLabel" class="legend"><span><i :style="{background:selected.color}"/>{{ selected.primaryLabel }}</span><span><i :style="{background:selected.secondaryColor}"/>{{ selected.secondaryLabel }}</span></div><div v-if="selected.segments" class="mem-stack"><div class="mem-bar"><span v-for="seg in selected.segments" :key="seg.label" :style="{width:seg.ratio.toFixed(2)+'%',background:seg.color}"></span></div><div class="mem-legend"><span v-for="seg in selected.segments" :key="seg.label"><i :style="{background:seg.color}"></i>{{ seg.label }} <b>{{ seg.value }}</b></span></div></div><div class="spec"><div v-for="s in selected.stats" :key="s.label" class="spec-cell" :title="s.hint||''"><span>{{ s.label }}</span><b :class="{'is-missing':!!s.hint}">{{ s.value }}</b></div></div></div></main>
 </div>
 </div><div v-else class="panel empty">{{ $t('loading') }}</div>
 </section>
@@ -14,8 +14,8 @@ import {Icon} from '@iconify/vue'
 import {useI18n} from 'vue-i18n'
 import {useSystemStore} from '@/stores/system'
 import {useScrollClock} from '@/composables/useScrollClock'
-import {formatBytes,formatRate} from '@/utils/format'
-import {visibleGpuAdapters} from '@/models/system'
+import {formatBytes,formatRate,formatUptime} from '@/utils/format'
+import {visibleGpuAdapters,type SystemInfo,type DiskInfo,type NetworkInterfaceInfo,type GpuInfo} from '@/models/system'
 const {t}=useI18n(),store=useSystemStore(),info=computed(()=>store.systemInfo),history=computed(()=>Array.isArray(store.liveHistory)?store.liveHistory.slice(-600):[]),selectedId=ref('cpu'),clock=ref(Date.now()),visibleGpus=computed(()=>visibleGpuAdapters(info.value?.gpus??[]))
 let timer:number|null=null
 // 标题区不再显示「最近采样 Ns」：实时状态由下方曲线与「实时」标签表达
@@ -36,9 +36,90 @@ const curveWidth=computed(()=>{const h=visibleHistory.value;if(!Array.isArray(h)
 const offsetX=computed(()=>{if(!visibleHistory.value.length||clockEnd.value<=0)return 0;return -(clockEnd.value-spanMs.value-geometryStart.value)*pxPerMs.value})
 watch(history,h=>{if(!Array.isArray(h))return;const last=h[h.length-1];if(last)accept(last.sampled_at)})
 const color={cpu:'#20a8de',memory:'#8a63ed',disk:'#dc9220',network:'#18a367',gpu:'#e54c82'}
-type Device={id:string;type:string;name:string;caption:string;icon:string;color:string;secondaryColor:string;value:string;unit:string;values:(number|null)[];max:number;chartLabel:string;primaryLabel:string;secondaryLabel?:string;unavailable?:string;stats:{label:string;value:string}[]}
+type Spec={label:string;value:string;hint?:string}
+type Device={id:string;type:string;name:string;caption:string;icon:string;color:string;secondaryColor:string;value:string;unit:string;values:(number|null)[];max:number;chartLabel:string;primaryLabel:string;secondaryLabel?:string;unavailable?:string;stats:Spec[];segments?:{label:string;value:string;color:string;ratio:number}[]}
 function net(id:string){let rx:(number|null)[]=[],tx:(number|null)[]=[],h=Array.isArray(visibleHistory.value)?visibleHistory.value:[];for(let i=0;i<h.length;i++){if(!i){rx.push(null);tx.push(null);continue}let a=h[i-1]!,b=h[i]!,x=a.network.interfaces.find(n=>n.id===id),y=b.network.interfaces.find(n=>n.id===id),dt=b.sampled_at-a.sampled_at;if(!x||!y||dt<=0){rx.push(null);tx.push(null)}else{rx.push(Math.max(0,y.bytes_recv-x.bytes_recv)*1000/dt);tx.push(Math.max(0,y.bytes_sent-x.bytes_sent)*1000/dt)}}return{rx,tx}}
-const devices=computed<Device[]>(()=>{let s=info.value;if(!s)return[];let h=Array.isArray(visibleHistory.value)?visibleHistory.value:[];let cpu:Device={id:'cpu',type:'cpu',name:t('processor'),caption:s.cpu_model,icon:'mdi:cpu-64-bit',color:color.cpu,secondaryColor:'#83cce9',value:s.cpu_usage.toFixed(0),unit:'%',values:h.map(x=>x.cpu_usage),max:100,chartLabel:t('utilization'),primaryLabel:t('utilization'),stats:[{label:t('coresAndThreads'),value:String(s.cpu_count)},{label:t('processor'),value:s.cpu_frequency_mhz?(s.cpu_frequency_mhz/1000).toFixed(2)+' GHz':t('unavailable')}]};let mem:Device={id:'memory',type:'memory',name:t('memory'),caption:formatBytes(s.memory_used)+' / '+formatBytes(s.memory_total),icon:'mdi:memory',color:color.memory,secondaryColor:'#b8a4ef',value:s.memory_usage.toFixed(0),unit:'%',values:h.map(x=>x.memory_usage),max:100,chartLabel:t('utilization'),primaryLabel:t('utilization'),stats:[{label:t('usedCapacity'),value:formatBytes(s.memory_used)},{label:t('totalCapacity'),value:formatBytes(s.memory_total)}]};let disks=s.disks.map(d=>({id:d.id,type:'disk',name:d.mount_point||d.name,caption:d.name||d.file_system||t('diskUsage'),icon:'mdi:harddisk',color:color.disk,secondaryColor:'#efc478',value:d.usage.toFixed(0),unit:'%',values:h.map(x=>x.disks.find(y=>y.id===d.id)?.usage??null),max:100,chartLabel:t('usedCapacity'),primaryLabel:t('usedCapacity'),unavailable:d.availability.reason||t('noTelemetry'),stats:[{label:t('usedCapacity'),value:formatBytes(d.used)},{label:t('totalCapacity'),value:formatBytes(d.total)},{label:t('fileSystem'),value:d.file_system||'—'}]} as Device));let nets=s.network.interfaces.map(n=>{let r=store.networkRates[n.id]||{recv:0,sent:0},rates=net(n.id);return{id:n.id,type:'network',name:n.name,caption:t('received')+' '+formatRate(r.recv)+' · '+t('sent')+' '+formatRate(r.sent),icon:'mdi:lan',color:color.network,secondaryColor:'#77cfa4',value:formatRate(r.recv),unit:'',values:rates.rx,max:Math.max(1024,...rates.rx.filter((x):x is number=>x!==null)),chartLabel:t('networkTraffic'),primaryLabel:t('received'),secondaryLabel:t('sent'),unavailable:n.availability.reason,stats:[{label:t('received'),value:formatRate(r.recv)},{label:t('sent'),value:formatRate(r.sent)},{label:t('networkAdapters'),value:n.name}]} as Device});let gpus=visibleGpus.value.map(g=>({id:'gpu:'+g.id,type:'gpu',name:g.name,caption:g.memory_total?t('gpuMemory')+' '+formatBytes(g.memory_used||0)+' / '+formatBytes(g.memory_total):g.availability.reason||'GPU',icon:'mdi:expansion-card',color:color.gpu,secondaryColor:'#efa3bd',value:g.utilization_percent===null?'—':g.utilization_percent.toFixed(0),unit:'%',values:h.map(x=>x.gpus.find(y=>y.id===g.id)?.utilization_percent??null),max:100,chartLabel:t('utilization'),primaryLabel:t('utilization'),unavailable:g.availability.reason||s.gpu_availability.reason||t('noTelemetry'),stats:[{label:t('utilization'),value:g.utilization_percent===null?t('unavailable'):g.utilization_percent.toFixed(1)+'%'},{label:t('gpuMemory'),value:g.memory_total?formatBytes(g.memory_used||0)+' / '+formatBytes(g.memory_total):t('unavailable')},{label:t('temperature'),value:g.temperature_celsius===null?t('unavailable'):g.temperature_celsius.toFixed(0)+' °C'}]} as Device));return[cpu,mem,...disks,...nets,...gpus]})
+const devices=computed<Device[]>(()=>{let s=info.value;if(!s)return[];let h=Array.isArray(visibleHistory.value)?visibleHistory.value:[];let cpu:Device={id:'cpu',type:'cpu',name:t('processor'),caption:s.cpu_model,icon:'mdi:cpu-64-bit',color:color.cpu,secondaryColor:'#83cce9',value:s.cpu_usage.toFixed(0),unit:'%',values:h.map(x=>x.cpu_usage),max:100,chartLabel:t('utilization'),primaryLabel:t('utilization'),stats:cpuSpec(s)};let mem:Device={id:'memory',type:'memory',name:t('memory'),caption:formatBytes(s.memory_used)+' / '+formatBytes(s.memory_total),icon:'mdi:memory',color:color.memory,secondaryColor:'#b8a4ef',value:s.memory_usage.toFixed(0),unit:'%',values:h.map(x=>x.memory_usage),max:100,chartLabel:t('utilization'),primaryLabel:t('utilization'),stats:memSpec(s),segments:memSegments(s)};let disks=s.disks.map(d=>({id:d.id,type:'disk',name:d.mount_point||d.name,caption:d.name||d.file_system||t('diskUsage'),icon:'mdi:harddisk',color:color.disk,secondaryColor:'#efc478',value:d.usage.toFixed(0),unit:'%',values:h.map(x=>x.disks.find(y=>y.id===d.id)?.usage??null),max:100,chartLabel:t('usedCapacity'),primaryLabel:t('usedCapacity'),unavailable:d.availability.reason||t('noTelemetry'),stats:diskSpec(d)} as Device));let nets=s.network.interfaces.map(n=>{let r=store.networkRates[n.id]||{recv:0,sent:0},rates=net(n.id);return{id:n.id,type:'network',name:n.name,caption:t('received')+' '+formatRate(r.recv)+' · '+t('sent')+' '+formatRate(r.sent),icon:'mdi:lan',color:color.network,secondaryColor:'#77cfa4',value:formatRate(r.recv),unit:'',values:rates.rx,max:Math.max(1024,...rates.rx.filter((x):x is number=>x!==null)),chartLabel:t('networkTraffic'),primaryLabel:t('received'),secondaryLabel:t('sent'),unavailable:n.availability.reason,stats:netSpec(n,r)} as Device});let gpus=visibleGpus.value.map(g=>({id:'gpu:'+g.id,type:'gpu',name:g.name,caption:g.memory_total?t('gpuMemory')+' '+formatBytes(g.memory_used||0)+' / '+formatBytes(g.memory_total):g.availability.reason||'GPU',icon:'mdi:expansion-card',color:color.gpu,secondaryColor:'#efa3bd',value:g.utilization_percent===null?'—':g.utilization_percent.toFixed(0),unit:'%',values:h.map(x=>x.gpus.find(y=>y.id===g.id)?.utilization_percent??null),max:100,chartLabel:t('utilization'),primaryLabel:t('utilization'),unavailable:g.availability.reason||s.gpu_availability.reason||t('noTelemetry'),stats:gpuSpec(g)} as Device));return[cpu,mem,...disks,...nets,...gpus]})
+// Argus 的规格清单：有数据填真值，没采集的保留格子并标注原因（悬停可见），
+// 这样换机器或后端补齐字段时布局不会跳变。
+function spec(label:string,value:string,hint?:string):Spec{return hint?{label,value,hint}:{label,value}}
+function missing(label:string,hint:string):Spec{return{label,value:t('unavailable'),hint}}
+function uptimeText(boot:number):string{return boot?formatUptime(Math.floor(Date.now()/1000)-boot):t('unavailable')}
+function cpuSpec(s:SystemInfo):Spec[]{
+  const nc=t('notCollected'),ad=t('needsAdmin')
+  return[
+    spec(t('utilization'),s.cpu_usage.toFixed(0)+'%'),
+    s.cpu_frequency_mhz?spec(t('currentSpeed'),(s.cpu_frequency_mhz/1000).toFixed(2)+' GHz'):missing(t('currentSpeed'),nc),
+    missing(t('temperature'),ad),
+    missing(t('baseSpeed'),nc),
+    missing(t('powerDraw'),nc),
+    missing(t('processes'),nc),
+    missing(t('threads'),nc),
+    missing(t('slots'),nc),
+    missing(t('handles'),nc),
+    spec(t('uptime'),uptimeText(s.boot_time)),
+    missing(t('physicalCores'),nc),
+    spec(t('coresAndThreads'),String(s.cpu_count)),
+    missing(t('virtualization'),nc),
+    missing(t('cacheL1'),nc),
+    missing(t('cacheL2'),nc),
+    missing(t('cacheL3'),nc),
+  ]
+}
+function memSpec(s:SystemInfo):Spec[]{
+  const nc=t('notCollected')
+  return[
+    spec(t('inUse'),formatBytes(s.memory_used)),
+    spec(t('available'),formatBytes(Math.max(0,s.memory_total-s.memory_used))),
+    missing(t('committed'),nc),
+    missing(t('memSpeed'),nc),
+    missing(t('slotsUsed'),nc),
+    missing(t('formFactor'),nc),
+    missing(t('memType'),nc),
+    missing(t('hardwareReserved'),nc),
+    missing(t('cached'),nc),
+    missing(t('pagedPool'),nc),
+    missing(t('nonPagedPool'),nc),
+  ]
+}
+function memSegments(s:SystemInfo){
+  const total=Math.max(1,s.memory_total),used=Math.max(0,Math.min(total,s.memory_used)),free=Math.max(0,total-used)
+  return[
+    {label:t('inUse'),value:formatBytes(used),color:'var(--color-chart-2)',ratio:(used/total)*100},
+    {label:t('available'),value:formatBytes(free),color:'color-mix(in oklch, var(--color-chart-2) 18%, var(--color-card))',ratio:(free/total)*100},
+  ]
+}
+function diskSpec(d:DiskInfo):Spec[]{
+  return[
+    spec(t('usedCapacity'),formatBytes(d.used)),
+    spec(t('totalCapacity'),formatBytes(d.total)),
+    spec(t('fileSystem'),d.file_system||'—'),
+    d.read_bytes_per_sec==null?missing(t('readRate'),t('noTelemetry')):spec(t('readRate'),formatRate(d.read_bytes_per_sec)),
+    d.write_bytes_per_sec==null?missing(t('writeRate'),t('noTelemetry')):spec(t('writeRate'),formatRate(d.write_bytes_per_sec)),
+  ]
+}
+function netSpec(n:NetworkInterfaceInfo,r:{recv:number;sent:number}):Spec[]{
+  return[
+    spec(t('received'),formatRate(r.recv)),
+    spec(t('sent'),formatRate(r.sent)),
+    spec(t('totalRecv'),formatBytes(n.bytes_recv)),
+    spec(t('totalSent'),formatBytes(n.bytes_sent)),
+  ]
+}
+function gpuSpec(g:GpuInfo):Spec[]{
+  const nc=t('notCollected')
+  return[
+    g.utilization_percent==null?missing(t('utilization'),g.availability?.reason||nc):spec(t('utilization'),g.utilization_percent.toFixed(0)+'%'),
+    g.memory_total?spec(t('dedicatedGpuMemory'),formatBytes(g.memory_used||0)+' / '+formatBytes(g.memory_total)):missing(t('dedicatedGpuMemory'),nc),
+    g.power_watts==null?missing(t('powerDraw'),nc):spec(t('powerDraw'),g.power_watts.toFixed(2)+' W'),
+    missing(t('powerSource'),nc),
+    missing(t('sharedGpuMemory'),nc),
+    missing(t('engines'),nc),
+    g.driver_version?spec(t('driverVersion'),g.driver_version):missing(t('driverVersion'),nc),
+    missing(t('driverDate'),nc),
+    missing(t('directxVersion'),nc),
+  ]
+}
 const selected=computed(()=>devices.value.find(d=>d.id===selectedId.value)||devices.value[0])
 function values(d:Device,second=false){return d.type==='network'?net(d.id)[second?'tx':'rx']:d.values}
 type ChartPoint={x:number;y:number}
@@ -178,9 +259,21 @@ onUnmounted(()=>{if(timer!==null)window.clearInterval(timer);chartObserver?.disc
 .legend { display: flex; gap: 16px; margin-top: 8px; color: var(--color-muted-foreground); font-size: 12px; }
 .legend span { display: flex; align-items: center; gap: 5px; }
 .legend i { width: 14px; height: 2px; }
-.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(100px, 1fr)); gap: 10px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--color-border); }
-.stats span { display: block; color: var(--color-muted-foreground); font-size: 12px; }
-.stats b { display: block; margin-top: 4px; overflow-wrap: anywhere; font-size: 14px; font-weight: 500; }
+/* 规格网格：对齐 Argus —— 标签在上、数值在下，宽屏 4 列、窄屏 2 列 */
+.spec { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px 18px; margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--color-border); }
+.spec-cell { min-width: 0; }
+.spec-cell span { display: block; color: var(--color-muted-foreground); font-size: 12px; }
+.spec-cell b { display: block; margin-top: 3px; overflow-wrap: anywhere; font-size: 15px; font-weight: 500; }
+.spec-cell b.is-missing { color: var(--color-muted-foreground); font-weight: 400; }
+@media (max-width: 1179px) { .spec { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+/* 内存构成条 + 图例 */
+.mem-stack { margin-top: 14px; }
+.mem-bar { display: flex; height: 14px; overflow: hidden; border-radius: 4px; background: var(--color-muted); }
+.mem-stack .mem-bar { margin-bottom: 8px; }
+.mem-bar span { height: 100%; }
+.mem-legend { display: flex; flex-wrap: wrap; gap: 6px 16px; color: var(--color-muted-foreground); font-size: 12px; }
+.mem-legend i { display: inline-block; width: 9px; height: 9px; margin-right: 5px; border-radius: 2px; }
+.mem-legend b { margin-left: 4px; color: var(--color-foreground); font-weight: 500; }
 .available { color: #18a367; }
 .empty { display: grid; min-height: 110px; place-items: center; padding: 20px; color: var(--color-muted-foreground); font-size: 13px; text-align: center; }
 @media (min-width: 1180px) {
