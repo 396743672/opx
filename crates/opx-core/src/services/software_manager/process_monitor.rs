@@ -2,12 +2,29 @@ use once_cell::sync::Lazy;
 use std::sync::Mutex;
 use sysinfo::{Pid, ProcessesToUpdate, System};
 
+use crate::models::system::Availability;
+
 /// 单进程采样结果：OS 级 CPU%（0-100，f64）与物理内存字节数
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ProcessSample {
     pub pid: u32,
     pub cpu_usage: f64,
     pub mem_bytes: u64,
+}
+
+/// Read-only OS process snapshot. It deliberately omits command-line
+/// arguments so secrets cannot enter the API or persisted history.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub name: String,
+    pub parent_pid: Option<u32>,
+    pub cpu_usage: f64,
+    pub mem_bytes: u64,
+    pub status: String,
+    pub executable: Option<String>,
+    pub start_time: Option<u64>,
+    pub availability: Availability,
 }
 
 /// 跨调用缓存的 System：进程 CPU% 依赖两次 refresh 的时间差，
@@ -22,6 +39,14 @@ static PROCESS_SYS: Lazy<Mutex<System>> = Lazy::new(|| {
 /// 与 1s 实时采样共享同一实例时，落盘拿到的是那一瞬的瞬时值（多数时刻恰好空闲 → 全 0），
 /// 独立实例才能得到真正的 30s 平均。
 static PROCESS_SYS_SLOW: Lazy<Mutex<System>> = Lazy::new(|| {
+    let mut s = System::new();
+    s.refresh_processes(ProcessesToUpdate::All);
+    Mutex::new(s)
+});
+
+/// Full-list path is separate from the managed-process samplers so opening the
+/// read-only process page cannot reset their CPU delta windows.
+static PROCESS_LIST_SYS: Lazy<Mutex<System>> = Lazy::new(|| {
     let mut s = System::new();
     s.refresh_processes(ProcessesToUpdate::All);
     Mutex::new(s)
@@ -62,6 +87,28 @@ pub fn sample_processes(pids: &[u32]) -> Vec<ProcessSample> {
 /// 低频（30s 落盘）专用入口：走独立的 System 实例，得到窗口期平均 CPU。
 pub fn sample_processes_slow(pids: &[u32]) -> Vec<ProcessSample> {
     sample_with(&mut PROCESS_SYS_SLOW.lock().unwrap_or_else(|e| e.into_inner()), pids)
+}
+
+/// Enumerate all visible OS processes for the read-only monitor table.
+/// No command line is returned by design.
+pub fn list_processes() -> Vec<ProcessInfo> {
+    let mut system = PROCESS_LIST_SYS.lock().unwrap_or_else(|e| e.into_inner());
+    system.refresh_processes(ProcessesToUpdate::All);
+    system
+        .processes()
+        .iter()
+        .map(|(pid, process)| ProcessInfo {
+            pid: pid.as_u32(),
+            name: process.name().to_string_lossy().to_string(),
+            parent_pid: process.parent().map(|parent| parent.as_u32()),
+            cpu_usage: process.cpu_usage() as f64,
+            mem_bytes: process.memory(),
+            status: format!("{:?}", process.status()),
+            executable: process.exe().map(|path| path.to_string_lossy().to_string()),
+            start_time: (process.start_time() > 0).then_some(process.start_time()),
+            availability: Availability::available(),
+        })
+        .collect()
 }
 
 /// Linux 上 sysinfo 0.31 把 `/proc/<pid>/task/<tid>` 的每个线程当独立进程枚举，

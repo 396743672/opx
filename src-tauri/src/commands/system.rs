@@ -1,26 +1,15 @@
-use opx_core::models::system::{SystemInfo, HistoryPoint};
-use opx_core::services::system_monitor;
-use anyhow::Result;
+use opx_core::models::system::SystemInfo;
 
 #[tauri::command]
 pub fn system_info() -> SystemInfo {
     opx_core::services::system_monitor::info::sample_system()
 }
 
+/// Read-only full process snapshot; command-line arguments are intentionally omitted.
 #[tauri::command]
-pub fn system_history() -> Result<Vec<HistoryPoint>, String> {
-    // 文件缺失/损坏都降级为空曲线，不把错误抛给前端（采样器侧会对损坏文件留 warn 并跳过落盘）
-    let h = system_monitor::history::load_metrics(&system_monitor::history::metrics_path())
-        .unwrap_or_default();
-    Ok(h.system)
-}
-
-/// 各进程（pid 字符串键）的持久化样本，供 Dashboard 行内趋势图。
-#[tauri::command]
-pub fn process_metrics_history() -> Result<std::collections::HashMap<String, Vec<HistoryPoint>>, String> {
-    let h = system_monitor::history::load_metrics(&system_monitor::history::metrics_path())
-        .unwrap_or_default();
-    Ok(h.processes)
+pub fn list_system_processes(
+) -> Vec<opx_core::services::software_manager::process_monitor::ProcessInfo> {
+    opx_core::services::software_manager::process_monitor::list_processes()
 }
 
 /// 最近一次应用启动编排报告（无记录返回 null，前端展示空态）

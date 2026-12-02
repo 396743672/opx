@@ -1,13 +1,59 @@
 use serde::{Deserialize, Serialize};
 
+/// Availability is explicit so consumers can distinguish a supported zero from
+/// a metric that the current platform/API cannot provide.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Availability {
+    pub state: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+impl Availability {
+    pub fn available() -> Self {
+        Self {
+            state: "available".to_string(),
+            reason: None,
+        }
+    }
+
+    pub fn unavailable(reason: impl Into<String>) -> Self {
+        Self {
+            state: "unavailable".to_string(),
+            reason: Some(reason.into()),
+        }
+    }
+}
+
+impl Default for Availability {
+    fn default() -> Self {
+        Self::unavailable("Metric availability was not reported")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemInfo {
+    /// Unix epoch milliseconds for the actual OS sample.
+    #[serde(default)]
+    pub sampled_at: u64,
     pub cpu_usage: f64,
     pub memory_used: u64,
     pub memory_total: u64,
     pub memory_usage: f64,
+    #[serde(default)]
+    pub cpu_model: String,
+    #[serde(default)]
+    pub cpu_count: usize,
+    #[serde(default)]
+    pub cpu_frequency_mhz: Option<u64>,
     pub disks: Vec<DiskInfo>,
     pub network: NetworkInfo,
+    #[serde(default)]
+    pub gpus: Vec<GpuInfo>,
+    #[serde(default)]
+    pub gpu_availability: Availability,
+    #[serde(default)]
+    pub availability: Availability,
     pub os_name: String,
     pub os_version: String,
     pub hostname: String,
@@ -16,31 +62,90 @@ pub struct SystemInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiskInfo {
+    /// Stable across list reordering and safe to use as a UI key.
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
     pub mount_point: String,
+    #[serde(default)]
+    pub file_system: String,
     pub total: u64,
     pub used: u64,
     pub usage: f64,
+    #[serde(default)]
+    pub availability: Availability,
+    /// sysinfo 0.31 exposes capacity but not per-disk I/O counters.
+    #[serde(default)]
+    pub read_bytes_per_sec: Option<u64>,
+    #[serde(default)]
+    pub write_bytes_per_sec: Option<u64>,
+    #[serde(default)]
+    pub io_availability: Availability,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkInfo {
+    /// Compatibility aggregate retained for existing dashboard consumers.
     pub bytes_sent: u64,
     pub bytes_recv: u64,
+    #[serde(default)]
+    pub interfaces: Vec<NetworkInterfaceInfo>,
+    #[serde(default)]
+    pub availability: Availability,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HistoryPoint {
-    pub timestamp: u64,
-    pub cpu_usage: f64,
-    pub memory_usage: f64,
+pub struct NetworkInterfaceInfo {
+    /// Stable within the host; it is not the display label alone.
+    pub id: String,
+    pub name: String,
+    pub bytes_sent: u64,
+    pub bytes_recv: u64,
+    #[serde(default)]
+    pub availability: Availability,
 }
 
-/// 持久化指标历史（30s 粒度，保留 7 天）。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct MetricsHistory {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GpuInfo {
+    pub id: String,
+    pub name: String,
     #[serde(default)]
-    pub system: Vec<HistoryPoint>,
-    /// pid（字符串）-> 该进程的样本
+    pub utilization_percent: Option<f64>,
     #[serde(default)]
-    pub processes: std::collections::HashMap<String, Vec<HistoryPoint>>,
+    pub memory_used: Option<u64>,
+    #[serde(default)]
+    pub memory_total: Option<u64>,
+    #[serde(default)]
+    pub temperature_celsius: Option<f64>,
+    #[serde(default)]
+    pub power_watts: Option<f64>,
+    #[serde(default)]
+    pub driver_version: Option<String>,
+    #[serde(default)]
+    pub availability: Availability,
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_system_json_remains_readable() {
+        let json = r#"{
+            "cpu_usage": 12.5,
+            "memory_used": 100,
+            "memory_total": 200,
+            "memory_usage": 50,
+            "disks": [{"mount_point":"C:\\\\","total":1000,"used":400,"usage":40}],
+            "network": {"bytes_sent": 10, "bytes_recv": 20},
+            "os_name":"Windows","os_version":"11","hostname":"host","boot_time":1
+        }"#;
+        let info: SystemInfo = serde_json::from_str(json).expect("legacy system JSON must load");
+        assert_eq!(info.network.bytes_recv, 20);
+        assert!(info.network.interfaces.is_empty());
+        assert_eq!(info.sampled_at, 0);
+        assert_eq!(info.disks[0].id, "");
+    }
 }

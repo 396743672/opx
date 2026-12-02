@@ -8,10 +8,12 @@ use std::fs;
 #[tauri::command]
 pub fn get_settings() -> AppSettings {
     let path = paths::settings_path();
-    match fs::read_to_string(&path) {
+    let mut settings = match fs::read_to_string(&path) {
         Ok(content) => serde_json::from_str::<AppSettings>(&content).unwrap_or_default(),
         Err(_) => AppSettings::default(),
-    }
+    };
+    settings.normalize_monitor_settings();
+    settings
 }
 
 /// 读取 settings.json；文件缺失或内容损坏时返回默认设置（并记录告警）。
@@ -23,8 +25,9 @@ pub use opx_core::utils::settings::read_settings;
 
 /// 保存设置（原子写：写 .tmp 再 rename）
 #[tauri::command]
-pub fn save_settings(settings: AppSettings) -> Result<(), String> {
+pub fn save_settings(mut settings: AppSettings) -> Result<(), String> {
     audited!("save_settings", "all", "", {
+        settings.normalize_monitor_settings();
         let path = paths::settings_path();
         let tmp = path.with_extension("json.tmp");
         let content =

@@ -251,6 +251,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  systemStore.stopPolling()
   unlistenClose?.()
   unlistenStopComplete?.()
   unlistenTrayStop?.()

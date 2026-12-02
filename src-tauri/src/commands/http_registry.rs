@@ -72,15 +72,12 @@ pub fn build_registry<R: tauri::Runtime>(handle: &tauri::AppHandle<R>) -> Regist
         Box::pin(async move { val(config::get_autostart()) })
     });
 
-    // ===== system（4；app_version 为桌面专属不挂）=====
+    // ===== system（3；app_version 为桌面专属不挂）=====
     reg.register("system_info", |_ctx, _args| {
         Box::pin(async move { val(system::system_info()) })
     });
-    reg.register("system_history", |_ctx, _args| {
-        Box::pin(async move { ok(system::system_history()) })
-    });
-    reg.register("process_metrics_history", |_ctx, _args| {
-        Box::pin(async move { ok(system::process_metrics_history()) })
+    reg.register("list_system_processes", |_ctx, _args| {
+        Box::pin(async move { val(system::list_system_processes()) })
     });
     reg.register("get_last_startup_report", |_ctx, _args| {
         Box::pin(async move { val(system::get_last_startup_report()) })

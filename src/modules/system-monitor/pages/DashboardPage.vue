@@ -55,12 +55,27 @@
     <!-- 趋势图 -->
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-4">
       <div class="rounded-lg border border-border bg-card p-4 shadow-card">
-        <CardHeader :title="$t('cpuUsage')" :subtitle="$t('trendHint')" hide-refresh />
-        <TrendChart metric="cpu" :points="sysHistory" color-var="--color-chart-1" />
+        <CardHeader :title="$t('cpuUsage')" :subtitle="$t('liveTrendHint')" hide-refresh />
+        <LiveMetricChart metric="cpu" :points="systemStore.liveHistory" color-var="--color-chart-1" />
       </div>
       <div class="rounded-lg border border-border bg-card p-4 shadow-card">
-        <CardHeader :title="$t('memoryUsage')" :subtitle="$t('trendHint')" hide-refresh />
-        <TrendChart metric="memory" :points="sysHistory" color-var="--color-chart-2" />
+        <CardHeader :title="$t('memoryUsage')" :subtitle="$t('liveTrendHint')" hide-refresh />
+        <LiveMetricChart metric="memory" :points="systemStore.liveHistory" color-var="--color-chart-2" />
+      </div>
+    </div>
+
+    <!-- GPU 能力明确显示，不把不支持的传感器伪装成 0 -->
+    <div class="rounded-lg border border-border bg-card p-4 shadow-card mb-4">
+      <CardHeader :title="$t('gpu')" hide-refresh />
+      <div v-if="visibleGpus.length" class="grid grid-cols-1 md:grid-cols-2 gap-3">
+        <div v-for="gpu in visibleGpus" :key="gpu.id" class="flex items-center justify-between gap-3 text-sm">
+          <span class="flex min-w-0 items-center gap-2"><Icon icon="mdi:expansion-card" class="text-primary" /><span class="truncate">{{ gpu.name }}</span></span>
+          <span class="text-xs text-muted-foreground tnum">{{ gpu.utilization_percent == null ? $t('unavailable') : String(gpu.utilization_percent.toFixed(0)) + '%' }}</span>
+        </div>
+      </div>
+      <div v-else class="flex items-start gap-2 text-sm text-muted-foreground">
+        <Icon icon="mdi:information-outline" class="mt-0.5 shrink-0" />
+        <span>{{ systemInfo?.gpu_availability?.reason || $t('gpuTelemetryUnavailable') }}</span>
       </div>
     </div>
 
@@ -70,6 +85,12 @@
       <div class="rounded-lg border border-border bg-card p-4 shadow-card">
         <CardHeader :title="$t('systemInfo')" hide-refresh />
         <dl class="space-y-2.5 text-sm">
+          <div class="flex justify-between gap-2">
+            <dt class="text-muted-foreground">{{ $t('processor') }}</dt>
+            <dd class="max-w-[65%] text-right truncate" :title="systemInfo?.cpu_model">
+              {{ systemInfo?.cpu_model || $t('unavailable') }} · {{ systemInfo?.cpu_count || 0 }} {{ $t('cores') }}
+            </dd>
+          </div>
           <div class="flex justify-between gap-2">
             <dt class="text-muted-foreground">{{ $t('os') }}</dt>
             <dd class="text-right truncate">{{ systemInfo?.os_name }} {{ systemInfo?.os_version }}</dd>
@@ -93,7 +114,7 @@
       <div class="rounded-lg border border-border bg-card p-4 shadow-card">
         <CardHeader :title="$t('diskUsage')" hide-refresh />
         <div class="space-y-3">
-          <div v-for="disk in systemInfo?.disks" :key="disk.mount_point">
+          <div v-for="disk in systemInfo?.disks" :key="disk.id || disk.mount_point">
             <ProgressBar
               :label="disk.mount_point"
               :value="disk.usage"
@@ -123,6 +144,18 @@
               <Icon icon="mdi:arrow-down-bold" class="text-info" />{{ $t('networkDown') }}
             </span>
             <span class="tnum">{{ formatRate(systemStore.netRecvRate) }}</span>
+          </div>
+          <div v-if="systemInfo?.network.interfaces?.length" class="border-t border-border pt-3 space-y-2 text-xs">
+            <div v-for="network in systemInfo.network.interfaces" :key="network.id" class="flex items-center justify-between gap-2">
+              <span class="flex min-w-0 items-center gap-1.5 text-muted-foreground">
+                <Icon icon="mdi:ethernet" class="shrink-0" />
+                <span class="truncate">{{ network.name }}</span>
+              </span>
+              <span class="tnum shrink-0 text-muted-foreground">
+                {{ formatRate(systemStore.networkRates[network.id]?.recv ?? 0) }} ↓
+                {{ formatRate(systemStore.networkRates[network.id]?.sent ?? 0) }} ↑
+              </span>
+            </div>
           </div>
           <div class="border-t border-border pt-3 space-y-2 text-xs text-muted-foreground">
             <div class="flex justify-between">
@@ -262,15 +295,15 @@ import { invoke } from '@/utils/ipc'
 import { listen, type UnlistenFn } from '@/utils/transport'
 import { useSystemStore } from '@/stores/system'
 import { useRunningSoftware } from '@/composables/useRunningSoftware'
-import type { HistoryPoint } from '@/models/system'
 import type { StartupItemReport, StartupItemStatus, StartupReport } from '@/models/startup'
 import { useI18n } from 'vue-i18n'
 import StatCard from '@/components/StatCard.vue'
 import CardHeader from '@/components/CardHeader.vue'
-import TrendChart from '@/components/TrendChart.vue'
+import LiveMetricChart from '@/components/LiveMetricChart.vue'
 import ProgressBar from '@/components/ProgressBar.vue'
 import { Icon } from '@iconify/vue'
 import { formatBytes, formatRate, formatUptime, formatBootTime } from '@/utils/format'
+import { visibleGpuAdapters } from '@/models/system'
 
 const { t } = useI18n()
 const systemStore = useSystemStore()
@@ -279,18 +312,8 @@ const { runningSoftware, runningApps } = useRunningSoftware()
 const showRunningList = ref(false)
 const runningTotal = computed(() => runningSoftware.value.length + runningApps.value.length)
 
-// 趋势曲线读后端持久化序列（30s 粒度），前端不再累积历史、不做告警判定
-const sysHistory = ref<HistoryPoint[]>([])
-
-async function loadMetricsHistory() {
-  try {
-    sysHistory.value = await invoke<HistoryPoint[]>('system_history')
-  } catch {
-    // 首次尚无历史文件：保持空数组即可
-  }
-}
-
 const systemInfo = computed(() => systemStore.systemInfo)
+const visibleGpus = computed(() => visibleGpuAdapters(systemInfo.value?.gpus ?? []))
 
 // ===== 最近一次启动报告（开机统一启动编排的结果）=====
 // 后端已把报告落盘（startup_report.json），这里读回显；启动尚未结束时靠
@@ -366,7 +389,6 @@ const bootTimeStr = computed(() =>
 /* 运行时长 */
 const nowTick = ref(Date.now())
 let tickTimer: number | null = null
-let metricsTimer: number | null = null
 const uptime = computed(() => {
   const boot = systemInfo.value?.boot_time
   if (!boot) return '-'
@@ -377,9 +399,6 @@ onMounted(() => {
   tickTimer = window.setInterval(() => {
     nowTick.value = Date.now()
   }, 1000)
-  // 趋势曲线：读后端持久化序列，与后端采样间隔一致（30s）
-  loadMetricsHistory()
-  metricsTimer = window.setInterval(loadMetricsHistory, 30_000)
   // 启动报告：先读落盘结果，再订阅实时进度（应用刚启动时报告可能仍在生成）
   loadStartupReport()
   listen<StartupItemReport>('startup-progress', (event) => {
@@ -397,7 +416,6 @@ onMounted(() => {
 
 onUnmounted(() => {
   if (tickTimer) clearInterval(tickTimer)
-  if (metricsTimer) clearInterval(metricsTimer)
   unlistenStartupProgress?.()
 })
 </script>

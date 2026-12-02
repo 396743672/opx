@@ -6,6 +6,9 @@ export enum CloseWindowAction {
 export type ThemeMode = 'auto' | 'light' | 'dark' | 'warm'
 export type Language = 'zh-CN' | 'en-US'
 
+export type MonitorAnimationMode = 'smooth' | 'balanced' | 'power_saver' | 'off'
+export type MonitorChartFps = '15' | '30' | '60' | 'display'
+
 export interface AppSettings {
   theme: string
   language: Language
@@ -24,8 +27,13 @@ export interface AppSettings {
   alert_system_mem: number
   alert_process_cpu: number
   alert_process_mem: number
-  /** 指标历史保留天数（监控趋势曲线），默认 7 */
-  metrics_retain_days: number
+  /** 前台实时监控采样间隔（毫秒） */
+  monitor_collect_interval_ms: number
+  monitor_animation_mode: MonitorAnimationMode
+  monitor_chart_fps: MonitorChartFps
+  monitor_history_window_secs: number
+  monitor_background_interval_ms: number
+  monitor_reduce_when_hidden: boolean
   /** 每实例快照滚动保留数量（备份），默认 5 */
   snapshot_keep: number
   alert_webhook_url: string

@@ -129,6 +129,66 @@
 
       <!-- ===== 监控与告警 ===== -->
       <div v-show="activeTab === 'monitor'">
+        <div class="px-5 pt-4 pb-1">
+          <h3 class="text-sm font-semibold tracking-tight">{{ $t('monitorPerformance') }}</h3>
+          <p class="mt-1 max-w-2xl text-xs leading-relaxed text-muted-foreground">
+            {{ $t('monitorFpsHint') }} {{ $t('monitorAlertHint') }}
+          </p>
+        </div>
+        <div class="px-5 pb-4 divide-y divide-border">
+          <label for="monitor-collect-interval" class="flex items-center justify-between gap-4 py-3">
+            <span class="text-sm">{{ $t('monitorCollectInterval') }}</span>
+            <select id="monitor-collect-interval" v-model.number="monitorCollectIntervalValue" class="h-8 max-w-36 px-2 text-sm rounded-md bg-muted border border-border outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-ring/40 cursor-pointer">
+              <option :value="250">{{ $t('monitorInterval250ms') }}</option>
+              <option :value="500">{{ $t('monitorInterval500ms') }}</option>
+              <option :value="1000">{{ $t('monitorInterval1s') }}</option>
+              <option :value="2000">{{ $t('monitorInterval2s') }}</option>
+              <option :value="5000">{{ $t('monitorInterval5s') }}</option>
+            </select>
+          </label>
+          <label for="monitor-animation-mode" class="flex items-center justify-between gap-4 py-3">
+            <span class="text-sm">{{ $t('monitorAnimationMode') }}</span>
+            <select id="monitor-animation-mode" v-model="monitorAnimationModeValue" class="h-8 max-w-40 px-2 text-sm rounded-md bg-muted border border-border outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-ring/40 cursor-pointer">
+              <option value="smooth">{{ $t('monitorAnimationSmooth') }}</option>
+              <option value="balanced">{{ $t('monitorAnimationBalanced') }}</option>
+              <option value="power_saver">{{ $t('monitorAnimationPowerSaver') }}</option>
+              <option value="off">{{ $t('monitorAnimationOff') }}</option>
+            </select>
+          </label>
+          <label for="monitor-chart-fps" class="flex items-center justify-between gap-4 py-3">
+            <span class="text-sm">{{ $t('monitorChartFps') }}</span>
+            <select id="monitor-chart-fps" v-model="monitorChartFpsValue" class="h-8 max-w-40 px-2 text-sm rounded-md bg-muted border border-border outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-ring/40 cursor-pointer">
+              <option value="15">{{ $t('monitorFps15') }}</option>
+              <option value="30">{{ $t('monitorFps30') }}</option>
+              <option value="60">{{ $t('monitorFps60') }}</option>
+              <option value="display">{{ $t('monitorFpsDisplay') }}</option>
+            </select>
+          </label>
+          <label for="monitor-history-window" class="flex items-center justify-between gap-4 py-3">
+            <span class="text-sm">{{ $t('monitorHistoryWindow') }}</span>
+            <select id="monitor-history-window" v-model.number="monitorHistoryWindowValue" class="h-8 max-w-40 px-2 text-sm rounded-md bg-muted border border-border outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-ring/40 cursor-pointer">
+              <option :value="60">{{ $t('monitorWindow60s') }}</option>
+              <option :value="300">{{ $t('monitorWindow5m') }}</option>
+              <option :value="900">{{ $t('monitorWindow15m') }}</option>
+              <option :value="3600">{{ $t('monitorWindow1h') }}</option>
+            </select>
+          </label>
+          <div class="flex items-center justify-between gap-4 py-3">
+            <span class="text-sm">{{ $t('monitorReduceWhenHidden') }}</span>
+            <SwitchBtn v-model="monitorReduceWhenHiddenValue" :aria-label="$t('monitorReduceWhenHidden')" />
+          </div>
+          <label for="monitor-background-interval" class="flex items-center justify-between gap-4 py-3">
+            <span class="text-sm">{{ $t('monitorBackgroundInterval') }}</span>
+            <select id="monitor-background-interval" v-model.number="monitorBackgroundIntervalValue" :disabled="!monitorReduceWhenHiddenValue" class="h-8 max-w-40 px-2 text-sm rounded-md bg-muted border border-border outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-ring/40 enabled:cursor-pointer disabled:opacity-50">
+              <option :value="1000">{{ $t('monitorInterval1s') }}</option>
+              <option :value="2000">{{ $t('monitorInterval2s') }}</option>
+              <option :value="5000">{{ $t('monitorInterval5s') }}</option>
+              <option :value="10000">{{ $t('monitorInterval10s') }}</option>
+              <option :value="30000">{{ $t('monitorInterval30s') }}</option>
+            </select>
+          </label>
+        </div>
+
         <!-- 告警阈值 -->
         <div class="px-5 pt-4 pb-1">
           <h3 class="text-sm font-semibold tracking-tight">{{ $t('alertThresholds') }}</h3>
@@ -173,19 +233,6 @@
               max="100"
               class="h-8 px-2 w-20 text-sm rounded-md bg-muted border border-border outline-none focus:border-primary"
             />
-          </div>
-          <div class="flex items-center justify-between gap-4 py-3">
-            <span class="text-sm">{{ $t('metricsRetainDays') }}</span>
-            <div class="flex items-center gap-2">
-              <input
-                v-model.number="metricsRetainDaysValue"
-                type="number"
-                min="1"
-                max="90"
-                class="h-8 px-2 w-20 text-sm rounded-md bg-muted border border-border outline-none focus:border-primary"
-              />
-              <span class="text-xs text-muted-foreground">{{ $t('daysUnit') }}</span>
-            </div>
           </div>
           <div class="flex items-center justify-between gap-4 py-3">
             <span class="text-sm">{{ $t('snapshotKeep') }}</span>
@@ -603,7 +650,7 @@ import { listen, isDesktop, getTransport, type UnlistenFn } from '@/utils/transp
 import { toast } from '@/composables/useToast'
 import { useSettingsStore } from '@/stores/settings'
 import { useLockStore } from '@/stores/lock'
-import { CloseWindowAction, type ThemeMode, type Language } from '@/models/settings'
+import { CloseWindowAction, type ThemeMode, type Language, type MonitorAnimationMode, type MonitorChartFps } from '@/models/settings'
 import PageHeader from '@/components/PageHeader.vue'
 import SwitchBtn from '@/components/SwitchBtn.vue'
 import CategoryTabs, { type CategoryTab } from '@/modules/software-manager/components/CategoryTabs.vue'
@@ -646,8 +693,13 @@ const alertSystemCpuValue = ref(90)
 const alertSystemMemValue = ref(90)
 const alertProcessCpuValue = ref(90)
 const alertProcessMemValue = ref(90)
-const metricsRetainDaysValue = ref(7)
 const snapshotKeepValue = ref(5)
+const monitorCollectIntervalValue = ref(1000)
+const monitorAnimationModeValue = ref<MonitorAnimationMode>('balanced')
+const monitorChartFpsValue = ref<MonitorChartFps>('60')
+const monitorHistoryWindowValue = ref(60)
+const monitorBackgroundIntervalValue = ref(5000)
+const monitorReduceWhenHiddenValue = ref(true)
 const webhookUrlValue = ref('')
 const webhookFormatValue = ref('json')
 const webhookSecretValue = ref('')
@@ -884,8 +936,13 @@ watch(
       alertSystemMemValue.value = s.alert_system_mem ?? 90
       alertProcessCpuValue.value = s.alert_process_cpu ?? 90
       alertProcessMemValue.value = s.alert_process_mem ?? 90
-      metricsRetainDaysValue.value = s.metrics_retain_days ?? 7
       snapshotKeepValue.value = s.snapshot_keep ?? 5
+      monitorCollectIntervalValue.value = s.monitor_collect_interval_ms ?? 1000
+      monitorAnimationModeValue.value = s.monitor_animation_mode ?? 'balanced'
+      monitorChartFpsValue.value = s.monitor_chart_fps ?? '60'
+      monitorHistoryWindowValue.value = s.monitor_history_window_secs ?? 60
+      monitorBackgroundIntervalValue.value = s.monitor_background_interval_ms ?? 5000
+      monitorReduceWhenHiddenValue.value = s.monitor_reduce_when_hidden ?? true
       webhookUrlValue.value = s.alert_webhook_url || ''
       webhookFormatValue.value = s.alert_webhook_format || 'json'
       webhookSecretValue.value = s.alert_webhook_secret || ''
@@ -926,7 +983,7 @@ watch(themeValue, (mode) => {
 let saveTimer: ReturnType<typeof setTimeout> | undefined
 
 watch(
-  [closeActionValue, askOnCloseValue, githubProxyValue, proxyValue, autoCheckUpdateValue, acmeStagingValue, alertSystemCpuValue, alertSystemMemValue, alertProcessCpuValue, alertProcessMemValue, metricsRetainDaysValue, snapshotKeepValue, webhookUrlValue, webhookFormatValue, webhookSecretValue, smtpEnabledValue, smtpHostValue, smtpPortValue, smtpUserValue, smtpPassValue, smtpToValue, ddnsEnabledValue, ddnsProviderValue, ddnsCloudflareTokenValue, ddnsAliyunKeyValue, ddnsAliyunSecretValue, ddnsDnspodIdValue, ddnsDnspodKeyValue, ddnsHuaweiKeyValue, ddnsHuaweiSecretValue, ddnsDomainsText, ddnsIpv6Value, webEnabledValue, webPortValue, webLanAccessValue, serviceBindValue],
+  [closeActionValue, askOnCloseValue, githubProxyValue, proxyValue, autoCheckUpdateValue, acmeStagingValue, alertSystemCpuValue, alertSystemMemValue, alertProcessCpuValue, alertProcessMemValue, snapshotKeepValue, monitorCollectIntervalValue, monitorAnimationModeValue, monitorChartFpsValue, monitorHistoryWindowValue, monitorBackgroundIntervalValue, monitorReduceWhenHiddenValue, webhookUrlValue, webhookFormatValue, webhookSecretValue, smtpEnabledValue, smtpHostValue, smtpPortValue, smtpUserValue, smtpPassValue, smtpToValue, ddnsEnabledValue, ddnsProviderValue, ddnsCloudflareTokenValue, ddnsAliyunKeyValue, ddnsAliyunSecretValue, ddnsDnspodIdValue, ddnsDnspodKeyValue, ddnsHuaweiKeyValue, ddnsHuaweiSecretValue, ddnsDomainsText, ddnsIpv6Value, webEnabledValue, webPortValue, webLanAccessValue, serviceBindValue],
   () => {
     clearTimeout(saveTimer)
     saveTimer = setTimeout(save, 400)
@@ -952,12 +1009,12 @@ async function save() {
   settingsStore.settings.alert_system_mem = alertSystemMemValue.value
   settingsStore.settings.alert_process_cpu = alertProcessCpuValue.value
   settingsStore.settings.alert_process_mem = alertProcessMemValue.value
-  // 指标保留天数归一 [1,90]，非法值回落 7（清空输入同理，防止 '' 写坏 settings.json）
-  metricsRetainDaysValue.value =
-    Number(metricsRetainDaysValue.value) >= 1 && Number(metricsRetainDaysValue.value) <= 90
-      ? Number(metricsRetainDaysValue.value)
-      : 7
-  settingsStore.settings.metrics_retain_days = metricsRetainDaysValue.value
+  settingsStore.settings.monitor_collect_interval_ms = monitorCollectIntervalValue.value
+  settingsStore.settings.monitor_animation_mode = monitorAnimationModeValue.value
+  settingsStore.settings.monitor_chart_fps = monitorChartFpsValue.value
+  settingsStore.settings.monitor_history_window_secs = monitorHistoryWindowValue.value
+  settingsStore.settings.monitor_background_interval_ms = monitorBackgroundIntervalValue.value
+  settingsStore.settings.monitor_reduce_when_hidden = monitorReduceWhenHiddenValue.value
   // 快照保留数量归一 [1,50]，非法值回落 5（防止 '' 写坏 settings.json）
   snapshotKeepValue.value =
     Number(snapshotKeepValue.value) >= 1 && Number(snapshotKeepValue.value) <= 50

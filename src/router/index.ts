@@ -13,6 +13,12 @@ const routes = [
     meta: { title: 'systemMonitor' },
   },
   {
+    path: '/performance',
+    name: 'performance',
+    component: () => import('@/modules/system-monitor/pages/PerformancePage.vue'),
+    meta: { title: 'performance' },
+  },
+  {
     path: '/monitor',
     name: 'monitor',
     component: () => import('@/modules/monitor/pages/MonitorCenterPage.vue'),

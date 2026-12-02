@@ -99,7 +99,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useSettingsStore } from '@/stores/settings'
 import { useSystemStore } from '@/stores/system'
 import { useLockStore } from '@/stores/lock'
@@ -211,12 +211,6 @@ onMounted(async () => {
     try { maximized.value = await w.isMaximized() } catch {}
     try { await w.onResized(() => { w.isMaximized().then(v => maximized.value = v) }) } catch {}
   }
-  // 与窗口无关：Web 端也要跑指标轮询（此前被上面那句抛错挡在这里，永远不启动）
-  systemStore.startPolling()
-})
-
-onUnmounted(() => {
-  systemStore.stopPolling()
 })
 </script>
 

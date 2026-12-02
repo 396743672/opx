@@ -1,103 +1,289 @@
 import { defineStore } from 'pinia'
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { invoke } from '@/utils/ipc'
-import type { SystemInfo } from '@/models/system'
-import type { ProcessSample } from '@/models/process'
+import type { ProcessSample, SystemProcessInfo } from '@/models/process'
+import type { NetworkInterfaceInfo, SystemInfo } from '@/models/system'
+import { useSettingsStore } from '@/stores/settings'
 
-const POLL_INTERVAL = 1000
+const DEFAULT_COLLECT_INTERVAL_MS = 1000
+const DEFAULT_BACKGROUND_INTERVAL_MS = 5000
+const MAX_LIVE_SAMPLES = 20_000
+
+type NetworkCounters = {
+  sent: number
+  recv: number
+  timestamp: number
+  interfaces: Record<string, Pick<NetworkInterfaceInfo, 'bytes_sent' | 'bytes_recv'>>
+}
+
+type NetworkRate = { sent: number; recv: number }
+
+function normalizeSystemInfo(raw: SystemInfo): SystemInfo {
+  return {
+    ...raw,
+    sampled_at: raw.sampled_at || Date.now(),
+    gpus: raw.gpus ?? [],
+    gpu_availability: raw.gpu_availability ?? {
+      state: 'unavailable',
+      reason: 'GPU telemetry is unavailable',
+    },
+    availability: raw.availability ?? { state: 'available' },
+    network: {
+      ...raw.network,
+      interfaces: raw.network?.interfaces ?? [],
+      availability: raw.network?.availability ?? { state: 'available' },
+    },
+    disks: (raw.disks ?? []).map((disk) => ({
+      ...disk,
+      id: disk.id || `disk:${disk.mount_point}`,
+      name: disk.name ?? '',
+      file_system: disk.file_system ?? '',
+      availability: disk.availability ?? { state: 'available' },
+      read_bytes_per_sec: disk.read_bytes_per_sec ?? null,
+      write_bytes_per_sec: disk.write_bytes_per_sec ?? null,
+      io_availability: disk.io_availability ?? {
+        state: 'unavailable',
+        reason: 'Disk I/O telemetry is unavailable',
+      },
+    })),
+  }
+}
+
+function positiveCounterDelta(previous: number, current: number, elapsedMs: number): number | null {
+  if (!Number.isFinite(elapsedMs) || elapsedMs <= 0 || current < previous) return null
+  return ((current - previous) * 1000) / elapsedMs
+}
 
 export const useSystemStore = defineStore('system', () => {
+  const settingsStore = useSettingsStore()
   const systemInfo = ref<SystemInfo | null>(null)
-
+  const liveHistory = ref<SystemInfo[]>([])
   const loading = ref(false)
   const lastUpdated = ref<number>(0)
-
-  /** 最近一次整机内存总量，用于内存占比归一化 */
   const memTotal = ref(0)
+  const netSentRate = ref(0)
+  const netRecvRate = ref(0)
+  const networkRates = ref<Record<string, NetworkRate>>({})
+  const processSamples = ref<Record<string, ProcessSample>>({})
+  const systemProcesses = ref<SystemProcessInfo[]>([])
 
-  // 进程采样：一次 invoke 批量采样所有 pid，只返回实时样本（趋势历史由后端持久化）
-  async function sampleProcesses(pids: number[]) {
+  const registeredProcessPids = new Set<number>()
+  let previousNetwork: NetworkCounters | null = null
+  let timer: number | null = null
+  let running = false
+  let inFlight: Promise<void> | null = null
+  let processListEnabled = false
+  let processListUpdatedAt = 0
+  let processListInFlight: Promise<void> | null = null
+
+  const cpuUsage = computed(() => systemInfo.value?.cpu_usage ?? 0)
+  const memoryUsage = computed(() => systemInfo.value?.memory_usage ?? 0)
+  const diskUsage = computed(() => {
+    const disks = systemInfo.value?.disks
+    if (!disks || disks.length === 0) return 0
+    return disks.reduce((sum, disk) => sum + disk.usage, 0) / disks.length
+  })
+
+  function foregroundInterval(): number {
+    const configured = settingsStore.settings?.monitor_collect_interval_ms
+    return [250, 500, 1000, 2000, 5000].includes(configured ?? -1)
+      ? configured as number
+      : DEFAULT_COLLECT_INTERVAL_MS
+  }
+
+  function effectiveInterval(): number {
+    const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden'
+    const reduce = settingsStore.settings?.monitor_reduce_when_hidden ?? true
+    if (!hidden || !reduce) return foregroundInterval()
+    const configured = settingsStore.settings?.monitor_background_interval_ms
+    return [1000, 2000, 5000, 10000, 30000].includes(configured ?? -1)
+      ? configured as number
+      : DEFAULT_BACKGROUND_INTERVAL_MS
+  }
+
+  function historyWindowMs(): number {
+    const seconds = settingsStore.settings?.monitor_history_window_secs
+    return ([60, 300, 900, 3600] as number[]).includes(seconds ?? -1)
+      ? (seconds as number) * 1000
+      : 60_000
+  }
+
+  function recordLiveSample(info: SystemInfo) {
+    const cutoff = info.sampled_at - historyWindowMs()
+    const next = [...liveHistory.value, info].filter((sample) => sample.sampled_at >= cutoff)
+    if (next.length > MAX_LIVE_SAMPLES) next.splice(0, next.length - MAX_LIVE_SAMPLES)
+    liveHistory.value = next
+  }
+
+  function updateNetworkRates(info: SystemInfo) {
+    const timestamp = info.sampled_at || Date.now()
+    const interfaces = info.network?.interfaces ?? []
+    const nextRates: Record<string, NetworkRate> = {}
+
+    if (previousNetwork) {
+      const elapsedMs = timestamp - previousNetwork.timestamp
+      if (interfaces.length > 0 || Object.keys(previousNetwork.interfaces).length > 0) {
+        for (const current of interfaces) {
+          const previous = previousNetwork.interfaces[current.id]
+          if (!previous) continue
+          const sent = positiveCounterDelta(previous.bytes_sent, current.bytes_sent, elapsedMs)
+          const recv = positiveCounterDelta(previous.bytes_recv, current.bytes_recv, elapsedMs)
+          if (sent !== null || recv !== null) {
+            nextRates[current.id] = { sent: sent ?? 0, recv: recv ?? 0 }
+          }
+        }
+      } else {
+        const sent = positiveCounterDelta(previousNetwork.sent, info.network.bytes_sent, elapsedMs)
+        const recv = positiveCounterDelta(previousNetwork.recv, info.network.bytes_recv, elapsedMs)
+        netSentRate.value = sent ?? 0
+        netRecvRate.value = recv ?? 0
+      }
+    }
+
+    if (interfaces.length > 0 || Object.keys(nextRates).length > 0) {
+      netSentRate.value = Object.values(nextRates).reduce((sum, rate) => sum + rate.sent, 0)
+      netRecvRate.value = Object.values(nextRates).reduce((sum, rate) => sum + rate.recv, 0)
+    }
+    networkRates.value = nextRates
+    previousNetwork = {
+      sent: info.network.bytes_sent,
+      recv: info.network.bytes_recv,
+      timestamp,
+      interfaces: Object.fromEntries(
+        interfaces.map((item) => [item.id, { bytes_sent: item.bytes_sent, bytes_recv: item.bytes_recv }]),
+      ),
+    }
+  }
+
+  async function refreshSystemProcessList(): Promise<void> {
+    if (processListInFlight) return processListInFlight
+    const request = (async () => {
+      try {
+        systemProcesses.value = await invoke<SystemProcessInfo[]>('list_system_processes')
+        processListUpdatedAt = Date.now()
+      } catch (error) {
+        console.error('system process list failed:', error)
+      }
+    })()
+    const tracked = request.finally(() => {
+      if (processListInFlight === tracked) processListInFlight = null
+    })
+    processListInFlight = tracked
+    return tracked
+  }
+
+  function setProcessListEnabled(enabled: boolean) {
+    processListEnabled = enabled
+    if (enabled && systemProcesses.value.length === 0) void refreshSystemProcessList()
+  }
+
+  async function sampleProcesses(pids: number[]): Promise<ProcessSample[]> {
     if (pids.length === 0) return []
     try {
-      return await invoke<ProcessSample[]>('sample_process_resources', { pids })
-    } catch (e) {
-      console.error('process sample failed:', e)
+      const samples = await invoke<ProcessSample[]>('sample_process_resources', { pids })
+      const next = { ...processSamples.value }
+      for (const sample of samples) next[String(sample.pid)] = sample
+      processSamples.value = next
+      return samples
+    } catch (error) {
+      console.error('process sample failed:', error)
       return []
     }
   }
 
-  /** 上一次网络字节，用于计算实时速率 */
-  let prevNet: { sent: number; recv: number; ts: number } | null = null
-  const netSentRate = ref(0) // bytes/s
-  const netRecvRate = ref(0) // bytes/s
-
-  let timer: number | null = null
-
-  const cpuUsage = computed(() => systemInfo.value?.cpu_usage ?? 0)
-  const memoryUsage = computed(() => systemInfo.value?.memory_usage ?? 0)
-
-  /** 磁盘聚合使用率（取所有挂载点平均） */
-  const diskUsage = computed(() => {
-    const disks = systemInfo.value?.disks
-    if (!disks || disks.length === 0) return 0
-    return disks.reduce((s, d) => s + d.usage, 0) / disks.length
-  })
-
-  async function fetchAll() {
-    loading.value = true
-    try {
-      const info = await invoke<SystemInfo>('system_info')
-      systemInfo.value = info
-      if (info.memory_total) memTotal.value = info.memory_total
-
-      // 计算网络速率
-      const now = Date.now()
-      if (prevNet && info.network) {
-        const dt = (now - prevNet.ts) / 1000
-        if (dt > 0) {
-          netSentRate.value = Math.max(
-            0,
-            (info.network.bytes_sent - prevNet.sent) / dt
-          )
-          netRecvRate.value = Math.max(
-            0,
-            (info.network.bytes_recv - prevNet.recv) / dt
-          )
-        }
-      }
-      if (info.network) {
-        prevNet = {
-          sent: info.network.bytes_sent,
-          recv: info.network.bytes_recv,
-          ts: now,
-        }
-      }
-
-      lastUpdated.value = now
-    } finally {
-      loading.value = false
+  function setProcessPids(pids: number[]) {
+    registeredProcessPids.clear()
+    for (const pid of pids) {
+      if (Number.isInteger(pid) && pid > 0) registeredProcessPids.add(pid)
     }
+  }
+
+  async function fetchAll(): Promise<void> {
+    if (inFlight) return inFlight
+    const request = (async () => {
+      loading.value = true
+      try {
+        const raw = await invoke<SystemInfo>('system_info')
+        const info = normalizeSystemInfo(raw)
+        systemInfo.value = info
+        if (info.memory_total > 0) memTotal.value = info.memory_total
+        updateNetworkRates(info)
+        recordLiveSample(info)
+        lastUpdated.value = info.sampled_at || Date.now()
+
+        const pids = [...registeredProcessPids]
+        if (pids.length > 0) await sampleProcesses(pids)
+        if (processListEnabled && Date.now() - processListUpdatedAt >= 5_000) {
+          await refreshSystemProcessList()
+        }
+      } catch (error) {
+        // Keep the last valid snapshot on transport/permission failures; the
+        // UI can continue to show the last-update timestamp instead of zeros.
+        console.error('system sample failed:', error)
+      } finally {
+        loading.value = false
+      }
+    })()
+    const tracked = request.finally(() => {
+      if (inFlight === tracked) inFlight = null
+    })
+    inFlight = tracked
+    return tracked
+  }
+
+  function scheduleNext() {
+    if (!running) return
+    if (timer !== null) window.clearTimeout(timer)
+    timer = window.setTimeout(async () => {
+      timer = null
+      await fetchAll()
+      scheduleNext()
+    }, effectiveInterval())
+  }
+
+  function onVisibilityChange() {
+    if (running) scheduleNext()
   }
 
   function startPolling() {
-    if (timer !== null) return
-    fetchAll()
-    timer = window.setInterval(fetchAll, POLL_INTERVAL)
+    if (running) return
+    running = true
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    void fetchAll().finally(scheduleNext)
   }
 
   function stopPolling() {
+    running = false
     if (timer !== null) {
-      clearInterval(timer)
+      window.clearTimeout(timer)
       timer = null
     }
+    document.removeEventListener('visibilitychange', onVisibilityChange)
   }
+
+  watch(
+    () => [
+      settingsStore.settings?.monitor_collect_interval_ms,
+      settingsStore.settings?.monitor_background_interval_ms,
+      settingsStore.settings?.monitor_reduce_when_hidden,
+      settingsStore.settings?.monitor_history_window_secs,
+    ],
+    () => {
+      if (running) scheduleNext()
+      if (systemInfo.value) recordLiveSample(systemInfo.value)
+    },
+  )
 
   return {
     systemInfo,
+    liveHistory,
     loading,
     lastUpdated,
     netSentRate,
     netRecvRate,
+    networkRates,
+    processSamples,
+    systemProcesses,
     cpuUsage,
     memoryUsage,
     diskUsage,
@@ -106,5 +292,8 @@ export const useSystemStore = defineStore('system', () => {
     startPolling,
     stopPolling,
     sampleProcesses,
+    setProcessPids,
+    refreshSystemProcessList,
+    setProcessListEnabled,
   }
 })
