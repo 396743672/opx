@@ -215,6 +215,7 @@ fn collect_system_info(
         os_version: System::os_version().unwrap_or_else(|| "Unknown".to_string()),
         hostname: System::host_name().unwrap_or_else(|| "Unknown".to_string()),
         boot_time: System::boot_time(),
+        specs: super::specs::collect(),
     }
 }
 

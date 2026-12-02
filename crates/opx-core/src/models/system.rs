@@ -35,8 +35,7 @@ impl Default for Availability {
 pub struct SystemInfo {
     /// Unix epoch milliseconds for the actual OS sample.
     #[serde(default)]
-    pub sampled_at: u64,
-    pub cpu_usage: f64,
+    pub sampled_at: u64,    pub cpu_usage: f64,
     pub memory_used: u64,
     pub memory_total: u64,
     pub memory_usage: f64,
@@ -58,6 +57,81 @@ pub struct SystemInfo {
     pub os_version: String,
     pub hostname: String,
     pub boot_time: u64,
+    /// 硬件规格（Argus 性能页那一组字段）。按平台可能大面积留空。
+    #[serde(default)]
+    pub specs: SystemSpecs,
+}
+
+/// CPU 规格：平台相关的静态信息 + 每秒可采的动态计数。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CpuSpec {
+    #[serde(default)]
+    pub temperature_celsius: Option<f64>,
+    /// 基准（额定）主频，不是当前主频。
+    #[serde(default)]
+    pub base_frequency_mhz: Option<u64>,
+    #[serde(default)]
+    pub socket: Option<String>,
+    /// 物理核数；`SystemInfo::cpu_count` 是逻辑处理器数。
+    #[serde(default)]
+    pub physical_cores: Option<u32>,
+    #[serde(default)]
+    pub virtualization: Option<bool>,
+    #[serde(default)]
+    pub l1_cache_kb: Option<u64>,
+    #[serde(default)]
+    pub l2_cache_kb: Option<u64>,
+    #[serde(default)]
+    pub l3_cache_kb: Option<u64>,
+    #[serde(default)]
+    pub processes: Option<u32>,
+    #[serde(default)]
+    pub threads: Option<u32>,
+    /// Windows 专有概念，其他平台恒为 None。
+    #[serde(default)]
+    pub handles: Option<u64>,
+    #[serde(default)]
+    pub power_watts: Option<f64>,
+}
+
+/// 内存规格与构成。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MemorySpec {
+    /// 真正「可用」的内存（Linux 为 MemAvailable，Windows 为 FreePhysicalMemory）。
+    #[serde(default)]
+    pub available: Option<u64>,
+    #[serde(default)]
+    pub committed_used: Option<u64>,
+    #[serde(default)]
+    pub committed_total: Option<u64>,
+    #[serde(default)]
+    pub speed_mts: Option<u32>,
+    #[serde(default)]
+    pub slots_used: Option<u32>,
+    #[serde(default)]
+    pub slots_total: Option<u32>,
+    #[serde(default)]
+    pub form_factor: Option<String>,
+    /// DDR3 / DDR4 / DDR5 …
+    #[serde(default)]
+    pub memory_type: Option<String>,
+    #[serde(default)]
+    pub hardware_reserved: Option<u64>,
+    #[serde(default)]
+    pub cached: Option<u64>,
+    /// Windows 专有概念，其他平台恒为 None。
+    #[serde(default)]
+    pub paged_pool: Option<u64>,
+    #[serde(default)]
+    pub non_paged_pool: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SystemSpecs {
+    #[serde(default)]
+    pub cpu: CpuSpec,
+    #[serde(default)]
+    pub memory: MemorySpec,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,6 +196,25 @@ pub struct GpuInfo {
     pub power_watts: Option<f64>,
     #[serde(default)]
     pub driver_version: Option<String>,
+    /// 专用（独显）显存占用与容量。
+    #[serde(default)]
+    pub dedicated_memory_used: Option<u64>,
+    #[serde(default)]
+    pub dedicated_memory_total: Option<u64>,
+    /// 共享（系统内存）显存占用与容量。
+    #[serde(default)]
+    pub shared_memory_used: Option<u64>,
+    #[serde(default)]
+    pub shared_memory_total: Option<u64>,
+    #[serde(default)]
+    pub driver_date: Option<String>,
+    #[serde(default)]
+    pub directx_version: Option<String>,
+    #[serde(default)]
+    pub power_source: Option<String>,
+    /// 该适配器暴露的引擎节点数（Argus 的「引擎」）。
+    #[serde(default)]
+    pub engine_count: Option<u32>,
     #[serde(default)]
     pub availability: Availability,
 }

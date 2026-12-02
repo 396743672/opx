@@ -312,6 +312,16 @@ pub(super) fn sample_gpus() -> (Vec<GpuInfo>, Availability) {
             temperature_celsius: None,
             power_watts: None,
             driver_version: None,
+            dedicated_memory_used: dedicated_used.map(|value| value as u64),
+            dedicated_memory_total: (desc.DedicatedVideoMemory > 0)
+                .then_some(desc.DedicatedVideoMemory as u64),
+            shared_memory_used: shared_used.map(|value| value as u64),
+            shared_memory_total: (desc.SharedSystemMemory > 0)
+                .then_some(desc.SharedSystemMemory as u64),
+            driver_date: None,
+            directx_version: None,
+            power_source: None,
+            engine_count: None,
             availability: if engine_usage.is_some() || memory_available {
                 Availability::available()
             } else {

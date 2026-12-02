@@ -45,41 +45,56 @@ const devices=computed<Device[]>(()=>{let s=info.value;if(!s)return[];let h=Arra
 function spec(label:string,value:string,hint?:string):Spec{return hint?{label,value,hint}:{label,value}}
 function missing(label:string,hint:string):Spec{return{label,value:t('unavailable'),hint}}
 function uptimeText(boot:number):string{return boot?formatUptime(Math.floor(Date.now()/1000)-boot):t('unavailable')}
+function numText(value:number|null|undefined,suffix=''):string|null{return value==null?null:value.toFixed(0)+suffix}
+function ghz(val:number|null|undefined):string|null{return val==null?null:(val/1000).toFixed(2)+' GHz'}
+function cacheText(kb:number|null|undefined):string|null{
+  if(kb==null||kb<=0)return null
+  return kb>=1024?(kb/1024).toFixed(1)+' MB':kb.toFixed(0)+' KB'
+}
+function pairText(used:number|null|undefined,total:number|null|undefined):string|null{
+  if(used==null&&total==null)return null
+  if(used!=null&&total!=null)return formatBytes(used)+' / '+formatBytes(total)
+  return formatBytes((used??total) as number)
+}
+/** 有值就给真值，没值就保留格子并注明原因 */
+function optional(label:string,value:string|null,hint:string):Spec{return value?spec(label,value):missing(label,hint)}
 function cpuSpec(s:SystemInfo):Spec[]{
-  const nc=t('notCollected'),ad=t('needsAdmin')
+  const nc=t('notCollected'),ad=t('needsAdmin'),c=s.specs?.cpu
   return[
     spec(t('utilization'),s.cpu_usage.toFixed(0)+'%'),
-    s.cpu_frequency_mhz?spec(t('currentSpeed'),(s.cpu_frequency_mhz/1000).toFixed(2)+' GHz'):missing(t('currentSpeed'),nc),
-    missing(t('temperature'),ad),
-    missing(t('baseSpeed'),nc),
-    missing(t('powerDraw'),nc),
-    missing(t('processes'),nc),
-    missing(t('threads'),nc),
-    missing(t('slots'),nc),
-    missing(t('handles'),nc),
+    optional(t('currentSpeed'),ghz(s.cpu_frequency_mhz),nc),
+    optional(t('temperature'),c?.temperature_celsius==null?null:c.temperature_celsius.toFixed(0)+' °C',ad),
+    optional(t('baseSpeed'),ghz(c?.base_frequency_mhz),nc),
+    optional(t('powerDraw'),c?.power_watts==null?null:c.power_watts.toFixed(0)+' W',nc),
+    optional(t('processes'),numText(c?.processes),nc),
+    optional(t('threads'),numText(c?.threads),nc),
+    optional(t('slots'),c?.socket??null,nc),
+    optional(t('handles'),c?.handles==null?null:c.handles.toLocaleString(),nc),
     spec(t('uptime'),uptimeText(s.boot_time)),
-    missing(t('physicalCores'),nc),
+    optional(t('physicalCores'),numText(c?.physical_cores),nc),
     spec(t('coresAndThreads'),String(s.cpu_count)),
-    missing(t('virtualization'),nc),
-    missing(t('cacheL1'),nc),
-    missing(t('cacheL2'),nc),
-    missing(t('cacheL3'),nc),
+    optional(t('virtualization'),c?.virtualization==null?null:(c.virtualization?t('enabled'):t('disabled')),nc),
+    optional(t('cacheL1'),cacheText(c?.l1_cache_kb),nc),
+    optional(t('cacheL2'),cacheText(c?.l2_cache_kb),nc),
+    optional(t('cacheL3'),cacheText(c?.l3_cache_kb),nc),
   ]
 }
 function memSpec(s:SystemInfo):Spec[]{
-  const nc=t('notCollected')
+  const nc=t('notCollected'),m=s.specs?.memory
+  const slots=m?.slots_used==null?null:(m.slots_total?`${m.slots_used} / ${m.slots_total}`:String(m.slots_used))
+  const committed=m?.committed_used==null?null:(m.committed_total?`${formatBytes(m.committed_used)} / ${formatBytes(m.committed_total)}`:formatBytes(m.committed_used))
   return[
     spec(t('inUse'),formatBytes(s.memory_used)),
-    spec(t('available'),formatBytes(Math.max(0,s.memory_total-s.memory_used))),
-    missing(t('committed'),nc),
-    missing(t('memSpeed'),nc),
-    missing(t('slotsUsed'),nc),
-    missing(t('formFactor'),nc),
-    missing(t('memType'),nc),
-    missing(t('hardwareReserved'),nc),
-    missing(t('cached'),nc),
-    missing(t('pagedPool'),nc),
-    missing(t('nonPagedPool'),nc),
+    optional(t('available'),m?.available==null?null:formatBytes(m.available),nc),
+    optional(t('committed'),committed,nc),
+    optional(t('memSpeed'),m?.speed_mts==null?null:m.speed_mts+' MT/s',nc),
+    optional(t('slotsUsed'),slots,nc),
+    optional(t('formFactor'),m?.form_factor&&m.form_factor!=='Unknown'?m.form_factor:null,nc),
+    optional(t('memType'),m?.memory_type&&m.memory_type!=='Unknown'?m.memory_type:null,nc),
+    optional(t('hardwareReserved'),m?.hardware_reserved==null?null:formatBytes(m.hardware_reserved),nc),
+    optional(t('cached'),m?.cached==null?null:formatBytes(m.cached),nc),
+    optional(t('pagedPool'),m?.paged_pool==null?null:formatBytes(m.paged_pool),nc),
+    optional(t('nonPagedPool'),m?.non_paged_pool==null?null:formatBytes(m.non_paged_pool),nc),
   ]
 }
 function memSegments(s:SystemInfo){
@@ -110,14 +125,14 @@ function gpuSpec(g:GpuInfo):Spec[]{
   const nc=t('notCollected')
   return[
     g.utilization_percent==null?missing(t('utilization'),g.availability?.reason||nc):spec(t('utilization'),g.utilization_percent.toFixed(0)+'%'),
-    g.memory_total?spec(t('dedicatedGpuMemory'),formatBytes(g.memory_used||0)+' / '+formatBytes(g.memory_total)):missing(t('dedicatedGpuMemory'),nc),
-    g.power_watts==null?missing(t('powerDraw'),nc):spec(t('powerDraw'),g.power_watts.toFixed(2)+' W'),
-    missing(t('powerSource'),nc),
-    missing(t('sharedGpuMemory'),nc),
-    missing(t('engines'),nc),
-    g.driver_version?spec(t('driverVersion'),g.driver_version):missing(t('driverVersion'),nc),
-    missing(t('driverDate'),nc),
-    missing(t('directxVersion'),nc),
+    optional(t('dedicatedGpuMemory'),pairText(g.dedicated_memory_used,g.dedicated_memory_total??g.memory_total),nc),
+    optional(t('sharedGpuMemory'),pairText(g.shared_memory_used,g.shared_memory_total),nc),
+    optional(t('powerDraw'),g.power_watts==null?null:g.power_watts.toFixed(2)+' W',nc),
+    optional(t('powerSource'),g.power_source??null,nc),
+    optional(t('engines'),g.engine_count==null?null:String(g.engine_count),nc),
+    optional(t('driverVersion'),g.driver_version??null,nc),
+    optional(t('driverDate'),g.driver_date??null,nc),
+    optional(t('directxVersion'),g.directx_version??null,nc),
   ]
 }
 const selected=computed(()=>devices.value.find(d=>d.id===selectedId.value)||devices.value[0])

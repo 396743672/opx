@@ -32,6 +32,7 @@ export default {
   slots: '插槽',
   physicalCores: '内核',
   virtualization: '虚拟化',
+  disabled: '未启用',
   cacheL1: 'L1 缓存',
   cacheL2: 'L2 缓存',
   cacheL3: 'L3 缓存',

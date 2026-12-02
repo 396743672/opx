@@ -32,6 +32,7 @@ export default {
   slots: 'Slots',
   physicalCores: 'Cores',
   virtualization: 'Virtualization',
+  disabled: 'Disabled',
   cacheL1: 'L1 cache',
   cacheL2: 'L2 cache',
   cacheL3: 'L3 cache',
