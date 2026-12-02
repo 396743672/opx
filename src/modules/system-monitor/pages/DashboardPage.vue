@@ -98,7 +98,12 @@
             <small>/ {{ formatBytes(systemInfo?.memory_total || 0) }}</small>
           </p>
           <div class="m-bar" role="presentation">
-            <span :style="{ width: `${Math.min(100, Math.max(0, systemStore.memoryUsage))}%` }" />
+            <span
+              :style="{
+                width: `${Math.min(100, Math.max(0, systemStore.memoryUsage))}%`,
+                background: overTone(systemStore.memoryUsage) || 'var(--color-chart-2)',
+              }"
+            />
           </div>
           <p class="m-sub tnum">{{ systemStore.memoryUsage.toFixed(1) }}% {{ $t('usedCapacity') }}</p>
         </section>
@@ -111,13 +116,23 @@
           <div
             v-for="disk in systemInfo?.disks"
             :key="disk.id || disk.mount_point"
-            class="m-item"
+            class="m-disk"
           >
-            <div class="m-item-copy">
-              <b :title="disk.name">{{ disk.mount_point || disk.name }}</b>
-              <small>{{ disk.name || disk.file_system || $t('diskUsage') }}</small>
+            <div class="m-item">
+              <div class="m-item-copy">
+                <b :title="disk.name">{{ disk.mount_point || disk.name }}</b>
+                <small>{{ disk.name || disk.file_system || $t('diskUsage') }}</small>
+              </div>
+              <span class="tnum">{{ disk.usage.toFixed(0) }}%</span>
             </div>
-            <span class="tnum">{{ disk.usage.toFixed(0) }}%</span>
+            <div class="m-bar thin" role="presentation">
+              <span
+                :style="{
+                  width: `${Math.min(100, Math.max(0, disk.usage))}%`,
+                  background: overTone(disk.usage) || 'var(--color-chart-3)',
+                }"
+              />
+            </div>
           </div>
           <p v-if="!systemInfo?.disks?.length" class="m-sub">{{ $t('noData') }}</p>
         </section>
@@ -128,20 +143,30 @@
             <em>{{ visibleGpus.length }}</em>
           </h3>
           <template v-if="visibleGpus.length">
-            <div v-for="gpu in visibleGpus" :key="gpu.id" class="m-item">
-              <div class="m-item-copy">
-                <b :title="gpu.name">{{ gpu.name }}</b>
-                <small>
-                  {{
-                    gpu.memory_total
-                      ? `${formatBytes(gpu.memory_used || 0)} / ${formatBytes(gpu.memory_total)}`
-                      : $t('gpuMemory')
-                  }}
-                </small>
+            <div v-for="gpu in visibleGpus" :key="gpu.id" class="m-disk">
+              <div class="m-item">
+                <div class="m-item-copy">
+                  <b :title="gpu.name">{{ gpu.name }}</b>
+                  <small>
+                    {{
+                      gpu.memory_total
+                        ? `${formatBytes(gpu.memory_used || 0)} / ${formatBytes(gpu.memory_total)}`
+                        : $t('gpuMemory')
+                    }}
+                  </small>
+                </div>
+                <span class="tnum">
+                  {{ gpu.utilization_percent == null ? '—' : gpu.utilization_percent.toFixed(0) + '%' }}
+                </span>
               </div>
-              <span class="tnum">
-                {{ gpu.utilization_percent == null ? '—' : gpu.utilization_percent.toFixed(0) + '%' }}
-              </span>
+              <div v-if="gpu.utilization_percent != null" class="m-bar thin" role="presentation">
+                <span
+                  :style="{
+                    width: `${Math.min(100, Math.max(0, gpu.utilization_percent))}%`,
+                    background: overTone(gpu.utilization_percent) || 'var(--color-chart-5)',
+                  }"
+                />
+              </div>
             </div>
           </template>
           <p v-else class="m-sub">
@@ -386,6 +411,12 @@ function fmtMs(ms: number): string {
   return ms >= 1000 ? (ms / 1000).toFixed(1) + 's' : ms + 'ms'
 }
 
+/** 用量接近打满时给进度条换警示色，其余保留各自分类色 */
+function overTone(pct: number): string {
+  // 主题里没有 --color-danger，警示色用 --color-destructive
+  return pct >= 90 ? 'var(--color-destructive)' : ''
+}
+
 const bootTimeStr = computed(() =>
   systemInfo.value ? formatBootTime(systemInfo.value.boot_time) : '-'
 )
@@ -547,6 +578,16 @@ onUnmounted(() => {
   border-radius: 2px;
   background: var(--color-chart-2);
   transition: width 0.4s ease;
+}
+.m-bar.thin {
+  height: 3px;
+  margin-top: 5px;
+}
+.m-disk {
+  padding-top: 8px;
+}
+.m-disk .m-item {
+  padding-top: 0;
 }
 .m-item {
   display: flex;
