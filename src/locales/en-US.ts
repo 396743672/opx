@@ -4,6 +4,8 @@ export default {
   performance: 'Performance',
   liveNow: 'LIVE',
   lastSample: 'Last sample',
+  latestSample: 'Latest sample',
+  secondsAgo: '{n}s ago',
   devices: 'Devices',
   deviceDetails: 'Device details',
   machineConfiguration: 'Machine configuration',

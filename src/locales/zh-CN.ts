@@ -4,6 +4,8 @@ export default {
   performance: '性能',
   liveNow: '实时',
   lastSample: '最近采样',
+  latestSample: '最新采样',
+  secondsAgo: '{n} 秒前',
   devices: '设备',
   deviceDetails: '设备详情',
   machineConfiguration: '本机配置',
