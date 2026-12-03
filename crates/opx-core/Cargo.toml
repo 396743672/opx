@@ -97,9 +97,9 @@ lettre = { version = "0.11.23", features = ["aws-lc-rs", "builder", "hostname", 
 winreg = "0.52"
 # system_monitor/specs/windows.rs —— Win32_Processor / PhysicalMemory / VideoController 查询
 wmi = "0.17"
-windows = { version = "0.61.3", features = ["Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
+windows = { version = "0.61.3", features = ["Win32_Foundation", "Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Display", "Win32_Devices_Properties", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_Time", "Wdk_Graphics_Direct3D"] }
 # lock_screen_win.rs —— 凭据库 CRED_*（Win32_Security_Credentials）
-windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_Security_Credentials", "Win32_System_Threading", "Win32_System_Performance"] }
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_Security_Credentials", "Win32_System_Threading", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_SystemInformation"] }
 
 [target.'cfg(unix)'.dependencies]
 # lifecycle.rs force_kill —— Unix 下直接 syscall 发 SIGKILL，不依赖 PATH 上的 `kill` 二进制

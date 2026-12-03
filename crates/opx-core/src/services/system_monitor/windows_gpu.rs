@@ -18,6 +18,7 @@ struct GpuCounters {
     engine: isize,
     dedicated_memory: Option<isize>,
     shared_memory: Option<isize>,
+    energy: Option<isize>,
 }
 
 impl GpuCounters {
@@ -40,6 +41,7 @@ impl GpuCounters {
             engine,
             dedicated_memory: add_counter(query, r"\GPU Adapter Memory(*)\Dedicated Usage").ok(),
             shared_memory: add_counter(query, r"\GPU Adapter Memory(*)\Shared Usage").ok(),
+            energy: add_counter(query, r"\Energy Meter(*)\Power").ok(),
         })
     }
 
@@ -49,6 +51,7 @@ impl GpuCounters {
         Result<HashMap<String, f64>, String>,
         HashMap<String, f64>,
         HashMap<String, f64>,
+        Option<f64>,
     ) {
         let status = unsafe { PdhCollectQueryData(self.query) };
         if status != 0 {
@@ -56,6 +59,7 @@ impl GpuCounters {
                 Err(format!("GPU counter sample failed ({status:#x})")),
                 HashMap::new(),
                 HashMap::new(),
+                None,
             );
         }
 
@@ -69,7 +73,12 @@ impl GpuCounters {
             .shared_memory
             .and_then(|counter| read_counter(counter, PDH_FMT_LARGE, false).ok())
             .unwrap_or_default();
-        (utilization, dedicated, shared)
+        // RAPL PP1 is the integrated-graphics rail. Milliwatts -> watts.
+        let power = self
+            .energy
+            .and_then(|counter| read_counter(counter, PDH_FMT_DOUBLE, true).ok())
+            .and_then(graphics_rapl_power);
+        (utilization, dedicated, shared, power)
     }
 }
 
@@ -214,6 +223,22 @@ fn aggregate_engines(instances: HashMap<String, f64>) -> Result<HashMap<String, 
         Ok(by_adapter)
     }
 }
+/// Windows RAPL names the integrated-graphics rail `_PP1` (for example
+/// `RAPL_Package0_PP1`). Values are milliwatts; unrelated rails are ignored
+/// instead of being folded into a fabricated GPU total.
+fn graphics_rapl_power(instances: HashMap<String, f64>) -> Option<f64> {
+    let mut watts = 0.0;
+    let mut found = false;
+    for (instance, milliwatts) in instances {
+        if !instance.ends_with("_pp1") || !milliwatts.is_finite() || milliwatts < 0.0 {
+            continue;
+        }
+        watts += milliwatts / 1000.0;
+        found = true;
+    }
+    found.then_some(watts)
+}
+
 fn aggregate_memory(instances: HashMap<String, f64>) -> HashMap<String, f64> {
     let mut by_adapter = HashMap::new();
     for (instance, value) in instances {
@@ -235,26 +260,35 @@ pub(super) fn sample_gpus() -> (Vec<GpuInfo>, Availability) {
         }
     };
 
+    let metadata = super::windows_gpu_metadata::metadata();
     let counters = GPU_COUNTERS.get_or_init(|| Mutex::new(GpuCounters::open()));
-    let (utilization, dedicated_memory, shared_memory, utilization_error) = {
+    let (utilization, dedicated_memory, shared_memory, power_watts, utilization_error) = {
         let guard = counters.lock().unwrap_or_else(|poison| poison.into_inner());
         match guard.as_ref() {
             Ok(counters) => {
-                let (utilization, dedicated, shared) = counters.sample();
+                let (utilization, dedicated, shared, power) = counters.sample();
                 (
                     utilization.as_ref().ok().cloned(),
                     aggregate_memory(dedicated),
                     aggregate_memory(shared),
+                    power,
                     utilization
                         .err()
                         .unwrap_or_else(|| "GPU utilization is unavailable".into()),
                 )
             }
-            Err(error) => (None, HashMap::new(), HashMap::new(), error.clone()),
+            Err(error) => (
+                None,
+                HashMap::new(),
+                HashMap::new(),
+                None,
+                error.clone(),
+            ),
         }
     };
 
     let mut gpus = Vec::new();
+    let mut integrated_indices = Vec::new();
     let mut index = 0;
     loop {
         let adapter = match unsafe { factory.EnumAdapters1(index) } {
@@ -271,6 +305,23 @@ pub(super) fn sample_gpus() -> (Vec<GpuInfo>, Availability) {
         }
 
         let id = adapter_luid(&desc);
+        let end = desc
+            .Description
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..end]);
+        let luid = super::windows_gpu_metadata::luid(desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart);
+        let driver = metadata.driver(luid);
+        let directx_version = metadata.directx_version(luid);
+        let engine_count = super::windows_gpu_metadata::engine_count(luid);
+        let lower_name = name.to_lowercase();
+        let intel_integrated =
+            desc.VendorId == 0x8086 && lower_name.contains("intel") && !lower_name.contains("arc");
+        if intel_integrated {
+            integrated_indices.push(gpus.len());
+        }
+
         let dedicated_used = dedicated_memory.get(&id).copied();
         let shared_used = shared_memory.get(&id).copied();
         let (memory_used, memory_total) = if desc.DedicatedVideoMemory > 0
@@ -296,38 +347,80 @@ pub(super) fn sample_gpus() -> (Vec<GpuInfo>, Availability) {
             .and_then(|samples| samples.get(&id))
             .copied();
         let memory_available = memory_used.is_some();
+
+        let mut reasons = Vec::new();
+        if driver.version.is_none() {
+            reasons.push("驱动版本未上报");
+        }
+        if driver.date.is_none() {
+            reasons.push("驱动日期未上报");
+        }
+        if directx_version.is_none() {
+            reasons.push("DirectX 版本探测失败");
+        }
+        if engine_count.is_none() {
+            reasons.push("引擎节点数不可用");
+        }
+        if intel_integrated && power_watts.is_none() {
+            reasons.push("核显功耗未上报（Windows RAPL PP1）");
+        }
+        reasons.push("GPU 温度需要厂商 API，本轮不采集");
+
+        let mut availability = if engine_usage.is_some() || memory_available {
+            Availability::available()
+        } else {
+            Availability::unavailable(utilization_error.clone())
+        };
+        if !reasons.is_empty() {
+            let joined = reasons.join("；");
+            availability.reason = Some(match availability.reason.take() {
+                Some(existing) => format!("{existing}；{joined}"),
+                None => joined,
+            });
+        }
+
         gpus.push(GpuInfo {
             id,
-            name: {
-                let end = desc
-                    .Description
-                    .iter()
-                    .position(|unit| *unit == 0)
-                    .unwrap_or(desc.Description.len());
-                String::from_utf16_lossy(&desc.Description[..end])
-            },
+            name,
             utilization_percent: engine_usage,
             memory_used,
             memory_total,
             temperature_celsius: None,
             power_watts: None,
-            driver_version: None,
+            driver_version: driver.version,
             dedicated_memory_used: dedicated_used.map(|value| value as u64),
             dedicated_memory_total: (desc.DedicatedVideoMemory > 0)
                 .then_some(desc.DedicatedVideoMemory as u64),
             shared_memory_used: shared_used.map(|value| value as u64),
             shared_memory_total: (desc.SharedSystemMemory > 0)
                 .then_some(desc.SharedSystemMemory as u64),
-            driver_date: None,
-            directx_version: None,
+            driver_date: driver.date,
+            directx_version,
             power_source: None,
-            engine_count: None,
-            availability: if engine_usage.is_some() || memory_available {
-                Availability::available()
-            } else {
-                Availability::unavailable(utilization_error.clone())
-            },
+            engine_count,
+            availability,
         });
+    }
+
+    // One RAPL PP1 rail measures the whole integrated-graphics package. It is
+    // only attributable when a single Intel iGPU is present.
+    if integrated_indices.len() == 1 {
+        let index = integrated_indices[0];
+        gpus[index].power_watts = power_watts;
+        if power_watts.is_some() {
+            gpus[index].power_source = Some("Windows RAPL · 核显".to_string());
+        }
+    } else if integrated_indices.len() > 1 {
+        for index in integrated_indices {
+            let reason = "多个 Intel 核显共用 RAPL PP1 读数，无法分摊到单个适配器";
+            match gpus[index].availability.reason.as_mut() {
+                Some(existing) => {
+                    existing.push_str("；");
+                    existing.push_str(reason);
+                }
+                None => gpus[index].availability.reason = Some(reason.to_string()),
+            }
+        }
     }
 
     if gpus.is_empty() {
@@ -344,6 +437,17 @@ pub(super) fn sample_gpus() -> (Vec<GpuInfo>, Availability) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_rapl_pp1_rail_becomes_integrated_graphics_power() {
+        let samples = HashMap::from([
+            ("rapl_package0_pp1".to_string(), 12_500.0),
+            ("rapl_package0_pkg".to_string(), 45_000.0),
+            ("_total".to_string(), 999_999.0),
+        ]);
+        assert_eq!(graphics_rapl_power(samples), Some(12.5));
+        assert_eq!(graphics_rapl_power(HashMap::new()), None);
+    }
 
     #[test]
     fn luid_is_parsed_from_engine_and_memory_instances() {

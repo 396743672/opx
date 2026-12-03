@@ -87,6 +87,11 @@ export interface NetworkInterfaceInfo {
   name: string
   bytes_sent: number
   bytes_recv: number
+  link_speed_bps?: number | null
+  ipv4?: string[]
+  ipv6?: string[]
+  mac_address?: string | null
+  connection_type?: string | null
   availability: Availability
 }
 

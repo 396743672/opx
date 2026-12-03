@@ -24,8 +24,38 @@ pub(super) fn collect(specs: &mut SystemSpecs) {
     specs.cpu = cached.cpu.clone();
     specs.memory = cached.memory.clone();
 
-    let Some(conn) = connect() else { return };
-    collect_dynamic(&conn, specs);
+    if let Some(conn) = connect() {
+        collect_dynamic(&conn, specs);
+    }
+
+    // 免提权 Win32/PDH 补齐 WMI 缺失或误报的字段：这些值优先于 WMI。
+    if let Some(counts) = super::super::windows_telemetry::sample_performance_counts() {
+        specs.cpu.processes = Some(counts.processes);
+        specs.cpu.threads = Some(counts.threads);
+        specs.cpu.handles = Some(counts.handles);
+        specs.memory.cached = Some(counts.cached);
+        specs.memory.paged_pool = Some(counts.paged);
+        specs.memory.non_paged_pool = Some(counts.non_paged);
+    }
+    if let Some(enabled) = super::super::windows_telemetry::virtualization_enabled() {
+        specs.cpu.virtualization = Some(enabled);
+    }
+    if let Some(reserved) = super::super::windows_telemetry::sample_hardware_reserved() {
+        specs.memory.hardware_reserved = Some(reserved);
+    }
+    specs.cpu.power_watts = super::super::windows_telemetry::sample_cpu_power();
+
+    // 默认不采样 ACPI 热区：评估 _TMP 可能触发部分笔记本固件被动限频。
+    // 需要核对温度时显式设置 OPX_ENABLE_ACPI_THERMAL=1。
+    if std::env::var_os("OPX_ENABLE_ACPI_THERMAL").is_some_and(|v| v.to_str() == Some("1")) {
+        let hottest = super::super::windows_telemetry::sample_thermal_zones()
+            .into_iter()
+            .map(|(_, celsius)| celsius)
+            .fold(f64::NAN, f64::max);
+        if hottest.is_finite() {
+            specs.cpu.temperature_celsius = Some(hottest);
+        }
+    }
 }
 
 fn static_specs() -> &'static StaticSpecs {

@@ -176,6 +176,19 @@ pub struct NetworkInterfaceInfo {
     pub name: String,
     pub bytes_sent: u64,
     pub bytes_recv: u64,
+    /// Link speed in bits per second (max of receive/transmit on Windows).
+    #[serde(default)]
+    pub link_speed_bps: Option<u64>,
+    #[serde(default)]
+    pub ipv4: Vec<String>,
+    #[serde(default)]
+    pub ipv6: Vec<String>,
+    /// MAC address in uppercase hyphenated form, e.g. `00-11-22-33-44-55`.
+    #[serde(default)]
+    pub mac_address: Option<String>,
+    /// User-facing connection kind, e.g. `以太网` / `Wi-Fi`.
+    #[serde(default)]
+    pub connection_type: Option<String>,
     #[serde(default)]
     pub availability: Availability,
 }

@@ -108,6 +108,9 @@ fn collect_system_info(
     networks.refresh_list();
     networks.refresh();
 
+    // 规格采集依赖 WMI 的基准主频来换算 PDH 的当前主频，所以先取规格。
+    let specs = super::specs::collect();
+
     let sampled_at = unix_epoch_millis();
     let cpu_usage = system.global_cpu_usage() as f64;
     let memory_used = system.used_memory();
@@ -124,7 +127,20 @@ fn collect_system_info(
         .map(|cpu| cpu.brand().trim().to_string())
         .unwrap_or_else(|| "Unknown".to_string());
     let cpu_count = system.cpus().len();
-    let cpu_frequency_mhz = system.cpus().first().map(|cpu| cpu.frequency());
+    let mut cpu_frequency_mhz = system.cpus().first().map(|cpu| cpu.frequency());
+    #[cfg(windows)]
+    {
+        // sysinfo 的 CPU 主频在部分 Windows 上恒等于标频；PDH 的
+        // Actual Frequency / % Processor Performance 才是实时值。
+        if let Some(mhz) =
+            super::windows_telemetry::sample_cpu_frequency(specs.cpu.base_frequency_mhz)
+        {
+            cpu_frequency_mhz = Some(mhz);
+        }
+    }
+
+    #[cfg(windows)]
+    let disk_io = super::windows_telemetry::sample_disk_io();
 
     let disks = disks_data
         .list()
@@ -141,6 +157,29 @@ fn collect_system_info(
             } else {
                 0.0
             };
+            #[cfg(windows)]
+            let (read_rate, write_rate, io_availability) = {
+                let key = super::windows_telemetry::disk_instance_key(&mount_point, &name);
+                match disk_io.get(&key).copied() {
+                    Some((read, write)) => {
+                        (Some(read), Some(write), Availability::available())
+                    }
+                    None => {
+                        let reason = if disk_io.is_empty() {
+                            "Windows PDH LogicalDisk I/O counters are unavailable"
+                        } else {
+                            "Windows PDH has no LogicalDisk counter for this mount point"
+                        };
+                        (None, None, Availability::unavailable(reason))
+                    }
+                }
+            };
+            #[cfg(not(windows))]
+            let (read_rate, write_rate, io_availability) = (
+                None,
+                None,
+                Availability::unavailable("Per-disk I/O counters are not exposed by sysinfo 0.31"),
+            );
             DiskInfo {
                 id: stable_disk_id(&name, &mount_point),
                 name,
@@ -150,18 +189,16 @@ fn collect_system_info(
                 used,
                 usage,
                 availability: Availability::available(),
-                read_bytes_per_sec: None,
-                write_bytes_per_sec: None,
-                io_availability: Availability::unavailable(
-                    "Per-disk I/O counters are not exposed by sysinfo 0.31",
-                ),
+                read_bytes_per_sec: read_rate,
+                write_bytes_per_sec: write_rate,
+                io_availability,
             }
         })
         .collect::<Vec<_>>();
 
     let mut bytes_sent = 0u64;
     let mut bytes_recv = 0u64;
-    let interfaces = networks
+    let mut interfaces = networks
         .iter()
         .map(|(name, network)| {
             let sent = network.total_transmitted();
@@ -173,10 +210,17 @@ fn collect_system_info(
                 name: name.clone(),
                 bytes_sent: sent,
                 bytes_recv: recv,
+                link_speed_bps: None,
+                ipv4: Vec::new(),
+                ipv6: Vec::new(),
+                mac_address: None,
+                connection_type: None,
                 availability: Availability::available(),
             }
         })
         .collect::<Vec<_>>();
+    #[cfg(windows)]
+    super::windows_network::apply_metadata(&mut interfaces);
     let network_availability = if interfaces.is_empty() {
         Availability::unavailable("No network interfaces were reported by the OS")
     } else {
@@ -191,6 +235,16 @@ fn collect_system_info(
         Availability::unavailable("GPU telemetry is not implemented for this platform"),
     );
 
+    #[cfg(windows)]
+    let availability = Availability {
+        state: "available".to_string(),
+        reason: Some(
+            "CPU temperature needs kernel-sensor authorization (set OPX_ENABLE_ACPI_THERMAL=1 \
+             for opt-in ACPI thermal zones); physical-disk IOCTL needs administrator"
+                .to_string(),
+        ),
+    };
+    #[cfg(not(windows))]
     let availability = Availability::available();
     SystemInfo {
         sampled_at,
@@ -215,7 +269,7 @@ fn collect_system_info(
         os_version: System::os_version().unwrap_or_else(|| "Unknown".to_string()),
         hostname: System::host_name().unwrap_or_else(|| "Unknown".to_string()),
         boot_time: System::boot_time(),
-        specs: super::specs::collect(),
+        specs,
     }
 }
 
