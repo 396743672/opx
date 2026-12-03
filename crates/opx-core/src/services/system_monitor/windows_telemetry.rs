@@ -363,21 +363,22 @@ fn hypervisor_present() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         use std::arch::x86_64::__cpuid;
-        let max = __cpuid(0x4000_0000).eax;
-        if max < 0x4000_0001 {
+        // 0x40000000 返回 hypervisor 支持的最大叶子号；
+        // 0x40000001 的 EAX 才是中性接口版本号 "Hv#1"，不是厂商签名串。
+        if __cpuid(0x4000_0000).eax < 0x4000_0001 {
             return false;
         }
-        let leaf = __cpuid(0x4000_0001);
-        let signature: Vec<u8> = [leaf.ebx, leaf.edx, leaf.ecx]
-            .into_iter()
-            .flat_map(u32::to_le_bytes)
-            .collect();
-        signature.starts_with(b"Hv#1")
+        is_hypervisor_interface(__cpuid(0x4000_0001).eax)
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
         false
     }
+}
+
+/// Microsoft 规定 `CPUID.40000001H:EAX` 为 "Hv#1"（小端 0x3123_7648）。
+fn is_hypervisor_interface(eax: u32) -> bool {
+    eax.to_le_bytes() == *b"Hv#1"
 }
 
 /// `IsProcessorFeaturePresent` 在 Hyper-V 占用 VT-x 时会返回 false；此时用
@@ -518,6 +519,15 @@ mod tests {
         assert!((thermal_to_celsius(3_031.5, true) - 30.0).abs() < 0.01);
         assert!((thermal_to_celsius(303.15, false) - 30.0).abs() < 0.01);
         assert!(thermal_to_celsius(0.0, true) < 1.0);
+    }
+
+    /// 0x3123_7648 小端即 "Hv#1"；曾有实现误读 EBX/ECX/EDX，导致 Hyper-V 机器恒判「未启用」。
+    #[test]
+    fn hypervisor_interface_signature_is_read_from_eax() {
+        assert!(is_hypervisor_interface(0x3123_7648));
+        // 厂商签名 "Micr" 之类不是接口版本号。
+        assert!(!is_hypervisor_interface(u32::from_le_bytes(*b"Micr")));
+        assert!(!is_hypervisor_interface(0));
     }
 
     #[test]

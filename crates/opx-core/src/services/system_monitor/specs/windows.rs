@@ -6,9 +6,11 @@
 //! - WMI 不可用（COM 初始化失败、被裁剪的精简系统）时全部留空，不影响其它采样。
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::OnceLock;
 
-use wmi::{COMLibrary, Variant, WMIConnection};
+use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+use wmi::{COMLibrary, Variant, WMIConnection, WMIError};
 
 use crate::models::system::{CpuSpec, MemorySpec, SystemSpecs};
 
@@ -21,8 +23,8 @@ struct StaticSpecs {
 
 pub(super) fn collect(specs: &mut SystemSpecs) {
     let cached = static_specs();
-    specs.cpu = cached.cpu.clone();
-    specs.memory = cached.memory.clone();
+    specs.cpu = cached.cpu;
+    specs.memory = cached.memory;
 
     if let Some(conn) = connect() {
         collect_dynamic(&conn, specs);
@@ -58,24 +60,76 @@ pub(super) fn collect(specs: &mut SystemSpecs) {
     }
 }
 
-fn static_specs() -> &'static StaticSpecs {
+fn static_specs() -> StaticSpecs {
+    /// 不完整时最多重查这么多次：够覆盖启动期的瞬时失败，又不至于在
+    /// 确实没有 SMBIOS 数据的机器（精简系统 / 虚拟机）上每秒重查一遍。
+    const MAX_ATTEMPTS: u32 = 5;
+
     static CACHE: OnceLock<StaticSpecs> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        let mut cached = StaticSpecs::default();
-        let Some(conn) = connect() else { return cached };
-        collect_static(&conn, &mut cached);
-        cached
-    })
+    static ATTEMPTS: AtomicU32 = AtomicU32::new(0);
+    if let Some(cached) = CACHE.get() {
+        return cached.clone();
+    }
+    let mut fresh = StaticSpecs::default();
+    // 连不上 WMI 时不要写缓存：否则一次失败会让静态规格在整个进程生命周期内永久为空
+    //（历史 bug：主线程首次采样恰好吃到 COM 单元冲突，之后即便换成可用线程也救不回来）。
+    let Some(conn) = connect() else { return fresh };
+    collect_static(&conn, &mut fresh);
+    if !is_usable(&fresh) && ATTEMPTS.fetch_add(1, Ordering::Relaxed) + 1 < MAX_ATTEMPTS {
+        return fresh;
+    }
+    let _ = CACHE.set(fresh.clone());
+    fresh
 }
 
+/// 只有拿到关键规格才算「查成功」，否则下次采样继续重试。
+fn is_usable(specs: &StaticSpecs) -> bool {
+    specs.cpu.physical_cores.is_some() && specs.memory.slots_used.is_some()
+}
+
+/// 采样线程的 COM 单元不一定是 MTA：Tauri 的同步命令跑在主线程（STA），
+/// 而 `COMLibrary::new()` 固定按 MTA 初始化，会拿到 `RPC_E_CHANGED_MODE`。
+/// 此时线程的 COM 其实已经初始化好了，直接用当前单元即可（本地 WMI 不需要代理）。
 fn connect() -> Option<WMIConnection> {
-    let com = COMLibrary::new().ok()?;
-    WMIConnection::new(com).ok()
+    match COMLibrary::new() {
+        Ok(com) => WMIConnection::new(com)
+            .map_err(|err| warn_once(&format!("WMI 连接失败：{err}")))
+            .ok(),
+        Err(WMIError::HResultError { hres }) if hres == RPC_E_CHANGED_MODE.0 => {
+            // SAFETY: 返回 RPC_E_CHANGED_MODE 说明本线程已初始化 COM（只是单元模型不同），
+            // 且本函数不做任何 CoUninitialize，单元在调用期间始终有效。
+            let com = unsafe { COMLibrary::assume_initialized() };
+            WMIConnection::new(com)
+                .map(|conn| {
+                    tracing::debug!("WMI 复用调用线程已有的 COM 单元（STA）连接成功");
+                    conn
+                })
+                .map_err(|err| warn_once(&format!("WMI 连接失败（STA 单元）：{err}")))
+                .ok()
+        }
+        Err(err) => {
+            warn_once(&format!("WMI COM 初始化失败：{err}"));
+            None
+        }
+    }
+}
+
+/// 采样每秒一次，失败日志只留第一条，避免刷屏盖掉有用信息。
+fn warn_once(message: &str) {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!("{message}（同类失败后续不再重复记录）");
+    }
 }
 
 fn rows(conn: &WMIConnection, query: &str) -> Vec<HashMap<String, Variant>> {
-    conn.raw_query::<HashMap<String, Variant>>(query)
-        .unwrap_or_default()
+    match conn.raw_query::<HashMap<String, Variant>>(query) {
+        Ok(rows) => rows,
+        Err(err) => {
+            warn_once(&format!("WMI 查询失败：{query} → {err}"));
+            Vec::new()
+        }
+    }
 }
 
 fn collect_static(conn: &WMIConnection, cached: &mut StaticSpecs) {
@@ -311,5 +365,41 @@ mod tests {
         let mut row: HashMap<String, Variant> = HashMap::new();
         row.insert("blank".into(), Variant::String("   ".into()));
         assert_eq!(text(&row, "blank"), None);
+    }
+
+    /// 实机核对：`cargo test --lib live_specs_dump -- --ignored --nocapture`
+    ///
+    /// 性能页出现「不可用」时先跑这个：字段在这里为空，说明采集侧没拿到；
+    /// 这里不为空而界面仍为空，说明问题在前端映射。
+    #[test]
+    #[ignore = "实机采集：打印本机规格 JSON"]
+    fn live_specs_dump() {
+        let specs = crate::services::system_monitor::specs::collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&specs).expect("serialize specs")
+        );
+    }
+
+    /// 实机核对：调用方线程是 STA（Tauri 主线程就是）时也必须采到规格。
+    ///
+    /// 回归用：`cargo test --lib live_specs_on_sta_thread -- --ignored --nocapture`
+    #[test]
+    #[ignore = "实机采集：在 STA 单元上验证 WMI 兜底路径"]
+    fn live_specs_on_sta_thread() {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+            .ok()
+            .expect("本线程应能初始化为 STA");
+        let specs = crate::services::system_monitor::specs::collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&specs).expect("serialize specs")
+        );
+        assert!(
+            specs.cpu.physical_cores.is_some(),
+            "STA 线程上 WMI 未生效：CPU 规格为空（connect 的 RPC_E_CHANGED_MODE 兜底没走到）"
+        );
+        assert!(specs.memory.slots_used.is_some(), "STA 线程上内存条规格为空");
     }
 }
