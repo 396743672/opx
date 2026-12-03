@@ -288,6 +288,8 @@ fn format_capability(version: u8, level: D3D_FEATURE_LEVEL) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // 仅测试用到：DXGI 探测的泛型参数类型（生产路径直接用 IDXGIFactory4）。
+    use windows::Win32::Graphics::Dxgi::IDXGIFactory1;
 
     #[test]
     fn driver_properties_are_decoded_without_inventing_values() {

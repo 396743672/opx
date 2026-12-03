@@ -240,6 +240,8 @@ fn adapter_addresses() -> HashMap<u64, (Vec<String>, Vec<String>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // 仅测试用到：构造 NetworkInterfaceInfo 时需要该枚举。
+    use crate::models::system::Availability;
 
     #[test]
     fn mac_requires_exactly_six_bytes() {
