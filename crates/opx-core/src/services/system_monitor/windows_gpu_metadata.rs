@@ -33,7 +33,7 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1, IDXGIFactory4,
+    CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4,
 };
 use windows::Win32::System::Time::FileTimeToSystemTime;
 
