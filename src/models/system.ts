@@ -3,6 +3,13 @@ export interface Availability {
   reason?: string | null
 }
 
+/** 折线图所需的最小时间序列点：整机快照与单进程采样共用同一形状 */
+export interface ChartPoint {
+  sampled_at: number
+  cpu_usage: number
+  memory_usage: number
+}
+
 export interface CpuSpec {
   temperature_celsius?: number | null
   base_frequency_mhz?: number | null

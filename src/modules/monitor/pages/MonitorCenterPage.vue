@@ -48,7 +48,12 @@
       </div>
       <div v-else class="space-y-1">
         <div v-for="row in filteredRows" :key="row.pid" class="border border-border rounded-md">
-          <div class="flex items-center justify-between px-3 py-2 text-sm">
+          <button
+            type="button"
+            class="flex w-full items-center justify-between px-3 py-2 text-sm text-left"
+            :aria-expanded="expandedPids.has(row.pid)"
+            @click="toggleProcess(row.pid)"
+          >
             <span class="flex items-center gap-2 min-w-0">
               <Icon
                 :icon="row.type === 'springboot' ? 'mdi:leaf' : 'mdi:server'"
@@ -72,7 +77,36 @@
                 <Icon v-if="row.memPct >= thresholds.mem" icon="mdi:alert" />
                 {{ $t('memory') }} {{ formatBytes(row.memBytes) }}
               </span>
+              <Icon
+                :icon="expandedPids.has(row.pid) ? 'mdi:chevron-up' : 'mdi:chevron-down'"
+                class="text-muted-foreground"
+              />
             </span>
+          </button>
+          <!-- 曲线取自当前运行期环形缓存，窗口与整机趋势一致；无落盘历史 -->
+          <div
+            v-if="expandedPids.has(row.pid)"
+            class="border-t border-border p-3 grid grid-cols-1 lg:grid-cols-2 gap-4"
+          >
+            <div>
+              <div class="text-xs text-muted-foreground mb-1">{{ $t('cpuUsage') }}</div>
+              <LiveMetricChart
+                metric="cpu"
+                :points="systemStore.processHistory[String(row.pid)] ?? []"
+                color-var="--color-chart-1"
+                :height="120"
+              />
+            </div>
+            <div>
+              <div class="text-xs text-muted-foreground mb-1">{{ $t('memoryUsageOfTotal') }}</div>
+              <LiveMetricChart
+                metric="memory"
+                :points="systemStore.processHistory[String(row.pid)] ?? []"
+                color-var="--color-chart-2"
+                :height="120"
+                :max="100"
+              />
+            </div>
           </div>
         </div>
       </div>
@@ -89,6 +123,7 @@ import { useRunningSoftware } from '@/composables/useRunningSoftware'
 import PageHeader from '@/components/PageHeader.vue'
 import StatCard from '@/components/StatCard.vue'
 import CardHeader from '@/components/CardHeader.vue'
+import LiveMetricChart from '@/components/LiveMetricChart.vue'
 import { Icon } from '@iconify/vue'
 import { formatBytes } from '@/utils/format'
 
@@ -97,6 +132,14 @@ const settingsStore = useSettingsStore()
 const { runningSoftware, runningApps } = useRunningSoftware()
 
 const searchKeyword = ref('')
+const expandedPids = ref<Set<number>>(new Set())
+
+function toggleProcess(pid: number) {
+  const next = new Set(expandedPids.value)
+  if (next.has(pid)) next.delete(pid)
+  else next.add(pid)
+  expandedPids.value = next
+}
 
 interface ProcRow {
   name: string

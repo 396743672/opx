@@ -2,7 +2,7 @@ import { defineStore } from 'pinia'
 import { ref, computed, watch } from 'vue'
 import { invoke } from '@/utils/ipc'
 import type { ProcessSample } from '@/models/process'
-import type { NetworkInterfaceInfo, SystemInfo } from '@/models/system'
+import type { NetworkInterfaceInfo, ChartPoint, SystemInfo } from '@/models/system'
 import { useSettingsStore } from '@/stores/settings'
 
 const DEFAULT_COLLECT_INTERVAL_MS = 1000
@@ -65,6 +65,8 @@ export const useSystemStore = defineStore('system', () => {
   const netRecvRate = ref(0)
   const networkRates = ref<Record<string, NetworkRate>>({})
   const processSamples = ref<Record<string, ProcessSample>>({})
+  /** 单进程运行期内存环形缓存（键为 pid 字符串）；不落盘，仅覆盖当前历史窗口 */
+  const processHistory = ref<Record<string, ChartPoint[]>>({})
 
   const registeredProcessPids = new Set<number>()
   let previousNetwork: NetworkCounters | null = null
@@ -176,8 +178,22 @@ export const useSystemStore = defineStore('system', () => {
     try {
       const samples = await invoke<ProcessSample[]>('sample_process_resources', { pids })
       const next = { ...processSamples.value }
-      for (const sample of samples) next[String(sample.pid)] = sample
+      const at = Date.now()
+      const cutoff = at - historyWindowMs()
+      const history = { ...processHistory.value }
+      const total = memTotal.value
+      for (const sample of samples) {
+        const key = String(sample.pid)
+        next[key] = sample
+        const point: ChartPoint = {
+          sampled_at: at,
+          cpu_usage: sample.cpu_usage,
+          memory_usage: total > 0 ? (sample.mem_bytes / total) * 100 : 0,
+        }
+        history[key] = [...(history[key] ?? []), point].filter((item) => item.sampled_at >= cutoff)
+      }
       processSamples.value = next
+      processHistory.value = history
       return samples
     } catch (error) {
       console.error('process sample failed:', error)
@@ -186,10 +202,25 @@ export const useSystemStore = defineStore('system', () => {
   }
 
   function setProcessPids(pids: number[]) {
-    registeredProcessPids.clear()
-    for (const pid of pids) {
-      if (Number.isInteger(pid) && pid > 0) registeredProcessPids.add(pid)
+    const valid = pids.filter((pid) => Number.isInteger(pid) && pid > 0)
+    // 采样每秒触发一次，PID 集合未变时直接返回，避免滚动缓存被反复换引用
+    if (
+      valid.length === registeredProcessPids.size &&
+      valid.every((pid) => registeredProcessPids.has(pid))
+    ) {
+      return
     }
+    registeredProcessPids.clear()
+    const kept = new Set<string>()
+    for (const pid of valid) {
+      registeredProcessPids.add(pid)
+      kept.add(String(pid))
+    }
+    const history: Record<string, ChartPoint[]> = {}
+    for (const [key, points] of Object.entries(processHistory.value)) {
+      if (kept.has(key)) history[key] = points
+    }
+    processHistory.value = history
   }
 
   async function fetchAll(): Promise<void> {
@@ -274,6 +305,7 @@ export const useSystemStore = defineStore('system', () => {
     netRecvRate,
     networkRates,
     processSamples,
+    processHistory,
     cpuUsage,
     memoryUsage,
     diskUsage,

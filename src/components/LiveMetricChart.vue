@@ -1,82 +1,85 @@
 <template>
-  <div
-    ref="container"
-    class="relative w-full cursor-crosshair overflow-hidden"
-    :style="{ height: `${height}px` }"
-    role="img"
-    :aria-label="ariaLabel"
-    @mousemove="onChartMove"
-    @mouseleave="onChartLeave"
-  >
-    <svg
-      v-if="viewportWidth > 0"
-      class="pointer-events-none absolute inset-0 h-full w-full"
-      :viewBox="`0 0 ${viewportWidth} ${height}`"
-      preserveAspectRatio="none"
-      aria-hidden="true"
-    >
-      <line
-        v-for="y in gridLines"
-        :key="y"
-        x1="0"
-        :y1="y * height / 100"
-        :x2="viewportWidth"
-        :y2="y * height / 100"
-        class="chart-grid"
-      />
-      <line
-        v-if="hover"
-        class="chart-crosshair"
-        :x1="hover.x"
-        y1="0"
-        :x2="hover.x"
-        :y2="height"
-      />
-    </svg>
+  <div class="w-full">
     <div
-      v-if="curveWidth > 0"
-      class="pointer-events-none absolute inset-y-0 left-0"
-      :style="{
-        width: `${curveWidth}px`,
-        transform: `translate3d(${offsetX.toFixed(2)}px, 0, 0)`,
-        willChange: 'transform',
-      }"
+      ref="container"
+      class="chart-frame relative w-full cursor-crosshair overflow-hidden"
+      :style="{ height: `${height}px` }"
+      role="img"
+      :aria-label="ariaLabel"
+      @mousemove="onChartMove"
+      @mouseleave="onChartLeave"
     >
       <svg
-        class="block h-full"
-        :width="curveWidth"
-        :height="height"
-        :viewBox="`0 0 ${curveWidth} ${height}`"
+        v-if="viewportWidth > 0"
+        class="pointer-events-none absolute inset-0 h-full w-full"
+        :viewBox="`0 0 ${viewportWidth} ${height}`"
         preserveAspectRatio="none"
         aria-hidden="true"
       >
-        <path v-if="areaPath" :d="areaPath" class="chart-area" :style="{ fill: color }" />
-        <path v-if="linePath" :d="linePath" class="chart-line" :style="{ stroke: color }" />
+        <line
+          v-for="y in gridYs"
+          :key="y"
+          x1="0"
+          :y1="y"
+          :x2="viewportWidth"
+          :y2="y"
+          class="chart-grid"
+        />
+        <line
+          v-if="hover"
+          class="chart-crosshair"
+          :x1="hover.x"
+          y1="0"
+          :x2="hover.x"
+          :y2="height"
+        />
       </svg>
-    </div>
-    <template v-if="hover">
       <div
-        class="chart-hover-dot"
-        :style="{ left: hover.dotX, top: hover.dotY, background: color }"
-      />
-      <div class="chart-hover-tip" :style="hover.tipStyle">
-        <div class="chart-hover-head">{{ hover.ageLabel }}</div>
-        <div class="chart-hover-row">
-          <i :style="{ background: color }" />
-          <span>{{ hover.seriesLabel }}</span>
-          <b>{{ hover.valueLabel }}</b>
-        </div>
+        v-if="curveWidth > 0"
+        class="pointer-events-none absolute inset-y-0 left-0"
+        :style="{
+          width: `${curveWidth}px`,
+          transform: `translate3d(${offsetX.toFixed(2)}px, 0, 0)`,
+          willChange: 'transform',
+        }"
+      >
+        <svg
+          class="block h-full"
+          :width="curveWidth"
+          :height="height"
+          :viewBox="`0 0 ${curveWidth} ${height}`"
+          preserveAspectRatio="none"
+          aria-hidden="true"
+        >
+          <path v-if="areaPath" :d="areaPath" class="chart-area" :style="{ fill: color }" />
+          <path v-if="linePath" :d="linePath" class="chart-line" :style="{ stroke: color }" />
+        </svg>
       </div>
-    </template>
-    <div
-      v-if="!props.points?.length"
-      class="absolute inset-0 flex items-center justify-center text-xs text-muted-foreground"
-    >
-      {{ $t('noData') }}
+      <template v-if="hover">
+        <div
+          class="chart-hover-dot"
+          :style="{ left: hover.dotX, top: hover.dotY, background: color }"
+        />
+        <div class="chart-hover-tip" :style="hover.tipStyle">
+          <div class="chart-hover-head">{{ hover.ageLabel }}</div>
+          <div class="chart-hover-row">
+            <i :style="{ background: color }" />
+            <span>{{ hover.seriesLabel }}</span>
+            <b>{{ hover.valueLabel }}</b>
+          </div>
+        </div>
+      </template>
+      <div
+        v-if="!props.points?.length"
+        class="absolute inset-0 flex items-center justify-center text-xs text-muted-foreground"
+      >
+        {{ $t('noData') }}
+      </div>
+      <div v-else class="absolute right-1 top-1 text-[10px] text-muted-foreground tnum">
+        {{ latestValue.toFixed(0) }}%
+      </div>
     </div>
-    <div v-else class="absolute right-1 top-1 text-[10px] text-muted-foreground tnum">
-      {{ latestValue.toFixed(0) }}%
-    </div>
+    <div class="chart-axis"><span>{{ windowLabel }}</span><span>{{ $t('liveNow') }}</span></div>
   </div>
 </template>
 
@@ -84,12 +87,12 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useScrollClock } from '@/composables/useScrollClock'
-import type { SystemInfo } from '@/models/system'
+import type { ChartPoint } from '@/models/system'
 
 const { t } = useI18n()
 
 interface Props {
-  points: SystemInfo[]
+  points: ChartPoint[]
   metric: 'cpu' | 'memory'
   colorVar?: string
   height?: number
@@ -107,26 +110,27 @@ const container = ref<HTMLElement | null>(null)
 const viewportWidth = ref(0)
 let observer: ResizeObserver | null = null
 
-const gridLines = [25, 50, 75]
+const gridYs = computed(() => [1, 3, 5, 7].map((n) => (n * props.height) / 8))
+const windowLabel = computed(() => `${Math.round(spanMs.value / 1000)}s`)
 const color = computed(() => {
   if (typeof document === 'undefined') return '#3b82f6'
   return getComputedStyle(document.documentElement).getPropertyValue(props.colorVar).trim() || '#3b82f6'
 })
 
-function valueFor(point: SystemInfo): number {
+function valueFor(point: ChartPoint): number {
   return Math.max(0, Math.min(props.max, props.metric === 'cpu' ? point.cpu_usage : point.memory_usage))
 }
 
 // The prop is typed as an array, but the store that feeds it can be undefined
 // for a tick (store re-initialisation / HMR). Every runtime read goes through
 // this boundary guard instead of trusting the type.
-function safePoints(): SystemInfo[] {
+function safePoints(): ChartPoint[] {
   return Array.isArray(props.points) ? props.points : []
 }
 
 // Keep the raster (the SVG path) just wider than the visible window plus the
 // clock's lag. Old samples outside that window never enter the path again.
-const visiblePoints = computed<SystemInfo[]>(() => {
+const visiblePoints = computed<ChartPoint[]>(() => {
   const points = safePoints()
   if (!points.length) return []
   const latest = points[points.length - 1]!.sampled_at
@@ -155,13 +159,21 @@ interface Point {
 
 const clampY = (y: number) => Math.max(0, Math.min(props.height, y))
 
+// 0% 与 100% 各留 10px 余量：否则低值进程/整机曲线会压在容器底边被裁掉，
+// 看起来像整块空白。与性能工作台的曲线共用同一纵向映射。
+const CHART_INSET = 10
+function yFor(value: number): number {
+  const ratio = Math.max(0, Math.min(props.max, value)) / props.max
+  return CHART_INSET + (props.height - CHART_INSET * 2) * (1 - ratio)
+}
+
 const curvePoints = computed<Point[]>(() => {
   const points = visiblePoints.value
   const start = geometryStart.value
   const scale = pxPerMs.value
   return points.map((point) => ({
     x: (point.sampled_at - start) * scale,
-    y: clampY((100 - (valueFor(point) / props.max) * 100) / 100 * props.height),
+    y: yFor(valueFor(point)),
   }))
 })
 
@@ -246,7 +258,7 @@ watch(
 const pointerX = ref<number | null>(null)
 
 /** 在 at 时刻线性插值读数：光标不动、曲线在动时读数连续变化，不会在相邻采样之间跳 */
-function valueAt(points: SystemInfo[], at: number): number | null {
+function valueAt(points: ChartPoint[], at: number): number | null {
   let lo = -1
   for (let i = 0; i < points.length; i++) {
     if ((points[i]!.sampled_at ?? 0) <= at) lo = i
@@ -272,7 +284,7 @@ const hover = computed(() => {
   const at = end.value - spanMs.value + pointer / pxPerMs.value
   const value = valueAt(points, at)
   if (value == null) return null
-  const dotY = clampY((100 - (value / props.max) * 100) / 100 * props.height)
+  const dotY = yFor(value)
   const age = Math.max(0, Math.round((Date.now() - at) / 1000))
   const flip = pointer > viewportWidth.value / 2
   return {
@@ -322,21 +334,32 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
+.chart-frame {
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--color-muted) 20%, var(--color-card));
+}
+.chart-axis {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 2px;
+  color: var(--color-muted-foreground);
+  font-size: 10px;
+}
 .chart-grid {
   stroke: var(--color-border);
-  stroke-width: 0.35;
+  stroke-width: 1;
   vector-effect: non-scaling-stroke;
-  opacity: 0.7;
 }
 .chart-line {
   fill: none;
-  stroke-width: 2;
+  stroke-width: 2.4;
   vector-effect: non-scaling-stroke;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
 .chart-area {
-  opacity: 0.1;
+  opacity: 0.09;
 }
 .chart-crosshair {
   stroke: color-mix(in srgb, var(--color-foreground) 30%, transparent);
@@ -358,8 +381,8 @@ onUnmounted(() => {
   position: absolute;
   top: 8px;
   z-index: 2;
-  min-width: 92px;
-  padding: 6px 8px;
+  min-width: 130px;
+  padding: 7px 9px;
   border: 1px solid var(--color-border);
   border-radius: 7px;
   background: var(--color-card);
@@ -374,7 +397,8 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin-top: 5px;
+  margin-top: 4px;
+  font-size: 12px;
 }
 .chart-hover-row i {
   width: 10px;
