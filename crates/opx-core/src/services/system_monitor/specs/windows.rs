@@ -47,17 +47,11 @@ pub(super) fn collect(specs: &mut SystemSpecs) {
     }
     specs.cpu.power_watts = super::super::windows_telemetry::sample_cpu_power();
 
-    // 默认不采样 ACPI 热区：评估 _TMP 可能触发部分笔记本固件被动限频。
-    // 需要核对温度时显式设置 OPX_ENABLE_ACPI_THERMAL=1。
-    if std::env::var_os("OPX_ENABLE_ACPI_THERMAL").is_some_and(|v| v.to_str() == Some("1")) {
-        let hottest = super::super::windows_telemetry::sample_thermal_zones()
-            .into_iter()
-            .map(|(_, celsius)| celsius)
-            .fold(f64::NAN, f64::max);
-        if hottest.is_finite() {
-            specs.cpu.temperature_celsius = Some(hottest);
-        }
-    }
+    // Windows 不采集 CPU 温度：免驱动的 PDH 只有 ACPI 热区（主板固件给的静态值，
+    // 全核负载时仍恒定不变），不是 CPU DTS 核心温度。真实核心温度需要内核驱动
+    //（PawnIO / WinRing0）或外部软件（LibreHardwareMonitor / HWiNFO）常驻，
+    // 与本项目「不提权、不依赖外部组件」的约定冲突。字段保持 None → 前端显示「不可用」。
+    // Linux 分支仍从 sysfs 读真实 CPU 温度。
 }
 
 fn static_specs() -> StaticSpecs {

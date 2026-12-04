@@ -58,6 +58,7 @@ export default {
   writeRate: 'Write rate',
   notCollected: 'Not collected by the backend yet',
   needsAdmin: 'Needs admin rights or a hardware sensor',
+  temperatureUnavailableHint: 'On Windows, CPU core temperature needs a driver or a resident hardware monitor',
   softwareManagement: 'Software Management',
   softwareRepository: 'Software Repository',
   websiteManagement: 'Website Management',

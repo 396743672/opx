@@ -239,8 +239,9 @@ fn collect_system_info(
     let availability = Availability {
         state: "available".to_string(),
         reason: Some(
-            "CPU temperature needs kernel-sensor authorization (set OPX_ENABLE_ACPI_THERMAL=1 \
-             for opt-in ACPI thermal zones); physical-disk IOCTL needs administrator"
+            "CPU core temperature is not available on Windows without a kernel driver or a \
+             resident hardware-monitor (LibreHardwareMonitor / HWiNFO); physical-disk IOCTL \
+             needs administrator"
                 .to_string(),
         ),
     };

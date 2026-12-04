@@ -60,7 +60,7 @@ function pairText(used:number|null|undefined,total:number|null|undefined):string
 /** 有值就给真值，没值就保留格子并注明原因 */
 function optional(label:string,value:string|null,hint:string):Spec{return value?spec(label,value):missing(label,hint)}
 function cpuSpec(s:SystemInfo):Spec[]{
-  const nc=t('notCollected'),ad=t('needsAdmin'),c=s.specs?.cpu
+  const nc=t('notCollected'),ad=t('temperatureUnavailableHint'),c=s.specs?.cpu
   return[
     spec(t('utilization'),s.cpu_usage.toFixed(0)+'%'),
     optional(t('currentSpeed'),ghz(s.cpu_frequency_mhz),nc),

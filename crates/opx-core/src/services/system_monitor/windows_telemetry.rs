@@ -8,9 +8,8 @@
 //! - `IsProcessorFeaturePresent`：虚拟化是否启用；
 //! - `GetPerformanceInfo`：进程/线程/句柄、缓存与池字节（交叉校验 WMI）。
 //!
-//! ACPI 热区温度同样可以标准用户读取，但评估 `_TMP` 会触发部分笔记本固件
-//! 被动散热限频。因此 `sample_thermal_zones()` 只提供函数，**不进入默认采样
-//! 路径**；只有显式设置环境变量 `OPX_ENABLE_ACPI_THERMAL=1` 时才调用。
+//! 不采集 CPU 温度：PDH 的 ACPI 热区是主板固件给的静态值（全核负载下仍恒定），
+//! 不是 CPU DTS 核心温度。真实核心温度需内核驱动或外部软件，不在此采集。
 
 use std::collections::HashMap;
 use std::mem::{size_of, MaybeUninit};
@@ -36,8 +35,6 @@ const CPU_FREQ_PATH: &str = r"\Processor Information(*)\Actual Frequency";
 const CPU_PERF_PATH: &str = r"\Processor Information(*)\% Processor Performance";
 const DISK_READ_PATH: &str = r"\LogicalDisk(*)\Disk Read Bytes/sec";
 const DISK_WRITE_PATH: &str = r"\LogicalDisk(*)\Disk Write Bytes/sec";
-const THERMAL_PRECISE_PATH: &str = r"\Thermal Zone Information(*)\High Precision Temperature";
-const THERMAL_PATH: &str = r"\Thermal Zone Information(*)\Temperature";
 
 struct PdhQuery {
     query: isize,
@@ -437,61 +434,6 @@ pub(super) fn sample_performance_counts() -> Option<PerformanceCounts> {
     })
 }
 
-struct ThermalCounters {
-    query: PdhQuery,
-    counter: isize,
-    precise: bool,
-}
-
-impl ThermalCounters {
-    fn open() -> Option<Self> {
-        let query = PdhQuery::open()?;
-        if let Some(counter) = query.add(THERMAL_PRECISE_PATH) {
-            return Some(Self {
-                query,
-                counter,
-                precise: true,
-            });
-        }
-        let counter = query.add(THERMAL_PATH)?;
-        Some(Self {
-            query,
-            counter,
-            precise: false,
-        })
-    }
-}
-
-static THERMAL_COUNTERS: OnceLock<Mutex<Option<ThermalCounters>>> = OnceLock::new();
-
-fn thermal_to_celsius(raw: f64, precise: bool) -> f64 {
-    let kelvin = if precise { raw / 10.0 } else { raw };
-    kelvin - 273.15
-}
-
-/// ACPI 热区温度（°C）。**默认不调用**：`OPX_ENABLE_ACPI_THERMAL=1` 才进入采样。
-pub(super) fn sample_thermal_zones() -> Vec<(String, f64)> {
-    let lock = THERMAL_COUNTERS.get_or_init(|| Mutex::new(ThermalCounters::open()));
-    let guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
-    let Some(counters) = guard.as_ref() else {
-        return Vec::new();
-    };
-    if !counters.query.collect() {
-        return Vec::new();
-    }
-    read_array(counters.counter, PDH_FMT_DOUBLE)
-        .into_iter()
-        .filter_map(|(name, raw)| {
-            let celsius = thermal_to_celsius(raw, counters.precise);
-            // 0 K / 0 °C 表示未报告；闲置热区可能恒定 -40 °C。
-            if !celsius.is_finite() || !(1.0..150.0).contains(&celsius) {
-                return None;
-            }
-            Some((name.trim_start_matches(r"\_TZ.").to_string(), celsius))
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -512,13 +454,6 @@ mod tests {
         let rails = vec![("CPU_Rail_0".into(), 5_000.0)];
         assert_eq!(cpu_power_from_meters(&rails), Some(5.0));
         assert_eq!(cpu_power_from_meters(&[("_Total".into(), 1.0)]), None);
-    }
-
-    #[test]
-    fn thermal_zones_use_kelvin_and_reject_not_reported() {
-        assert!((thermal_to_celsius(3_031.5, true) - 30.0).abs() < 0.01);
-        assert!((thermal_to_celsius(303.15, false) - 30.0).abs() < 0.01);
-        assert!(thermal_to_celsius(0.0, true) < 1.0);
     }
 
     /// 0x3123_7648 小端即 "Hv#1"；曾有实现误读 EBX/ECX/EDX，导致 Hyper-V 机器恒判「未启用」。

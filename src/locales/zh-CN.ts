@@ -58,6 +58,7 @@ export default {
   writeRate: '写入速率',
   notCollected: '后端尚未采集该字段',
   needsAdmin: '需要管理员权限或硬件传感器',
+  temperatureUnavailableHint: 'Windows 需硬件监控驱动或常驻软件才能读取 CPU 核心温度',
   softwareManagement: '软件管理',
   softwareRepository: '软件仓库',
   websiteManagement: '网站管理',
