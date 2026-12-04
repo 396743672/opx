@@ -81,7 +81,6 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::system::system_info,
-            commands::system::list_system_processes,
             commands::system::get_last_startup_report,
             commands::system::app_version,
             commands::system::list_local_addresses,

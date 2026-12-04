@@ -5,13 +5,6 @@ pub fn system_info() -> SystemInfo {
     opx_core::services::system_monitor::info::sample_system()
 }
 
-/// Read-only full process snapshot; command-line arguments are intentionally omitted.
-#[tauri::command]
-pub fn list_system_processes(
-) -> Vec<opx_core::services::software_manager::process_monitor::ProcessInfo> {
-    opx_core::services::software_manager::process_monitor::list_processes()
-}
-
 /// 最近一次应用启动编排报告（无记录返回 null，前端展示空态）
 #[tauri::command]
 pub fn get_last_startup_report() -> Option<opx_core::models::startup::StartupReport> {

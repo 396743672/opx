@@ -78,41 +78,11 @@
       </div>
     </div>
 
-    <!-- 完整系统进程列表：只读，不为任意系统进程提供结束操作 -->
-    <div class="mt-4 rounded-lg border border-border bg-card p-4 shadow-card">
-      <CardHeader icon="mdi:format-list-bulleted" :title="$t('systemProcessList')" hide-refresh />
-      <div class="mb-2 text-xs text-muted-foreground">{{ $t('systemProcessReadonlyHint') }}</div>
-      <div v-if="!filteredSystemProcesses.length" class="py-4 text-sm text-muted-foreground">{{ $t('noData') }}</div>
-      <div v-else class="overflow-x-auto">
-        <table class="w-full min-w-[640px] text-left text-xs">
-          <thead class="border-b border-border text-muted-foreground">
-            <tr>
-              <th class="px-2 py-2 font-medium">{{ $t('processName') }}</th>
-              <th class="px-2 py-2 font-medium">PID</th>
-              <th class="px-2 py-2 font-medium">{{ $t('parentPid') }}</th>
-              <th class="px-2 py-2 font-medium">CPU</th>
-              <th class="px-2 py-2 font-medium">{{ $t('memory') }}</th>
-              <th class="px-2 py-2 font-medium">{{ $t('processStatus') }}</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="process in filteredSystemProcesses" :key="process.pid" class="border-b border-border/60 last:border-0">
-              <td class="max-w-[300px] truncate px-2 py-2" :title="process.executable || process.name">{{ process.name }}</td>
-              <td class="px-2 py-2 tnum">{{ process.pid }}</td>
-              <td class="px-2 py-2 tnum">{{ process.parent_pid ?? '-' }}</td>
-              <td class="px-2 py-2 tnum">{{ process.cpu_usage.toFixed(1) }}%</td>
-              <td class="px-2 py-2 tnum">{{ formatBytes(process.mem_bytes) }}</td>
-              <td class="px-2 py-2 text-muted-foreground">{{ process.status }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
+import { ref, computed, onUnmounted, watch } from 'vue'
 import { useSettingsStore } from '@/stores/settings'
 import { useSystemStore } from '@/stores/system'
 import { useRunningSoftware } from '@/composables/useRunningSoftware'
@@ -155,14 +125,6 @@ const processRows = computed<ProcRow[]>(() => {
 })
 
 /** 搜索只过滤列表展示，不影响 KPI 计数 */
-const filteredSystemProcesses = computed(() => {
-  const k = searchKeyword.value.trim().toLowerCase()
-  return systemStore.systemProcesses
-    .filter((process) => !k || process.name.toLowerCase().includes(k) || String(process.pid).includes(k))
-    .slice()
-    .sort((a, b) => b.cpu_usage - a.cpu_usage)
-})
-
 const filteredRows = computed(() => {
   const k = searchKeyword.value.trim().toLowerCase()
   if (!k) return processRows.value
@@ -198,12 +160,7 @@ watch(
   { immediate: true },
 )
 
-onMounted(() => {
-  systemStore.setProcessListEnabled(true)
-})
-
 onUnmounted(() => {
   systemStore.setProcessPids([])
-  systemStore.setProcessListEnabled(false)
 })
 </script>

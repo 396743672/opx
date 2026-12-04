@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref, computed, watch } from 'vue'
 import { invoke } from '@/utils/ipc'
-import type { ProcessSample, SystemProcessInfo } from '@/models/process'
+import type { ProcessSample } from '@/models/process'
 import type { NetworkInterfaceInfo, SystemInfo } from '@/models/system'
 import { useSettingsStore } from '@/stores/settings'
 
@@ -65,16 +65,12 @@ export const useSystemStore = defineStore('system', () => {
   const netRecvRate = ref(0)
   const networkRates = ref<Record<string, NetworkRate>>({})
   const processSamples = ref<Record<string, ProcessSample>>({})
-  const systemProcesses = ref<SystemProcessInfo[]>([])
 
   const registeredProcessPids = new Set<number>()
   let previousNetwork: NetworkCounters | null = null
   let timer: number | null = null
   let running = false
   let inFlight: Promise<void> | null = null
-  let processListEnabled = false
-  let processListUpdatedAt = 0
-  let processListInFlight: Promise<void> | null = null
 
   const cpuUsage = computed(() => systemInfo.value?.cpu_usage ?? 0)
   const memoryUsage = computed(() => systemInfo.value?.memory_usage ?? 0)
@@ -175,28 +171,6 @@ export const useSystemStore = defineStore('system', () => {
     }
   }
 
-  async function refreshSystemProcessList(): Promise<void> {
-    if (processListInFlight) return processListInFlight
-    const request = (async () => {
-      try {
-        systemProcesses.value = await invoke<SystemProcessInfo[]>('list_system_processes')
-        processListUpdatedAt = Date.now()
-      } catch (error) {
-        console.error('system process list failed:', error)
-      }
-    })()
-    const tracked = request.finally(() => {
-      if (processListInFlight === tracked) processListInFlight = null
-    })
-    processListInFlight = tracked
-    return tracked
-  }
-
-  function setProcessListEnabled(enabled: boolean) {
-    processListEnabled = enabled
-    if (enabled && systemProcesses.value.length === 0) void refreshSystemProcessList()
-  }
-
   async function sampleProcesses(pids: number[]): Promise<ProcessSample[]> {
     if (pids.length === 0) return []
     try {
@@ -233,9 +207,6 @@ export const useSystemStore = defineStore('system', () => {
 
         const pids = [...registeredProcessPids]
         if (pids.length > 0) await sampleProcesses(pids)
-        if (processListEnabled && Date.now() - processListUpdatedAt >= 5_000) {
-          await refreshSystemProcessList()
-        }
       } catch (error) {
         // Keep the last valid snapshot on transport/permission failures; the
         // UI can continue to show the last-update timestamp instead of zeros.
@@ -303,7 +274,6 @@ export const useSystemStore = defineStore('system', () => {
     netRecvRate,
     networkRates,
     processSamples,
-    systemProcesses,
     cpuUsage,
     memoryUsage,
     diskUsage,
@@ -313,7 +283,5 @@ export const useSystemStore = defineStore('system', () => {
     stopPolling,
     sampleProcesses,
     setProcessPids,
-    refreshSystemProcessList,
-    setProcessListEnabled,
   }
 })
