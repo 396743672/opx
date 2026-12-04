@@ -126,8 +126,8 @@ export const navGroups: NavGroup[] = [
     label: 'monitor',
     items: [
       { path: '/dashboard', titleKey: 'systemMonitor', icon: 'mdi:gauge' },
-      { path: '/performance', titleKey: 'performance', icon: 'mdi:chart-line' },
-      { path: '/monitor', titleKey: 'monitorCenter', icon: 'mdi:chart-timeline-variant' },
+      { path: '/performance', titleKey: 'performance', icon: 'mdi:speedometer' },
+      { path: '/monitor', titleKey: 'monitorCenter', icon: 'mdi:monitor-dashboard' },
     ],
   },
   {

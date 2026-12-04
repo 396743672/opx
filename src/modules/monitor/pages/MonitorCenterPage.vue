@@ -1,6 +1,6 @@
 <template>
   <div class="animate-fade-in">
-    <PageHeader icon="mdi:chart-timeline-variant" :title="$t('monitorCenter')">
+    <PageHeader icon="mdi:monitor-dashboard" :title="$t('monitorCenter')">
       <template #actions>
         <input
           v-model="searchKeyword"
