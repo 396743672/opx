@@ -188,7 +188,7 @@ pub async fn install_software(
     Ok(install_id)
 }
 
-/// 替换式升级：停旧 → 备份旧目录为 .bak → 装新版 → 迁移数据/配置 → 合并记录。
+/// 替换式升级：独占新版目录 → 下载 → 停旧 → 迁移与备份 → 原位更新记录。
 /// 返回安装任务 id（供前端 createTask 跟踪进度），进度/完成事件复用 install-progress。
 #[tauri::command]
 pub async fn upgrade_software(
@@ -251,7 +251,7 @@ async fn do_upgrade(
         .into_iter()
         .find(|u| u.installed_id == installed_id)
         .and_then(|u| u.target_version)
-        .ok_or_else(|| anyhow::anyhow!("{} 已是最新版本", software.name))?;
+        .ok_or_else(|| anyhow::anyhow!("{} 无可用升级目标，版本已最新或目标已占用", software.name))?;
 
     let providers_list = providers::all_providers();
     let provider = providers_list
@@ -271,51 +271,6 @@ async fn do_upgrade(
         config: software.config.clone(),
     });
 
-    // 1. 若运行中（Running/Starting）→ 停止并等待
-    if software.status == SoftwareStatus::Running || software.status == SoftwareStatus::Starting {
-        if let Some(pid) = software.pid {
-            let (ok, _) = tokio::task::spawn_blocking(move || lifecycle::stop_one(pid))
-                .await
-                .map_err(|e| anyhow::anyhow!("停止线程异常: {}", e))?;
-            if !ok {
-                return Err(anyhow::anyhow!(
-                    "停止旧版本进程失败（PID {} 仍在运行）",
-                    pid
-                ));
-            }
-        }
-        manager
-            .update_runtime_fields(
-                &software.id,
-                SoftwareStatus::Stopped,
-                None,
-                None,
-                None,
-                None,
-            )
-            .map_err(|e| anyhow::anyhow!("状态更新失败: {}", e))?;
-        lifecycle::unregister(&software.id);
-    }
-
-    // 2. 备份源：旧安装目录（不 rename，装完压缩为 {old_ver}.bak.zip 省磁盘）
-    let old_install_path = opx_core::utils::paths::resolve_install_path(&software.install_path);
-    let bak_zip_path = old_install_path.with_file_name(format!(
-        "{}.bak.zip",
-        old_install_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-    ));
-
-    // 2.5 把新版本父目录建好（download_and_extract 解压时落到新目录）
-    let new_install_path = opx_core::utils::paths::apps_dir()
-        .join(&software.key)
-        .join(&target_version);
-    std::fs::create_dir_all(&new_install_path)
-        .map_err(|e| anyhow::anyhow!("创建新版安装目录失败: {}", e))?;
-
-    // 3. 装新版到 <key>/<target_version>（下载→SHA 校验→解压→post_install）
-    //    从 builtin 静态目录取 version_info/mirror（upgrade 目标 vs 当前目录优先匹配）
     let catalog_entry = catalog
         .entries
         .iter()
@@ -341,104 +296,57 @@ async fn do_upgrade(
         set_as_default_jre: false,
     };
 
-    // 4. 下载+解压到新目录（首选源不可达时自动回退其余可联网镜像）
+    // 先独占目标并完成下载，避免目标冲突或镜像失败时中断现有服务。
+    let change = manager.reserve_version_change(&software, &target_version)?;
     installer::download_with_mirror_fallback(
         &params,
-        &new_install_path,
+        change.path(),
         sink.clone(),
         install_id,
         version_info,
         preferred_index,
-    )
-    .await
-    .map_err(|e| {
-        // 解压失败：回滚新目录（旧目录未动）
-        let _ = std::fs::remove_dir_all(&new_install_path);
-        e
-    })?;
+    ).await?;
+    stop_for_version_change(manager, &software).await?;
+    let old = std::path::Path::new(&software.install_path);
+    copy_paths_to_new(old, old, change.path(), &data_dirs, &config_file_path)?;
 
-    // 5. 迁移用户数据/配置：从旧目录复制 data_dirs + config_file_path 到新目录
-    //    迁移失败时回滚：删除已装好的新目录，旧目录不动，旧记录不动
-    copy_paths_to_new(
-        &old_install_path,
-        &old_install_path,
-        &new_install_path,
-        &data_dirs,
-        &config_file_path,
-    )
-    .map_err(|e| {
-        let _ = std::fs::remove_dir_all(&new_install_path);
-        e
-    })?;
-
-    // 5.5 压缩备份旧目录为 {old_ver}.bak.zip（已有同名先删），成功后删除旧目录。
-    //     压缩失败回滚：删除新目录、旧目录保留（zip 未生成则无害）。
-    if old_install_path.exists() {
-        if bak_zip_path.exists() {
-            std::fs::remove_file(&bak_zip_path)
-                .map_err(|e| anyhow::anyhow!("清理旧备份失败: {}", e))?;
-        }
-        zip_dir(&old_install_path, &bak_zip_path)
-            .map_err(|e| anyhow::anyhow!("压缩备份旧目录失败: {}", e))
-            .map_err(|e| {
-                let _ = std::fs::remove_dir_all(&new_install_path);
-                e
-            })?;
-        // 删除旧目录失败不阻塞（zip 已生成，可视为备份完成；残留目录后续可手动清理）
-        if let Err(e) = std::fs::remove_dir_all(&old_install_path) {
-            tracing::warn!(path = %old_install_path.display(), err = %e, "删除旧安装目录失败（.bak.zip 已生成）");
-        }
-    }
-
-    // 6. 记录合并：删旧记录，生成新记录（继承 config/auto_start/startup_order/port）
-    let new_installed_id = uuid::Uuid::new_v4().to_string();
-    let new_record = InstalledSoftware {
-        id: new_installed_id.clone(),
-        key: software.key.clone(),
-        version: target_version.clone(),
-        name: format!("{} {}", catalog_entry.name, target_version),
-        install_path: format!("{}/{}", software.key, target_version),
-        install_time: chrono::Utc::now().naive_utc(),
-        status: SoftwareStatus::Unknown,
-        port: software.port,
-        config: software.config.clone(),
-        is_custom: software.is_custom,
-        auto_start_on_app_start: software.auto_start_on_app_start,
-        startup_order: software.startup_order,
-        source: software.source.clone(),
-        pid: None,
-        last_started_at: None,
-        last_stopped_at: None,
-        last_error: None,
-        custom_start_command: None,
-        icon: String::new(),
-        category: software.category.clone(),
-        depends_on: vec![],
-        auto_restart: software.auto_restart,
-    };
-
-    // remove_installed 会删除旧安装目录（旧目录已压缩删除，此时路径不存在，不误删 .bak.zip 备份）
-    let old_removed = manager
-        .remove_installed(installed_id)
-        .map_err(|e| anyhow::anyhow!("删除旧记录失败: {}", e))?;
-    let _ = old_removed;
-
-    // add_installed 失败时回滚：恢复旧记录，新目录保持已装状态、.bak.zip 保留（zip 备份不删除）
-    manager.add_installed(new_record).map_err(|e| {
-        let _ = manager.add_installed(old_removed);
-        anyhow::anyhow!("写入新记录失败: {}", e)
-    })?;
-
-    // 7. emit completed（install_id 由前端 createTask 给定）
+    // 先完整写出新的备份，失败时既有备份和当前安装目录均保持不变。
+    let backup_dir = instance_backup_dir(&software, &target_version);
+    std::fs::create_dir_all(&backup_dir)?;
+    let temp = tempfile::NamedTempFile::new_in(&backup_dir)?;
+    zip_dir(old, temp.path())?;
+    temp.persist(backup_dir.join(format!("{}.bak.zip", software.version)))?;
+    change.commit(&format!("{} {}", catalog_entry.name, target_version))?;
     sink.emit_ser(
         "install-progress",
         serde_json::json!({
             "install_id": install_id,
             "phase": "completed",
-            "installed_id": new_installed_id,
+            "installed_id": software.id,
         }),
     );
+    Ok(())
+}
 
+async fn stop_for_version_change(
+    manager: &SoftwareManager,
+    software: &InstalledSoftware,
+) -> anyhow::Result<()> {
+    let current = manager.find_installed(&software.id)
+        .ok_or_else(|| anyhow::anyhow!("安装记录已移除"))?;
+    anyhow::ensure!(
+        !matches!(current.status, SoftwareStatus::Starting | SoftwareStatus::Initializing | SoftwareStatus::Stopping),
+        "实例正在启停，请稍后重试"
+    );
+    if current.status == SoftwareStatus::Running {
+        let pid = current.pid.ok_or_else(|| anyhow::anyhow!("进程状态为运行中但无 PID，无法停止"))?;
+        let (ok, _) = tokio::task::spawn_blocking(move || lifecycle::stop_one(pid)).await?;
+        anyhow::ensure!(ok, "停止当前版本进程失败（PID {} 仍在运行），请先手动停止", pid);
+        manager.update_runtime_fields(&current.id, SoftwareStatus::Stopped, None, None, None, None)?;
+        lifecycle::unregister(&current.id);
+    } else {
+        anyhow::ensure!(!current.pid.is_some_and(health_check::is_process_alive), "请先停止当前实例");
+    }
     Ok(())
 }
 
@@ -454,6 +362,8 @@ fn copy_paths_to_new(
 ) -> anyhow::Result<()> {
     for rel in data_dirs {
         let rel = rel.strip_prefix(old_install_path).unwrap_or(rel);
+        // 外部数据目录保持原位。绝对路径 join 会丢弃基目录并造成自拷贝。
+        if rel.is_absolute() { continue; }
         let src = src_path.join(rel);
         if src.exists() {
             let dst = new_install_path.join(rel);
@@ -468,6 +378,7 @@ fn copy_paths_to_new(
     if let Some(rel) = config_file_path {
         // 与 data_dirs 一致：绝对路径（旧 install_path 内）先归一化为相对路径，否则 join 静默失效
         let rel = rel.strip_prefix(old_install_path).unwrap_or(rel);
+        if rel.is_absolute() { return Ok(()); }
         let src = src_path.join(rel);
         if src.exists() {
             let dst = new_install_path.join(rel);
@@ -509,10 +420,9 @@ fn zip_dir(src: &std::path::Path, dst_zip: &std::path::Path) -> std::io::Result<
     let mut zip = zip::ZipWriter::new(file);
     let opts =
         zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-    for entry in walkdir::WalkDir::new(src)
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
+    let mut files = 0;
+    for entry in walkdir::WalkDir::new(src) {
+        let entry = entry?;
         let path = entry.path();
         if path == src || path.is_dir() {
             continue;
@@ -521,8 +431,12 @@ fn zip_dir(src: &std::path::Path, dst_zip: &std::path::Path) -> std::io::Result<
         let name = rel.to_string_lossy().replace('\\', "/");
         zip.start_file(&name, opts)?;
         std::io::copy(&mut std::fs::File::open(path)?, &mut zip)?;
+        files += 1;
     }
-    zip.finish()?;
+    if files == 0 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "源目录为空"));
+    }
+    zip.finish()?.sync_all()?;
     Ok(())
 }
 
@@ -530,20 +444,25 @@ fn zip_dir(src: &std::path::Path, dst_zip: &std::path::Path) -> std::io::Result<
 fn unzip_to(zip_path: &std::path::Path, dst_dir: &std::path::Path) -> std::io::Result<()> {
     let file = std::fs::File::open(zip_path)?;
     let mut archive = zip::ZipArchive::new(file)?;
+    let mut files = 0;
     for i in 0..archive.len() {
         let mut file = archive.by_index(i)?;
         if file.is_dir() {
             continue;
         }
-        let Some(rel) = file.enclosed_name() else {
-            continue;
-        };
+        let rel = file.enclosed_name().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "备份含无效文件名")
+        })?;
         let outpath = dst_dir.join(rel);
         if let Some(parent) = outpath.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let mut out = std::fs::File::create(&outpath)?;
         std::io::copy(&mut file, &mut out)?;
+        files += 1;
+    }
+    if files == 0 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "备份不含文件"));
     }
     Ok(())
 }
@@ -1538,13 +1457,7 @@ pub async fn restore_config_backup(
             .config_file_path(&cctx)
             .ok_or_else(|| "该软件无配置文件".to_string())?;
         let full_path = std::path::Path::new(&software.install_path).join(file_path);
-        let backup_dir = full_path.parent().unwrap().join("backups");
-        let backup_path = backup_dir.join(&backup_name);
-
-        // 当前配置先备份，再还原
-        config_editor::backup_config(&full_path).map_err(|e| e.to_string())?;
-        std::fs::copy(&backup_path, &full_path).map_err(|e| e.to_string())?;
-        Ok(())
+        config_editor::restore_config(&full_path, &backup_name).map_err(|e| e.to_string())
     })
 }
 
@@ -1690,6 +1603,7 @@ pub async fn create_snapshot(
 ) -> Result<SnapshotMeta, String> {
     backup::create_snapshot(
         &manager,
+        &ctx.website,
         &ctx.sink.clone(),
         &installed_id,
         mode,
@@ -1710,11 +1624,12 @@ pub async fn list_snapshots(installed_id: String) -> Result<Vec<SnapshotMeta>, S
 #[tauri::command]
 pub async fn restore_snapshot(
     manager: State<'_, Arc<SoftwareManager>>,
+    ctx: State<'_, AppContext>,
     installed_id: String,
     snapshot_id: String,
     force: bool,
 ) -> Result<(), String> {
-    backup::restore_snapshot(&manager, &installed_id, &snapshot_id, force)
+    backup::restore_snapshot(&manager, &ctx.website, &installed_id, &snapshot_id, force)
         .map_err(|e| e.to_string())
 }
 
@@ -1789,6 +1704,7 @@ fn compute_upgrades(
             .map(|v| v.version.as_str())
             .filter(|v| compare_versions(v, &sw.version) == std::cmp::Ordering::Greater)
             .max_by(|x, y| compare_versions(x, y))
+            .filter(|v| target_free(sw, installed, v))
             .map(|s| s.to_string());
         out.push(UpgradeInfo {
             installed_id: sw.id.clone(),
@@ -1796,7 +1712,7 @@ fn compute_upgrades(
             name: entry.name.clone(),
             current_version: sw.version.clone(),
             target_version: target,
-            rollback_to: scan_rollback_backup(&sw.install_path),
+            rollback_to: rollback_candidate(sw, installed).map(|(version, _)| version),
         });
     }
     out
@@ -1812,26 +1728,46 @@ pub fn check_upgrades(
     compute_upgrades(&installed, &catalog)
 }
 
-/// 扫描 install_path（apps/<key>/<cur>）所在 <key> 目录下的 *.bak.zip 文件，
-/// 返回去 `.bak.zip` 后缀的文件名作为回滚目标版本；无备份返回 None。
-/// 供 check_upgrades 填充 rollback_to（升级后同 key 会保留 <old_ver>.bak.zip）。
-fn scan_rollback_backup(install_path: &str) -> Option<String> {
-    let dir = opx_core::utils::paths::resolve_install_path(install_path);
-    let key_dir = dir.parent()?;
-    std::fs::read_dir(key_dir)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .find_map(|e| {
-            if !e.path().is_file() {
-                return None;
-            }
-            let name = e.file_name().to_string_lossy().into_owned();
-            name.strip_suffix(".bak.zip").map(|s| s.to_string())
-        })
+/// 备份与原实例、升级后的版本绑定。连续升级时可依次回滚。
+fn instance_backup_dir(sw: &InstalledSoftware, version: &str) -> std::path::PathBuf {
+    opx_core::utils::paths::resolve_install_path(&sw.install_path)
+        .with_file_name(".opx-rollbacks")
+        .join(&sw.id)
+        .join(version)
 }
 
-/// 一键回滚：把升级时保留的 <old_ver>.bak.zip 解压恢复为旧版本目录，
-/// 当前版本目录直接删除。同 key 记录保持一条，字段（version/name/install_path）回退到旧版。
+fn target_free(sw: &InstalledSoftware, installed: &[InstalledSoftware], version: &str) -> bool {
+    let dir = opx_core::utils::paths::resolve_install_path(&sw.install_path);
+    !installed.iter().any(|s| s.key == sw.key && s.version == version)
+        && matches!(dir.with_file_name(version).try_exists(), Ok(false))
+}
+
+/// UI 和执行端共用同一个选择器。旧版备份无实例标识，仅在同一软件只有一个实例时匹配。
+fn rollback_candidate(sw: &InstalledSoftware, installed: &[InstalledSoftware]) -> Option<(String, std::path::PathBuf)> {
+    let dir = opx_core::utils::paths::resolve_install_path(&sw.install_path);
+    let backup_dir = instance_backup_dir(sw, &sw.version);
+    let entries = match std::fs::read_dir(&backup_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            && !installed.iter().any(|s| s.key == sw.key && s.id != sw.id) => {
+                std::fs::read_dir(dir.parent()?).ok()?
+            }
+        Err(_) => return None,
+    };
+    entries.filter_map(Result::ok).filter_map(|entry| {
+        if !entry.file_type().ok()?.is_file() { return None; }
+        let name = entry.file_name().into_string().ok()?;
+        let version = name.strip_suffix(".bak.zip")?;
+        if version.is_empty() || compare_versions(version, &sw.version) != std::cmp::Ordering::Less {
+            return None;
+        }
+        Some((version.to_string(), entry.path()))
+    })
+    .max_by(|(a, _), (b, _)| compare_versions(a, b).then_with(|| a.cmp(b)))
+    .filter(|(v, _)| target_free(sw, installed, v))
+}
+
+/// 先完整解压到独占目录，提交记录成功后再清理当前版本与已使用的备份。
 #[tauri::command]
 pub async fn rollback_software(
     manager: State<'_, Arc<SoftwareManager>>,
@@ -1844,91 +1780,19 @@ pub async fn rollback_software(
     let detail = String::new();
 
     audited_async!("rollback", target, detail, {
-        // 1. 解析 key、当前版本目录与同 key 的 .bak.zip 备份
-        let key = software.key.clone();
-        let key_dir = opx_core::utils::paths::apps_dir().join(&key);
-        let old_install_path = opx_core::utils::paths::resolve_install_path(&software.install_path);
-
-        let mut baks: Vec<(String, std::path::PathBuf)> = std::fs::read_dir(&key_dir)
-            .map_err(|e| format!("读取目录失败: {}", e))?
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().is_file())
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                name.strip_suffix(".bak.zip")
-                    .map(|v| (v.to_string(), e.path()))
-            })
-            .collect();
-        baks.sort_by(|a, b| crate::commands::software::compare_versions(&a.0, &b.0));
-        let (old_ver, bak_zip_path) = baks.pop().ok_or_else(|| "无可用回滚备份".to_string())?;
-
-        // 2. 运行中/启动中 → 停止并等待
-        if software.status == SoftwareStatus::Running || software.status == SoftwareStatus::Starting
-        {
-            let pid = software
-                .pid
-                .ok_or_else(|| "进程状态为运行中但无 PID，无法停止".to_string())?;
-            let (ok, _) = tokio::task::spawn_blocking(move || lifecycle::stop_one(pid))
-                .await
-                .map_err(|e| format!("停止线程异常: {}", e))?;
-            if !ok {
-                return Err(format!(
-                    "停止当前版本进程失败（PID {} 仍在运行），请先手动停止",
-                    pid
-                ));
-            }
-            manager
-                .update_runtime_fields(
-                    &software.id,
-                    SoftwareStatus::Stopped,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-                .map_err(|e| format!("状态更新失败: {}", e))?;
-            lifecycle::unregister(&software.id);
-        }
-
-        // 3. 删当前版本目录 → 解压 .bak.zip 恢复旧版本目录
-        let restore_path = key_dir.join(&old_ver);
-        if old_install_path.exists() {
-            std::fs::remove_dir_all(&old_install_path)
-                .map_err(|e| format!("删除当前版本目录失败: {}", e))?;
-        }
-        if restore_path.exists() {
-            std::fs::remove_dir_all(&restore_path)
-                .map_err(|e| format!("清理旧版本目录失败: {}", e))?;
-        }
-        unzip_to(&bak_zip_path, &restore_path).map_err(|e| format!("解压恢复备份失败: {}", e))?;
-
-        // 回滚后旧备份使命结束：删除 .bak.zip，避免残留导致同一版本可无限回滚
-        let _ = std::fs::remove_file(&bak_zip_path);
-
-        // 4. 更新记录：version/name/install_path 回退到旧版，其余字段保持
+        let (version, archive) = rollback_candidate(&software, &manager.get_installed())
+            .ok_or_else(|| "无可用回滚备份或目标版本已被占用".to_string())?;
+        let change = manager.reserve_version_change(&software, &version)
+            .map_err(|e| e.to_string())?;
+        unzip_to(&archive, change.path()).map_err(|e| format!("解压恢复备份失败: {}", e))?;
+        stop_for_version_change(&manager, &software).await.map_err(|e| e.to_string())?;
         let catalog = manager.get_catalog();
-        let catalog_name = catalog
-            .entries
-            .iter()
-            .find(|e| e.key == key)
-            .map(|e| e.name.clone())
-            .unwrap_or_else(|| software.name.clone());
-        let mut new_record = software.clone();
-        new_record.version = old_ver.clone();
-        new_record.name = format!("{} {}", catalog_name, old_ver);
-        new_record.install_path = format!("{}/{}", key, old_ver);
-        new_record.status = SoftwareStatus::Unknown;
-        new_record.pid = None;
-        new_record.last_error = None;
-
-        let removed = manager
-            .remove_installed(&installed_id)
-            .map_err(|e| format!("删除旧记录失败: {}", e))?;
-        manager.add_installed(new_record).map_err(|e| {
-            let _ = manager.add_installed(removed);
-            format!("写入新记录失败: {}", e)
-        })?;
-
+        let name = catalog.entries.iter().find(|e| e.key == software.key)
+            .map(|e| e.name.as_str()).unwrap_or(&software.key);
+        change.commit(&format!("{} {}", name, version)).map_err(|e| e.to_string())?;
+        if let Err(e) = std::fs::remove_file(&archive) {
+            tracing::warn!(path = %archive.display(), error = %e, "回滚已完成，清理备份失败");
+        }
         Ok(())
     })
 }
@@ -2034,9 +1898,8 @@ mod tests {
             "已是最新版的实例不应被标记为可升级"
         );
         assert_eq!(
-            ups[1].target_version.as_deref(),
-            Some("RELEASE.2026-09-16T00-00-00Z"),
-            "旧版实例应可升级到新版"
+            ups[1].target_version, None,
+            "目标版本已归其他实例所有，不能将升级任务写入该目录"
         );
     }
 
@@ -2165,13 +2028,36 @@ mod tests {
     }
 
     #[test]
+    fn upgrade_and_rollback_skip_occupied_targets() {
+        let tmp = tempfile::tempdir().unwrap();
+        make_apps_layout(tmp.path(), "mysql", "2", "1");
+        let key_dir = tmp.path().join("apps/mysql");
+        std::fs::create_dir(key_dir.join("1")).unwrap();
+        std::fs::write(key_dir.join("1/live"), b"another instance").unwrap();
+        let mut current = dummy_installed("mysql", "2");
+        let mut old = dummy_installed("mysql", "1");
+        current.install_path = key_dir.join("2").to_string_lossy().into_owned();
+        old.install_path = key_dir.join("1").to_string_lossy().into_owned();
+        let catalog = dummy_catalog("mysql", &["1", "2"]);
+        let ups = super::compute_upgrades(&[current.clone(), old.clone()], &catalog);
+        assert!(ups.iter().all(|u| u.rollback_to.is_none() && u.target_version.is_none()));
+        assert!(super::compute_upgrades(&[current], &catalog)[0].rollback_to.is_none());
+        let reinst = super::compute_upgrades(&[old], &catalog);
+        assert!(reinst[0].rollback_to.is_none());
+        assert!(reinst[0].target_version.is_none());
+        assert_eq!(std::fs::read(key_dir.join("1/live")).unwrap(), b"another instance");
+        assert!(key_dir.join("1.bak.zip").is_file());
+    }
+
+    #[test]
     fn scan_rollback_backup_sees_bak_zip() {
         let tmp = std::env::temp_dir().join(format!("opx_scan_rt_{}", uuid::Uuid::new_v4()));
         make_apps_layout(&tmp, "mysql", "8.0.36", "5.7.44");
         let install_path = tmp.join("apps/mysql/8.0.36").to_string_lossy().into_owned();
-        // paths::resolve_install_path 对绝对路径直接返回
+        let mut sw = dummy_installed("mysql", "8.0.36");
+        sw.install_path = install_path;
         assert_eq!(
-            super::scan_rollback_backup(&install_path).as_deref(),
+            super::rollback_candidate(&sw, std::slice::from_ref(&sw)).map(|r| r.0).as_deref(),
             Some("5.7.44")
         );
         std::fs::remove_dir_all(&tmp).unwrap();

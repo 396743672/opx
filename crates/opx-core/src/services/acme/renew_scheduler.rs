@@ -77,22 +77,19 @@ pub async fn run_scheduler(
             };
             match crate::services::acme::issue_certificate(&domain, &acme, &cert_dir, |_, _| {}).await {
                 Ok(_) => {
-                    if let Some(mut s) = wm.get(&site.id) {
-                        // 与自签/手动签发一致存相对路径（绝对路径在 nginx 重装后会失效）
+                    // 只合并证书字段，保留签发过程中用户对其他字段的编辑。
+                    let result = wm.update_site(&nginx, &site.id, |s| {
+                        if !s.ssl.acme || s.server_name != site.server_name || s.ssl.dns_account_id != site.ssl.dns_account_id {
+                            return Err("续期期间站点证书配置已变更".into());
+                        }
                         let base = format!("sites-data/certs/{}", domain);
                         s.ssl.cert_path = Some(format!("{base}.crt"));
                         s.ssl.key_path = Some(format!("{base}.key"));
                         s.ssl.cert_expires_at =
                             Some((chrono::Local::now() + chrono::Duration::days(90)).to_rfc3339());
-                        if let Err(e) = wm.upsert_mem(s) {
-                            tracing::warn!(site = %site.id, error = %e, "更新站点 SSL 配置失败");
-                        }
-                    }
-                    if let Err(e) = wm.persist() {
-                        tracing::warn!(site = %site.id, error = %e, "持久化站点配置失败");
-                    }
-                    // 审计要与实际一致：配置重载失败就不记为续期成功
-                    match crate::services::website_manager::regenerate::regenerate(&sm.get_installed(), &wm, true) {
+                        Ok(())
+                    });
+                    match result {
                         Ok(_) => {
                             crate::oplog!("acme_renew", &format!("{} ({})", site.name, domain));
                         }

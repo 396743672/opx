@@ -18,6 +18,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", features = ["serde"] }
 anyhow = "1.0"
+tempfile = "3"
 tracing = "0.1"
 futures = "0.3"
 uuid = { version = "1.0", features = ["v4"] }
@@ -100,6 +101,10 @@ wmi = "0.17"
 windows = { version = "0.61.3", features = ["Win32_Foundation", "Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Display", "Win32_Devices_Properties", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_Time", "Wdk_Graphics_Direct3D"] }
 # lock_screen_win.rs —— 凭据库 CRED_*（Win32_Security_Credentials）
 windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_Security_Credentials", "Win32_System_Threading", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_SystemInformation"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# Windows 规格采集的 STA 测试直接使用 CoInitializeEx。
+windows = { version = "0.61.3", features = ["Win32_System_Com"] }
 
 [target.'cfg(unix)'.dependencies]
 # lifecycle.rs force_kill —— Unix 下直接 syscall 发 SIGKILL，不依赖 PATH 上的 `kill` 二进制

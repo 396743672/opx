@@ -271,7 +271,8 @@ async function onRestore(s: SnapshotMeta) {
     toast(t('restoreNeedStop'), 'err')
     return
   }
-  if (!(await confirmAsync(t('restoreConfirm')))) return
+  const prompt = current.value.key === 'nginx' ? 'restoreNginxConfirm' : 'restoreConfirm'
+  if (!(await confirmAsync(t(prompt)))) return
   restoring.value = true
   try {
     await ops.restoreSnapshot(id, s.id, false)

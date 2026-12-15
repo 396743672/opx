@@ -1,0 +1,246 @@
+use super::{nginx_conf, regenerate, WebsiteManager};
+use crate::models::website::{Site, WebsiteList};
+use std::fs;
+use crate::models::software::InstalledSoftware;
+use std::io::{Cursor, Write};
+use std::path::Path;
+
+fn setup(base: &Path) -> (WebsiteManager, InstalledSoftware) {
+    let wm = WebsiteManager {
+        websites: Default::default(),
+        store: base.join("websites.json"),
+    };
+    let nginx = serde_json::from_value(serde_json::json!({
+        "id":"nginx", "key":"nginx", "name":"Nginx", "version":"1.0", "install_path":base,
+        "install_time":"2026-01-01T00:00:00", "status":"Stopped", "port":80, "config":{},
+        "is_custom":false, "auto_start_on_app_start":false, "startup_order":0,
+        "source":{"Builtin":{"version":"1.0"}}
+    })).unwrap();
+    (wm, nginx)
+}
+
+fn package(base: &Path, site: &str, contents: &str) -> String {
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    writer.start_file("dist/index.html", zip::write::FileOptions::default()).unwrap();
+    writer.write_all(contents.as_bytes()).unwrap();
+    super::stage_site_bundle(base, site, &writer.finish().unwrap().into_inner()).unwrap()
+}
+
+#[test]
+fn similar_names_and_routes_have_independent_uploads() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let (wm, nginx) = setup(base);
+    let mut a = site("1", "app-a");
+    a.locations.push(a.locations[0].clone());
+    a.locations[0].path = "/a-b".into();
+    a.locations[1].path = "/a_b".into();
+    a.locations[0].root = Some(package(base, "1", "first"));
+    a.locations[1].root = Some(package(base, "1", "second"));
+    let a = wm.save_site(&nginx, a).unwrap();
+    let mut b = site("2", "app_a");
+    b.locations[0].path = "/a-b".into();
+    b.locations[0].root = Some(package(base, "2", "third"));
+    let b = wm.save_site(&nginx, b).unwrap();
+    let file = |s: &Site, i: usize| base.join(s.locations[i].root.as_ref().unwrap()).join("index.html");
+    assert_eq!(fs::read_to_string(file(&a, 0)).unwrap(), "first");
+    assert_eq!(fs::read_to_string(file(&a, 1)).unwrap(), "second");
+    assert_eq!(fs::read_to_string(file(&b, 0)).unwrap(), "third");
+    wm.delete_site(&nginx, &a.id).unwrap();
+    assert!(!file(&a, 0).exists());
+    assert_eq!(fs::read_to_string(file(&b, 0)).unwrap(), "third");
+}
+
+#[test]
+fn deletion_preserves_legacy_shared_and_certificate_directories() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let (wm, nginx) = setup(base);
+    let cert = base.join("sites-data/certs");
+    fs::create_dir_all(cert.join("root")).unwrap();
+    fs::write(cert.join("example.crt"), "sample").unwrap();
+    let mut a = site("1", "certs");
+    a.locations[0].root = Some("sites-data/certs/root".into());
+    wm.save_site(&nginx, a).unwrap();
+    wm.delete_site(&nginx, "1").unwrap();
+    assert!(cert.join("root").is_dir());
+    assert!(cert.join("example.crt").is_file());
+}
+
+#[test]
+fn corrupt_second_upload_preserves_first_site_and_both_staged_files_for_retry() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let (wm, nginx) = setup(base);
+    let mut s = site("1", "sample");
+    s.locations[0].root = Some(package(base, "1", "first"));
+    let mut s = wm.save_site(&nginx, s).unwrap();
+    let prev = base.join(s.locations[0].root.as_deref().unwrap());
+    let first = package(base, "1", "updated");
+    let bad = super::stage_site_bundle(base, "1", b"invalid").unwrap();
+    s.locations[0].root = Some(first.clone());
+    s.locations.push(s.locations[0].clone());
+    s.locations[1].path = "/next".into();
+    s.locations[1].root = Some(bad.clone());
+    let persisted = fs::read(&wm.store).unwrap();
+    assert!(wm.save_site(&nginx, s.clone()).is_err());
+    assert_eq!(fs::read(&wm.store).unwrap(), persisted);
+    assert_eq!(fs::read_to_string(prev.join("index.html")).unwrap(), "first");
+    assert_eq!(base.join("sites-data/.pending").read_dir().unwrap().count(), 2);
+    assert_eq!(prev.parent().unwrap().read_dir().unwrap().count(), 1);
+    s.locations.pop();
+    let saved = wm.save_site(&nginx, s.clone()).unwrap();
+    assert!(!prev.exists());
+    assert!(wm.save_site(&nginx, s).is_err(), "已消费的暂存文件不得写入站点");
+    wm.save_site(&nginx, saved).unwrap();
+    assert!(!fs::read_to_string(&wm.store).unwrap().contains("_pending_"));
+}
+
+#[test]
+fn stale_site_form_cannot_remove_new_release() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let (wm, nginx) = setup(base);
+    let mut first = site("id", "first");
+    first.locations[0].root = Some(package(base, "id", "first"));
+    let mut stale = wm.save_site(&nginx, first).unwrap();
+    let old = base.join(stale.locations[0].root.as_ref().unwrap());
+    let mut replacement = stale.clone();
+    replacement.locations[0].root = Some(package(base, "id", "second"));
+    let saved = wm.save_site(&nginx, replacement).unwrap();
+    let live = base.join(saved.locations[0].root.as_ref().unwrap());
+    assert!(!old.exists());
+    let store = fs::read(&wm.store).unwrap();
+    stale.name = "renamed".into();
+    let result = wm.save_site(&nginx, stale);
+    assert!(live.join("index.html").exists(), "旧表单误删了新版本");
+    assert!(result.is_err());
+    assert_eq!(fs::read(&wm.store).unwrap(), store);
+    assert_eq!(wm.get("id").unwrap().locations[0].root, saved.locations[0].root);
+    wm.save_site(&nginx, saved).unwrap();
+}
+
+#[test]
+fn stale_site_form_rejected_even_if_shared_or_legacy_directory_remains() {
+    for legacy in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let (wm, nginx) = setup(base);
+        let mut first = site("id", "first");
+        first.locations[0].root = Some(if legacy {
+            fs::create_dir_all(base.join("sites-data/first/root")).unwrap();
+            fs::write(base.join("sites-data/first/root/index.html"), "first").unwrap();
+            "sites-data/first/root".into()
+        } else {
+            package(base, "id", "first")
+        });
+        let stale = wm.save_site(&nginx, first).unwrap();
+        let old = base.join(stale.locations[0].root.as_ref().unwrap());
+        let mut shared = site("two", "shared");
+        shared.locations[0].source = Some(crate::models::website::StaticSource::Dir);
+        shared.locations[0].root = stale.locations[0].root.clone();
+        wm.save_site(&nginx, shared).unwrap();
+        let mut replacement = stale.clone();
+        replacement.locations[0].root = Some(package(base, "id", "second"));
+        let saved = wm.save_site(&nginx, replacement).unwrap();
+        let live = base.join(saved.locations[0].root.as_ref().unwrap());
+        assert!(wm.save_site(&nginx, stale).is_err());
+        assert_eq!(fs::read_to_string(old.join("index.html")).unwrap(), "first");
+        assert_eq!(fs::read_to_string(live.join("index.html")).unwrap(), "second");
+    }
+}
+
+#[test]
+fn shared_route_does_not_authorize_stale_package_after_rename() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let (wm, nginx) = setup(base);
+    let mut first = site("id", "first");
+    first.locations[0].root = Some(package(base, "id", "first"));
+    let mut first = wm.save_site(&nginx, first).unwrap();
+    first.locations[0].path = "/renamed".into();
+    let mut shared = first.locations[0].clone();
+    shared.path = "/shared".into();
+    shared.source = Some(crate::models::website::StaticSource::Dir);
+    first.locations.push(shared);
+    let stale = wm.save_site(&nginx, first).unwrap();
+    let mut replacement = stale.clone();
+    replacement.locations[0].root = Some(package(base, "id", "second"));
+    let saved = wm.save_site(&nginx, replacement).unwrap();
+    assert!(wm.save_site(&nginx, stale).is_err());
+    for (loc, expected) in saved.locations.iter().zip(["second", "first"]) {
+        let file = base.join(loc.root.as_ref().unwrap()).join("index.html");
+        assert_eq!(fs::read_to_string(file).unwrap(), expected);
+    }
+}
+
+#[test]
+fn failed_enable_or_reload_restores_all_config_files_and_store() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let (wm, nginx) = setup(base);
+    let s = site("id", "site");
+    wm.save_site(&nginx, s.clone()).unwrap();
+    let old = WebsiteList { websites: wm.list() };
+    let mut next = old.clone();
+    next.websites[0].enabled = true;
+    let main = base.join("conf/nginx.conf");
+    let foreign = base.join("conf/sites/manual.conf");
+    fs::write(&main, "http {}").unwrap();
+    fs::write(&foreign, "# custom").unwrap();
+    let active = base.join("conf/sites").join(nginx_conf::site_conf_filename(&s));
+    let disabled = active.with_extension("conf.disabled");
+    let before = fs::read(&disabled).unwrap();
+    let persisted = fs::read(&wm.store).unwrap();
+    for fail_at in ["-t", "-s"] {
+        let result = regenerate::commit_with(base, &old, &next, &wm.store, None, |args, error| {
+            assert!(active.exists());
+            assert!(!disabled.exists());
+            if args[0] == fail_at { Err(error.to_owned()) } else { Ok(()) }
+        });
+        assert!(result.is_err());
+        assert!(!active.exists());
+        assert_eq!(fs::read(&disabled).unwrap(), before);
+        assert_eq!(fs::read(&wm.store).unwrap(), persisted);
+        assert_eq!(fs::read_to_string(&main).unwrap(), "http {}");
+        assert_eq!(fs::read_to_string(&foreign).unwrap(), "# custom");
+    }
+}
+
+#[test]
+fn failed_persist_keeps_previous_state_and_manual_source() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let (mut wm, nginx) = setup(base);
+    let s = wm.save_site(&nginx, site("one", "one")).unwrap();
+    wm.set_source(&nginx, &s.id, Some("# manual")).unwrap();
+    wm.store = base.join("missing/websites.json");
+    assert!(wm.update_site(&nginx, &s.id, |s| { s.enabled = true; Ok(()) }).is_err());
+    assert!(!wm.get(&s.id).unwrap().enabled);
+    assert!(wm.set_source(&nginx, &s.id, None).is_err());
+    assert!(wm.get(&s.id).unwrap().custom_conf);
+    let disabled = base.join("conf/sites").join(format!("{}.disabled", nginx_conf::site_conf_filename(&s)));
+    assert_eq!(fs::read_to_string(disabled).unwrap(), "# manual");
+}
+
+fn site(id: &str, name: &str) -> Site {
+    serde_json::from_value(serde_json::json!({
+        "id":id, "name":name, "listen":8080, "enabled":false,
+        "locations":[{"kind":"Static", "path":"/", "source":"Upload"}]
+    })).unwrap()
+}
+
+#[test]
+fn disabled_proxy_has_real_config_before_first_enable() {
+    let d = tempfile::tempdir().unwrap();
+    let mut s = site("proxy", "proxy");
+    s.locations = serde_json::from_str(r#"[{"kind":"Proxy","path":"/api","target":"http://127.0.0.1:3000"}]"#).unwrap();
+    regenerate::sync_site_files(d.path(), std::slice::from_ref(&s)).unwrap();
+    let disabled = d.path().join(format!("{}.disabled", nginx_conf::site_conf_filename(&s)));
+    assert_eq!(fs::read_to_string(&disabled).unwrap(), nginx_conf::generate_server_block(&s));
+    s.enabled = true;
+    regenerate::sync_site_files(d.path(), std::slice::from_ref(&s)).unwrap();
+    assert!(!disabled.exists());
+    let active = d.path().join(nginx_conf::site_conf_filename(&s));
+    assert!(fs::read_to_string(active).unwrap().contains("proxy_pass http://127.0.0.1:3000;"));
+}

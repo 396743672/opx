@@ -1,17 +1,6 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useSettingsStore } from '@/stores/settings'
-
-// Argus motion.json: chartSamples / chartLagIntervals / chartLagSlackMs.
-export const CHART_SAMPLES = 60
-export const CHART_LAG_INTERVALS = 2
-export const CHART_LAG_SLACK_MS = 250
-
-const DEFAULT_INTERVAL_MS = 1000
-const VALID_INTERVALS = [250, 500, 1000, 2000, 5000]
-
-export function collectIntervalMs(value: number | null | undefined): number {
-  return value != null && VALID_INTERVALS.includes(value) ? value : DEFAULT_INTERVAL_MS
-}
+import { chartLagMs, chartWindow, collectIntervalMs } from '@/utils/liveChart'
 
 type ClockMode = 'fluid' | 'balanced' | 'pixel' | 'off'
 
@@ -29,13 +18,13 @@ export function useScrollClock() {
   const intervalSetting = computed(() =>
     collectIntervalMs(settingsStore.settings?.monitor_collect_interval_ms),
   )
-  const lagMs = computed(() => intervalSetting.value * CHART_LAG_INTERVALS + CHART_LAG_SLACK_MS)
-  const spanMs = computed(() => intervalSetting.value * (CHART_SAMPLES - 1))
+  const range = computed(() => chartWindow(settingsStore.settings?.monitor_history_window_secs))
+  const spanMs = computed(() => range.value.spanMs)
+  const windowLabel = computed(() => range.value.label)
 
   let source = 0
   let anchor = 0
   let latest = 0
-  let interval = DEFAULT_INTERVAL_MS
   let frameId: number | null = null
   let lastPaint = 0
   let disposed = false
@@ -61,7 +50,7 @@ export function useScrollClock() {
   function clockEnd(nowMs: number): number {
     if (!latest || !anchor) return 0
     if (mode() === 'off') return latest
-    const lag = interval * CHART_LAG_INTERVALS + CHART_LAG_SLACK_MS
+    const lag = chartLagMs(intervalSetting.value)
     return Math.min(source + Math.max(0, nowMs - anchor), latest + lag) - lag
   }
 
@@ -103,7 +92,6 @@ export function useScrollClock() {
     source = Date.now()
     latest = timestamp
     anchor = performance.now()
-    interval = intervalSetting.value
     publish(clockEnd(anchor))
     lastPaint = anchor
     schedule()
@@ -116,7 +104,6 @@ export function useScrollClock() {
       settingsStore.settings?.monitor_collect_interval_ms,
     ],
     () => {
-      interval = intervalSetting.value
       if (refreshHz() <= 0) {
         if (frameId !== null) window.cancelAnimationFrame(frameId)
         frameId = null
@@ -133,5 +120,5 @@ export function useScrollClock() {
     frameId = null
   })
 
-  return { end, intervalSetting, lagMs, spanMs, accept }
+  return { end, intervalSetting, spanMs, windowLabel, accept }
 }

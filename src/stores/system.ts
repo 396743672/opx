@@ -1,13 +1,12 @@
 import { defineStore } from 'pinia'
-import { ref, computed, watch } from 'vue'
+import { ref, shallowRef, computed, watch } from 'vue'
 import { invoke } from '@/utils/ipc'
 import type { ProcessSample } from '@/models/process'
 import type { NetworkInterfaceInfo, ChartPoint, SystemInfo } from '@/models/system'
 import { useSettingsStore } from '@/stores/settings'
+import { appendChartSample, collectIntervalMs, historyWindowMs } from '@/utils/liveChart'
 
-const DEFAULT_COLLECT_INTERVAL_MS = 1000
 const DEFAULT_BACKGROUND_INTERVAL_MS = 5000
-const MAX_LIVE_SAMPLES = 20_000
 
 type NetworkCounters = {
   sent: number
@@ -57,7 +56,8 @@ function positiveCounterDelta(previous: number, current: number, elapsedMs: numb
 export const useSystemStore = defineStore('system', () => {
   const settingsStore = useSettingsStore()
   const systemInfo = ref<SystemInfo | null>(null)
-  const liveHistory = ref<SystemInfo[]>([])
+  // Histories are replaced on append. Avoid proxying every sample in a one-hour window.
+  const liveHistory = shallowRef<SystemInfo[]>([])
   const loading = ref(false)
   const lastUpdated = ref<number>(0)
   const memTotal = ref(0)
@@ -66,7 +66,7 @@ export const useSystemStore = defineStore('system', () => {
   const networkRates = ref<Record<string, NetworkRate>>({})
   const processSamples = ref<Record<string, ProcessSample>>({})
   /** 单进程运行期内存环形缓存（键为 pid 字符串）；不落盘，仅覆盖当前历史窗口 */
-  const processHistory = ref<Record<string, ChartPoint[]>>({})
+  const processHistory = shallowRef<Record<string, ChartPoint[]>>({})
 
   const registeredProcessPids = new Set<number>()
   let previousNetwork: NetworkCounters | null = null
@@ -83,10 +83,7 @@ export const useSystemStore = defineStore('system', () => {
   })
 
   function foregroundInterval(): number {
-    const configured = settingsStore.settings?.monitor_collect_interval_ms
-    return [250, 500, 1000, 2000, 5000].includes(configured ?? -1)
-      ? configured as number
-      : DEFAULT_COLLECT_INTERVAL_MS
+    return collectIntervalMs(settingsStore.settings?.monitor_collect_interval_ms)
   }
 
   function effectiveInterval(): number {
@@ -99,38 +96,13 @@ export const useSystemStore = defineStore('system', () => {
       : DEFAULT_BACKGROUND_INTERVAL_MS
   }
 
-  // A live chart shows a fixed window of CHART_SAMPLES samples; its right
-  // edge lags the wall clock by (2 intervals + 250 ms), and the raster keeps
-  // two extra samples of overscan beyond the left edge. History must cover all
-  // of it, otherwise the left edge periodically walks past the oldest sample
-  // and the curve blinks in and out there — the "falling back" effect.
-  // These mirror useScrollClock.ts so the store and the chart agree.
-  const CHART_SAMPLES = 60
-  const CHART_LAG_INTERVALS = 2
-  const CHART_LAG_SLACK_MS = 250
-  const CHART_OVERSCAN_INTERVALS = 3
-
-  function chartWindowMs(intervalMs: number): number {
-    return intervalMs * (CHART_SAMPLES - 1 + CHART_LAG_INTERVALS + CHART_OVERSCAN_INTERVALS)
-      + CHART_LAG_SLACK_MS
-  }
-
-  function historyWindowMs(): number {
-    const seconds = settingsStore.settings?.monitor_history_window_secs
-    const configured = ([60, 300, 900, 3600] as number[]).includes(seconds ?? -1)
-      ? (seconds as number) * 1000
-      : 60_000
-    // Use the foreground interval: the chart's span never changes when the
-    // window is hidden, so widening history here would only make the cutoff
-    // jump around on every visibility change.
-    return Math.max(configured, chartWindowMs(foregroundInterval()))
-  }
+  const retentionMs = computed(() =>
+    historyWindowMs(settingsStore.settings?.monitor_history_window_secs, foregroundInterval()),
+  )
 
   function recordLiveSample(info: SystemInfo) {
-    const cutoff = info.sampled_at - historyWindowMs()
-    const next = [...liveHistory.value, info].filter((sample) => sample.sampled_at >= cutoff)
-    if (next.length > MAX_LIVE_SAMPLES) next.splice(0, next.length - MAX_LIVE_SAMPLES)
-    liveHistory.value = next
+    const cutoff = info.sampled_at - retentionMs.value
+    liveHistory.value = appendChartSample(liveHistory.value, info, cutoff)
   }
 
   function updateNetworkRates(info: SystemInfo) {
@@ -179,10 +151,12 @@ export const useSystemStore = defineStore('system', () => {
       const samples = await invoke<ProcessSample[]>('sample_process_resources', { pids })
       const next = { ...processSamples.value }
       const at = Date.now()
-      const cutoff = at - historyWindowMs()
+      const cutoff = at - retentionMs.value
       const history = { ...processHistory.value }
       const total = memTotal.value
       for (const sample of samples) {
+        // 采样请求返回前，进程可能已停止、重启或随页面卸载而注销。
+        if (!registeredProcessPids.has(sample.pid)) continue
         const key = String(sample.pid)
         next[key] = sample
         const point: ChartPoint = {
@@ -190,7 +164,7 @@ export const useSystemStore = defineStore('system', () => {
           cpu_usage: sample.cpu_usage,
           memory_usage: total > 0 ? (sample.mem_bytes / total) * 100 : 0,
         }
-        history[key] = [...(history[key] ?? []), point].filter((item) => item.sampled_at >= cutoff)
+        history[key] = appendChartSample(history[key] ?? [], point, cutoff)
       }
       processSamples.value = next
       processHistory.value = history
@@ -202,24 +176,23 @@ export const useSystemStore = defineStore('system', () => {
   }
 
   function setProcessPids(pids: number[]) {
-    const valid = pids.filter((pid) => Number.isInteger(pid) && pid > 0)
+    const valid = new Set(pids.filter((pid) => Number.isInteger(pid) && pid > 0))
     // 采样每秒触发一次，PID 集合未变时直接返回，避免滚动缓存被反复换引用
     if (
-      valid.length === registeredProcessPids.size &&
-      valid.every((pid) => registeredProcessPids.has(pid))
+      valid.size === registeredProcessPids.size &&
+      [...valid].every((pid) => registeredProcessPids.has(pid))
     ) {
       return
     }
     registeredProcessPids.clear()
-    const kept = new Set<string>()
+    const samples: Record<string, ProcessSample> = {}
+    const history: Record<string, ChartPoint[]> = {}
     for (const pid of valid) {
       registeredProcessPids.add(pid)
-      kept.add(String(pid))
+      if (processSamples.value[pid]) samples[pid] = processSamples.value[pid]
+      if (processHistory.value[pid]) history[pid] = processHistory.value[pid]
     }
-    const history: Record<string, ChartPoint[]> = {}
-    for (const [key, points] of Object.entries(processHistory.value)) {
-      if (kept.has(key)) history[key] = points
-    }
+    processSamples.value = samples
     processHistory.value = history
   }
 

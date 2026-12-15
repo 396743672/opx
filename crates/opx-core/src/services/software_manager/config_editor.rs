@@ -86,26 +86,102 @@ pub fn write_config_source(file_path: &Path, content: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn restore_oldest_at_capacity_keeps_previous_configuration() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let config = root.path().join("app.conf");
+        let dir = root.path().join("backups");
+        fs::create_dir(&dir)?;
+        for i in 1..=5 {
+            fs::write(dir.join(format!("2026010{i}_000000_app.conf")), [i])?;
+        }
+        fs::write(&config, b"current")?;
+        restore_config(&config, "20260101_000000_app.conf")?;
+        assert_eq!(fs::read(&config)?, [1]);
+        let files = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(files.len(), 5);
+        assert!(files.iter().any(|f| fs::read(f.path()).unwrap() == b"current"));
+        Ok(())
+    }
+
+    #[test]
+    fn consecutive_backups_are_distinct_and_missing_selection_is_harmless() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("app.conf");
+        fs::write(&path, b"first")?;
+        let first = backup_config(&path)?;
+        fs::write(&path, b"second")?;
+        let second = backup_config(&path)?;
+        assert_ne!(first, second);
+        assert!(restore_config(&path, "missing_app.conf").is_err());
+        assert_eq!(fs::read(&first)?, b"first");
+        assert_eq!(fs::read(&path)?, b"second");
+        assert_eq!(fs::read_dir(root.path().join("backups"))?.count(), 2);
+        Ok(())
+    }
+}
+
 pub fn backup_config(file_path: &Path) -> Result<PathBuf> {
+    let backup = create_backup(file_path)?;
+    rotate_backups(file_path)?;
+    Ok(backup)
+}
+
+/// 先在配置目录暂存所选内容，替换成功后再轮转，避免淘汰正在恢复的备份。
+pub fn restore_config(file_path: &Path, backup_name: &str) -> Result<()> {
+    let parent = file_path.parent().ok_or_else(|| anyhow::anyhow!("配置文件路径无父目录"))?;
+    let name = file_path.file_name().and_then(|n| n.to_str()).unwrap_or("config");
+    anyhow::ensure!(Path::new(backup_name).file_name() == Some(backup_name.as_ref())
+        && backup_name.ends_with(&format!("_{name}")), "备份文件名不匹配");
+    let selected = parent.join("backups").join(backup_name);
+    let staged = tempfile::NamedTempFile::new_in(parent)?;
+    std::fs::copy(selected, staged.path())?;
+    staged.as_file().sync_all()?;
+    create_backup(file_path)?;
+    staged.persist(file_path)?;
+    rotate_backups(file_path)
+}
+
+fn create_backup(file_path: &Path) -> Result<PathBuf> {
     let parent = file_path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("配置文件路径无父目录: {}", file_path.display()))?;
     let backup_dir = parent.join("backups");
     std::fs::create_dir_all(&backup_dir)?;
 
-    let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
+    let ts = chrono::Local::now().format("%Y%m%d_%H%M%S_%9f");
     let filename = file_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("config");
-    let backup_name = format!("{}_{}", ts, filename);
-    let backup_path = backup_dir.join(&backup_name);
-    if file_path.exists() {
-        std::fs::copy(file_path, &backup_path)?;
+    let mut backup_path = backup_dir.join(format!("{ts}_{filename}"));
+    if !file_path.try_exists()? {
+        return Ok(backup_path);
     }
-    // 按文件名后缀过滤，只清理本配置文件的备份，避免误删其他文件的备份
-    cleanup_old_backups(&backup_dir, filename, 5)?;
-    Ok(backup_path)
+    let mut tmp = tempfile::NamedTempFile::new_in(&backup_dir)?;
+    std::fs::copy(file_path, tmp.path())?;
+    for seq in 1u32.. {
+        match tmp.persist_noclobber(&backup_path) {
+            Ok(_) => return Ok(backup_path),
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                tmp = e.file;
+                backup_path = backup_dir.join(format!("{ts}_{seq:08}_{filename}"));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    unreachable!()
+}
+
+fn rotate_backups(file_path: &Path) -> Result<()> {
+    let filename = file_path.file_name().and_then(|n| n.to_str()).unwrap_or("config");
+    let dir = file_path.with_file_name("backups");
+    cleanup_old_backups(&dir, filename, 5)
 }
 
 fn cleanup_old_backups(dir: &Path, target_filename: &str, retain: usize) -> Result<()> {

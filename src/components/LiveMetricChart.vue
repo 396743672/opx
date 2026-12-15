@@ -79,7 +79,11 @@
         {{ latestValue.toFixed(0) }}%
       </div>
     </div>
-    <div class="chart-axis"><span>{{ windowLabel }}</span><span>{{ $t('liveNow') }}</span></div>
+    <div class="chart-axis">
+      <span>{{ $t(windowLabel) }}</span>
+      <span v-if="scaleMax > 100">0–{{ scaleMax }}%</span>
+      <span>{{ $t('liveNow') }}</span>
+    </div>
   </div>
 </template>
 
@@ -87,6 +91,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useScrollClock } from '@/composables/useScrollClock'
+import { compactChartPoints, cpuScaleMax, sampleIndexAt, visibleSamples } from '@/utils/liveChart'
 import type { ChartPoint } from '@/models/system'
 
 const { t } = useI18n()
@@ -102,23 +107,22 @@ interface Props {
 const props = withDefaults(defineProps<Props>(), {
   colorVar: '--color-chart-1',
   height: 160,
-  max: 100,
 })
 
-const { end, intervalSetting, lagMs, spanMs, accept } = useScrollClock()
+const { end, intervalSetting, spanMs, windowLabel, accept } = useScrollClock()
 const container = ref<HTMLElement | null>(null)
 const viewportWidth = ref(0)
 let observer: ResizeObserver | null = null
 
 const gridYs = computed(() => [1, 3, 5, 7].map((n) => (n * props.height) / 8))
-const windowLabel = computed(() => `${Math.round(spanMs.value / 1000)}s`)
 const color = computed(() => {
   if (typeof document === 'undefined') return '#3b82f6'
   return getComputedStyle(document.documentElement).getPropertyValue(props.colorVar).trim() || '#3b82f6'
 })
 
 function valueFor(point: ChartPoint): number {
-  return Math.max(0, Math.min(props.max, props.metric === 'cpu' ? point.cpu_usage : point.memory_usage))
+  const value = props.metric === 'cpu' ? point.cpu_usage : point.memory_usage
+  return Math.max(0, Math.min(scaleMax.value, value))
 }
 
 // The prop is typed as an array, but the store that feeds it can be undefined
@@ -130,15 +134,12 @@ function safePoints(): ChartPoint[] {
 
 // Keep the raster (the SVG path) just wider than the visible window plus the
 // clock's lag. Old samples outside that window never enter the path again.
-const visiblePoints = computed<ChartPoint[]>(() => {
-  const points = safePoints()
-  if (!points.length) return []
-  const latest = points[points.length - 1]!.sampled_at
-  const cutoff = latest - spanMs.value - lagMs.value - 2 * intervalSetting.value
-  let start = points.findIndex((point) => point.sampled_at >= cutoff)
-  if (start < 0 || start > points.length - 2) start = Math.max(0, points.length - 2)
-  return points.slice(start)
-})
+const visiblePoints = computed(() =>
+  visibleSamples(safePoints(), spanMs.value, intervalSetting.value),
+)
+const scaleMax = computed(() =>
+  props.max ?? (props.metric === 'cpu' ? cpuScaleMax(visiblePoints.value) : 100),
+)
 
 const geometryStart = computed(() => visiblePoints.value[0]?.sampled_at ?? 0)
 const pxPerMs = computed(() => viewportWidth.value / spanMs.value)
@@ -159,11 +160,11 @@ interface Point {
 
 const clampY = (y: number) => Math.max(0, Math.min(props.height, y))
 
-// 0% 与 100% 各留 10px 余量：否则低值进程/整机曲线会压在容器底边被裁掉，
+// 纵轴上下各留 10px 余量：否则低值进程/整机曲线会压在容器底边被裁掉，
 // 看起来像整块空白。与性能工作台的曲线共用同一纵向映射。
 const CHART_INSET = 10
 function yFor(value: number): number {
-  const ratio = Math.max(0, Math.min(props.max, value)) / props.max
+  const ratio = value / scaleMax.value
   return CHART_INSET + (props.height - CHART_INSET * 2) * (1 - ratio)
 }
 
@@ -171,10 +172,10 @@ const curvePoints = computed<Point[]>(() => {
   const points = visiblePoints.value
   const start = geometryStart.value
   const scale = pxPerMs.value
-  return points.map((point) => ({
+  return compactChartPoints(points.map((point) => ({
     x: (point.sampled_at - start) * scale,
     y: yFor(valueFor(point)),
-  }))
+  })))
 })
 
 // Fritsch–Carlson tangents: the interpolant never overshoots its samples.
@@ -243,13 +244,13 @@ const latestValue = computed(() => {
 const ariaLabel = computed(() => `${t(props.metric === 'cpu' ? 'cpuUsage' : 'memoryUsage')}: ${latestValue.value.toFixed(0)}%`)
 
 watch(
-  () => props.points,
-  (points) => {
-    if (!Array.isArray(points)) return
-    const last = points[points.length - 1]
-    if (last) accept(last.sampled_at)
+  () => {
+    const points = safePoints()
+    return points[points.length - 1]?.sampled_at
   },
-  { deep: true },
+  (timestamp) => {
+    if (timestamp != null) accept(timestamp)
+  },
 )
 
 // Hover is resolved from the pointer's CSS x against the same continuous time
@@ -259,20 +260,17 @@ const pointerX = ref<number | null>(null)
 
 /** 在 at 时刻线性插值读数：光标不动、曲线在动时读数连续变化，不会在相邻采样之间跳 */
 function valueAt(points: ChartPoint[], at: number): number | null {
-  let lo = -1
-  for (let i = 0; i < points.length; i++) {
-    if ((points[i]!.sampled_at ?? 0) <= at) lo = i
-    else break
-  }
-  const a = lo >= 0 ? valueFor(points[lo]!) : null
+  const lo = sampleIndexAt(points, at)
+  if (lo < 0) return null
+  const a = valueFor(points[lo]!)
   const b = lo + 1 < points.length ? valueFor(points[lo + 1]!) : null
-  if (a != null && b != null) {
+  if (b != null) {
     const t0 = points[lo]!.sampled_at ?? 0
     const t1 = points[lo + 1]!.sampled_at ?? 0
     const ratio = t1 > t0 ? Math.max(0, Math.min(1, (at - t0) / (t1 - t0))) : 0
     return a + (b - a) * ratio
   }
-  return a ?? b
+  return a
 }
 
 const hover = computed(() => {

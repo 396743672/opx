@@ -755,7 +755,8 @@ export default {
   liveTrendHint: 'Live sampling curve; FPS affects drawing only, not the number of real samples.',
   // Alert thresholds (resource sampling)
   alertThresholds: 'Alert thresholds',
-  alertHintLine: 'Sampled every 30s; system CPU ≥ {sc}% / memory ≥ {sm}%, instance CPU ≥ {pc}% / memory ≥ {pm}%. One "high" entry per crossing, and "recovered" once it falls 2% below the threshold (sustained breaches are not re-logged). Instance CPU is summed across cores and can exceed 100%.',
+  settingIntegerError: 'Enter a whole number from 1 to {max}.',
+  alertHintLine: 'Sampled every 30 seconds. System CPU ≥ {sc}% / memory ≥ {sm}%, instance CPU ≥ {pc}% / memory ≥ {pm}%. Each crossing triggers one alert. It clears more than 2 percentage points below the threshold. For 1% and 2% thresholds, it clears below half the threshold. Instance CPU is summed across cores and can exceed 100%.',
   alertNoRunning: 'No software/app is running, so instance alerts will not fire',
   systemOverall: 'System',
   alertSystemCpu: 'System CPU above',
@@ -1054,6 +1055,7 @@ export default {
   snapshotSize: 'Size',
   restore: 'Restore',
   restoreConfirm: 'Restore this snapshot? Current data will be overwritten, and the instance must be stopped first.',
+  restoreNginxConfirm: 'Restore this Nginx snapshot? Stop the instance first. This replaces website files and configuration, including the site list if the snapshot contains one.',
   restoreForceConfirm: 'Snapshot major version or source mismatch; forced restore may be incompatible. Continue?',
   restoreNeedStop: 'Stop the instance before restoring',
   restoreSuccess: 'Restore succeeded. Run first start if re-init is needed',

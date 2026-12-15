@@ -772,7 +772,8 @@ pub fn build_registry<R: tauri::Runtime>(handle: &tauri::AppHandle<R>) -> Regist
             let snapshot_id: String = arg(&args, "snapshot_id")?;
             let force: bool = arg(&args, "force")?;
             let m = h.state::<Arc<SoftwareManager>>();
-            ok(software::restore_snapshot(m, installed_id, snapshot_id, force).await)
+            let c = h.state::<AppContext>();
+            ok(software::restore_snapshot(m, c, installed_id, snapshot_id, force).await)
         })
     });
     // 无 State：直调（与 4.2 无 State 只读命令同模式）

@@ -473,7 +473,7 @@ fn setup_app(app: &mut tauri::App, headless: bool) -> Result<(), Box<dyn std::er
     // 定时备份调度：后台循环按配置间隔自动对实例做Hot 快照
     tauri::async_runtime::spawn(async move {
         crate::services::software_manager::backup_scheduler::run_scheduler(
-            bs_manager, bs_sink,
+            bs_manager, website_mgr, bs_sink,
         )
         .await;
     });

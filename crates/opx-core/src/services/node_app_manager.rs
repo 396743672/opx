@@ -20,6 +20,64 @@ struct NodeAppManagerInner {
     data_path: PathBuf,
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{from_value, json};
+
+    fn manager(root: &Path, running: bool) -> NodeAppManager {
+        let app = from_value(json!({
+            "id": "id", "name": "before", "entry_path": "node-apps/before/before.js",
+            "status": if running { "running" } else { "stopped" },
+            "auto_restart": true, "pid": u32::MAX - 1
+        })).unwrap();
+        let dir = root.join("node-apps/before");
+        fs::create_dir_all(dir.join("logs")).unwrap();
+        fs::write(dir.join("before.js"), "original").unwrap();
+        fs::write(dir.join("logs/console.log"), "old log").unwrap();
+        NodeAppManager { inner: Mutex::new(NodeAppManagerInner {
+            apps: vec![app], data_path: root.join("node-apps.json"),
+        }) }
+    }
+
+    #[test]
+    fn list_preserves_watchdog_state_without_writing() {
+        let root = tempfile::tempdir().unwrap();
+        let m = manager(root.path(), true);
+        assert_eq!(m.list()[0].status, NodeAppStatus::Running);
+        assert_eq!(m.snapshot()[0].status, NodeAppStatus::Running);
+        assert!(!root.path().join("node-apps.json").exists());
+    }
+
+    #[test]
+    fn rename_moves_script_and_log_and_persists_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let m = manager(root.path(), false);
+        let app = m.update("id", from_value(json!({"name":"after"})).unwrap()).unwrap();
+        assert_eq!(app.entry_path, "node-apps/after/after.js");
+        assert_eq!(fs::read_to_string(root.path().join(&app.entry_path)).unwrap(), "original");
+        assert_eq!(fs::read_to_string(root.path().join(&app.log_path)).unwrap(), "old log");
+        assert!(!root.path().join("node-apps/before").exists());
+        let saved = NodeAppManager::read_apps(&root.path().join("node-apps.json"));
+        assert_eq!(saved[0].entry_path, app.entry_path);
+    }
+
+    #[test]
+    fn failed_rename_preserves_files_and_state() {
+        let root = tempfile::tempdir().unwrap();
+        let m = manager(root.path(), false);
+        let dest = root.path().join("node-apps/occupied");
+        fs::create_dir(&dest).unwrap();
+        let update = |name: &str| m.update("id", from_value(json!({"name":name})).unwrap());
+        assert!(update("occupied").is_err());
+        fs::create_dir(root.path().join("node-apps.json")).unwrap();
+        assert!(update("after").is_err());
+        assert_eq!(m.get("id").unwrap().name, "before");
+        assert_eq!(fs::read_to_string(root.path().join("node-apps/before/before.js")).unwrap(), "original");
+        assert!(!root.path().join("node-apps/after").exists());
+    }
+}
+
 impl NodeAppManager {
     pub fn new() -> Self {
         let data_path = paths::data_dir().join("node-apps.json");
@@ -41,19 +99,23 @@ impl NodeAppManager {
 
     fn save(&self) -> Result<(), String> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(parent) = inner.data_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let content =
-            serde_json::to_string_pretty(&inner.apps).map_err(|e| format!("序列化失败: {}", e))?;
-        fs::write(&inner.data_path, content).map_err(|e| format!("写入失败: {}", e))?;
+        Self::persist(&inner.data_path, &inner.apps).map_err(|e| format!("写入失败: {e}"))
+    }
+
+    fn persist(path: &Path, apps: &[NodeApp]) -> anyhow::Result<()> {
+        let parent = path.parent().ok_or_else(|| anyhow::anyhow!("应用清单路径无效"))?;
+        fs::create_dir_all(parent)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer_pretty(&mut tmp, apps)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(path)?;
         Ok(())
     }
 
     /// 校验并规范化名称（非空 + 无路径非法字符），用于目录/入口命名
     fn sanitize_name(name: &str) -> Result<String, String> {
         let t = name.trim().to_string();
-        if t.is_empty() {
+        if t.is_empty() || t == "." || t == ".." {
             return Err("名称不能为空".to_string());
         }
         if t.chars().any(|c| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')) {
@@ -93,28 +155,8 @@ impl NodeAppManager {
     }
 
     pub fn list(&self) -> Vec<NodeApp> {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        for a in inner.apps.iter_mut() {
-            // 运行中但进程已退出 → 标 Error（便于前端及时更新）
-            if a.status == NodeAppStatus::Running {
-                if let Some(pid) = a.pid {
-                    if !health_check::is_process_alive(pid) {
-                        a.status = NodeAppStatus::Error;
-                        a.last_error = Some("进程已退出".to_string());
-                    }
-                }
-            }
-        }
-        let apps = inner.apps.clone();
-        // 锁内直接写盘（避免经 self.save 二次加锁死锁）
-        if let Some(parent) = inner.data_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(content) = serde_json::to_string_pretty(&inner.apps) {
-            let _ = fs::write(&inner.data_path, content);
-        }
-        drop(inner);
-        apps
+        // 意外退出由看门狗统一处理。列表轮询不得抢先修改 Running 状态。
+        self.snapshot()
     }
 
     pub fn get(&self, id: &str) -> Option<NodeApp> {
@@ -182,24 +224,13 @@ impl NodeAppManager {
             return Err("运行中的应用不可修改配置".to_string());
         }
 
-        let app = inner.apps.get_mut(idx).unwrap();
+        let mut app = inner.apps[idx].clone();
         if let Some(nn) = rename_to {
-            let old_dir = paths::data_dir().join("node-apps").join(&app.name);
-            let new_dir = paths::data_dir().join("node-apps").join(&nn);
-            if old_dir.exists() {
-                let _ = fs::rename(&old_dir, &new_dir);
-            }
             app.name = nn;
             app.entry_path = Self::entry_rel(&app.name);
             app.log_path = Self::log_rel(&app.name);
         }
-        if let Some(v) = params.entry_path {
-            let v = v.trim().to_string();
-            if !v.is_empty() {
-                // 重新上传入口：复制覆盖运行目录中的入口文件（存的相对路径不变）
-                Self::copy_entry_to_appdir(Path::new(&v), &app.name)?;
-            }
-        }
+        let upload = params.entry_path.as_deref().map(str::trim).filter(|s| !s.is_empty());
         if let Some(v) = params.node_installed_id {
             app.node_installed_id = v;
         }
@@ -218,10 +249,70 @@ impl NodeAppManager {
         if let Some(v) = params.auto_restart {
             app.auto_restart = v;
         }
-        let out = app.clone();
-        drop(inner);
-        let _ = self.save();
-        Ok(out)
+        let mut next = inner.apps.clone();
+        next[idx] = app.clone();
+        let commit = || Self::persist(&inner.data_path, &next);
+        let old = &inner.apps[idx];
+        if old.name != app.name || upload.is_some() {
+            let root = inner.data_path.parent().ok_or("应用清单路径无效")?;
+            Self::replace_entry(root, old, &app, upload, commit).map_err(|e| e.to_string())?;
+        } else {
+            commit().map_err(|e| e.to_string())?;
+        }
+        inner.apps = next;
+        Ok(app)
+    }
+
+    /// 先准备入口，再移动目录（保留日志和依赖）。清单写入失败时回退文件操作。
+    fn replace_entry(
+        root: &Path,
+        old: &NodeApp,
+        app: &NodeApp,
+        upload: Option<&str>,
+        commit: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let base = root.join("node-apps");
+        let from = base.join(&old.name);
+        let to = base.join(&app.name);
+        let renamed = old.name != app.name;
+        if renamed && to.try_exists()? {
+            anyhow::ensure!(from.canonicalize()? == to.canonicalize()?, "目标应用目录已存在");
+        }
+        let source = upload.map(PathBuf::from).unwrap_or_else(|| root.join(&old.entry_path));
+        let staged = tempfile::NamedTempFile::new_in(&base)?;
+        fs::copy(&source, staged.path()).map_err(|e| anyhow::anyhow!("复制入口文件失败: {e}"))?;
+        paths::relax_file_permissions(staged.path());
+        if renamed {
+            fs::rename(&from, &to)?;
+        }
+        let original = to.join(format!("{}.js", old.name));
+        let target = to.join(format!("{}.js", app.name));
+        let backup = to.join(format!(".{}.bak", uuid::Uuid::new_v4()));
+        let mut moved = false;
+        let mut installed = false;
+        let result = (|| {
+            if original.try_exists()? {
+                fs::rename(&original, &backup)?;
+                moved = true;
+            }
+            staged.persist_noclobber(&target)?;
+            installed = true;
+            commit()
+        })();
+        if result.is_err() {
+            if installed {
+                fs::remove_file(&target)?;
+            }
+            if moved {
+                fs::rename(&backup, &original)?;
+            }
+            if renamed {
+                fs::rename(&to, &from)?;
+            }
+        } else if moved {
+            let _ = fs::remove_file(backup);
+        }
+        result
     }
 
     pub fn delete(&self, id: &str) -> bool {

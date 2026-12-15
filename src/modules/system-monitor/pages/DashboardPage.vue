@@ -56,7 +56,7 @@
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-4">
       <div class="rounded-lg border border-border bg-card p-4 shadow-card">
         <CardHeader :title="$t('cpuUsage')" :subtitle="$t('liveTrendHint')" hide-refresh />
-        <LiveMetricChart metric="cpu" :points="systemStore.liveHistory" color-var="--color-chart-1" />
+        <LiveMetricChart metric="cpu" :points="systemStore.liveHistory" color-var="--color-chart-1" :max="100" />
       </div>
       <div class="rounded-lg border border-border bg-card p-4 shadow-card">
         <CardHeader :title="$t('memoryUsage')" :subtitle="$t('liveTrendHint')" hide-refresh />

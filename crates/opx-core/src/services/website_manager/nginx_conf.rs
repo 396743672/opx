@@ -28,6 +28,30 @@ pub fn generate_server_block(site: &Site) -> String {
         .unwrap_or("_");
 
     let mut out = String::new();
+    // sites/*.conf 在 http 内被 include。upstream 与 server 同级。
+    let short_id: String = site.id.chars().take(8).collect();
+    let mut names = std::collections::HashSet::new();
+    let mut locations = String::new();
+    for loc in &site.locations {
+        let addrs: Vec<_> = loc.upstreams.iter().map(|t| t.addr.trim()).filter(|a| !a.is_empty()).collect();
+        let mut name = None;
+        if loc.kind == LocationKind::Proxy && addrs.len() > 1 {
+            let base = format!("site_{}_{}", short_id, sanitize_path(&loc.path));
+            let mut unique = base.clone();
+            let mut n = 1;
+            while !names.insert(unique.to_ascii_lowercase()) {
+                n += 1;
+                unique = format!("{base}_{n}");
+            }
+            out.push_str(&format!("upstream {unique} {{\n"));
+            for addr in addrs {
+                out.push_str(&format!("    server {addr};\n"));
+            }
+            out.push_str("}\n");
+            name = Some(unique);
+        }
+        locations.push_str(&generate_location(loc, name.as_deref()));
+    }
     out.push_str("server {\n");
     // SSL 主块端口：统一用标准 443（https 默认），80 由下方跳转块占用；
     // 不依赖 site.listen，用户无需为 https 改端口
@@ -46,35 +70,7 @@ pub fn generate_server_block(site: &Site) -> String {
     }
     out.push_str(&format!("    server_name {};\n", server_name));
 
-    // 收集所有 upstream 块（多后端 location）
-    let short_id: String = site.id.chars().take(8).collect();
-    let mut emitted_upstreams: Vec<String> = Vec::new();
-    for loc in &site.locations {
-        if loc.kind == LocationKind::Proxy {
-            let addrs: Vec<&str> = loc
-                .upstreams
-                .iter()
-                .map(|t| t.addr.trim())
-                .filter(|a| !a.is_empty())
-                .collect();
-            if addrs.len() > 1 {
-                let name = format!("site_{}_{}", short_id, sanitize_path(&loc.path));
-                if !emitted_upstreams.contains(&name) {
-                    let mut b = format!("upstream {} {{\n", name);
-                    for addr in &addrs {
-                        b.push_str(&format!("    server {};\n", addr));
-                    }
-                    b.push_str("}\n");
-                    out.push_str(&b);
-                    emitted_upstreams.push(name);
-                }
-            }
-        }
-    }
-
-    for loc in &site.locations {
-        out.push_str(&generate_location(loc, &short_id));
-    }
+    out.push_str(&locations);
     out.push_str("}\n");
 
     // 启用 SSL 时只保留用户配置端口的 http→https 跳转（不硬编码 80，避免与外部占用冲突）
@@ -122,7 +118,7 @@ fn to_root(p: &str) -> String {
     p.replace('\\', "/")
 }
 
-fn generate_location(loc: &Location, short_id: &str) -> String {
+fn generate_location(loc: &Location, upstream: Option<&str>) -> String {
     let mut s = format!("    location {} {{\n", loc.path);
     match loc.kind {
         LocationKind::Static => {
@@ -142,16 +138,9 @@ fn generate_location(loc: &Location, short_id: &str) -> String {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let upstream_count = loc
-                .upstreams
-                .iter()
-                .filter(|t| !t.addr.trim().is_empty())
-                .count();
-            let proxy_target: Option<String> = if upstream_count > 1 {
-                Some(format!("http://site_{}_{}", short_id, sanitize_path(&loc.path)))
-            } else {
-                loc.target.clone()
-            };
+            let proxy_target = upstream
+                .map(|name| format!("http://{name}"))
+                .or_else(|| loc.target.clone());
             if let Some(base) = proxy_target {
                 let base = match subpath {
                     Some(sp) => format!("{}{}", base.trim_end_matches('/'), sp),
@@ -310,7 +299,9 @@ mod tests {
             ..proxy_loc()
         }];
         let out = super::generate_server_block(&s);
-        assert!(out.contains("upstream site_abcdef12_api {"), "{}", out);
+        assert!(out.starts_with("upstream site_abcdef12_api {"), "{}", out);
+        assert!(out.contains("}\nserver {"), "{}", out);
+        assert!(!out.split_once("server {").unwrap().1.contains("upstream site_"));
         assert!(out.contains("server 127.0.0.1:8081;"));
         assert!(out.contains("server 127.0.0.1:8082;"));
         assert!(out.contains("proxy_pass http://site_abcdef12_api;"));

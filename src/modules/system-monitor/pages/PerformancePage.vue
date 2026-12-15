@@ -1,7 +1,7 @@
 <template>
 <section class="performance-page animate-fade-in">
 <div v-if="info" class="performance-grid">
-<aside class="panel"><div class="panel-heading"><div><h2>{{ $t('devices') }}</h2><p>{{ devices.length }} {{ $t('deviceDetails') }}</p></div></div><div v-if="devices.length" class="device-list"><button v-for="d in devices" :key="d.id" class="device-row" :class="{active:selectedId===d.id}" @click="selectedId=d.id"><Icon :icon="d.icon" class="device-icon" :style="{color:d.color}"/><span class="device-copy"><b>{{ d.name }}</b><small>{{ d.caption }}</small></span><span class="device-spark"><b>{{ d.value }}<span v-if="d.unit"> {{ d.unit }}</span></b><svg viewBox="0 0 72 22" preserveAspectRatio="none"><polyline v-if="spark(d.values,d.max)" :points="spark(d.values,d.max)" :stroke="d.color"/></svg></span></button></div><div v-else class="empty">{{ $t('noDeviceData') }}</div></aside>
+<aside class="panel"><div class="panel-heading"><div><h2>{{ $t('devices') }}</h2><p>{{ devices.length }} {{ $t('deviceDetails') }}</p></div></div><div v-if="devices.length" class="device-list"><button v-for="d in deviceRows" :key="d.id" class="device-row" :class="{active:selectedId===d.id}" @click="selectedId=d.id"><Icon :icon="d.icon" class="device-icon" :style="{color:d.color}"/><span class="device-copy"><b>{{ d.name }}</b><small>{{ d.caption }}</small></span><span class="device-spark"><b>{{ d.value }}<span v-if="d.unit"> {{ d.unit }}</span></b><svg viewBox="0 0 72 22" preserveAspectRatio="none"><polyline v-if="d.spark" :points="d.spark" :stroke="d.color"/></svg></span></button></div><div v-else class="empty">{{ $t('noDeviceData') }}</div></aside>
 <div class="main-column">
 <main class="panel detail"><div class="panel-heading"><div class="detail-title"><span class="detail-icon" :style="{color:selected?.color}"><Icon :icon="selected?.icon||'mdi:chart-line'"/></span><div><h2>{{ selected?.name||$t('deviceDetails') }}</h2><p>{{ selected?.caption }}</p></div></div><div class="detail-value">{{ selected?.value }}<small v-if="selected?.unit">{{ selected.unit }}</small></div></div><div v-if="selected" class="detail-content"><div class="chart-label"><span>{{ selected.chartLabel }}</span><b>{{ selected.value }}<span v-if="selected.unit"> {{ selected.unit }}</span></b></div><div ref="chartEl" class="chart" @mousemove="onChartMove" @mouseleave="onChartLeave"><svg v-if="chartWidth > 0" class="chart-static" :viewBox="`0 0 ${chartWidth} 160`" preserveAspectRatio="none" role="img" :aria-label="selected?.chartLabel || $t('utilization')"><g class="grid"><line v-for="y in [20,60,100,140]" :key="y" x1="0" :y1="y" :x2="chartWidth" :y2="y"/></g><line v-if="hover" class="crosshair" :x1="hover.x" y1="0" :x2="hover.x" y2="160"/></svg><div v-if="curveWidth > 0" class="chart-scroll" :style="{ width: `${curveWidth}px`, transform: `translate3d(${offsetX.toFixed(2)}px, 0, 0)` }"><svg class="chart-curves" :width="curveWidth" height="160" :viewBox="`0 0 ${curveWidth} 160`" preserveAspectRatio="none" aria-hidden="true"><path v-if="area" :d="area" :fill="selected.color" opacity=".09"/><path v-if="primary" :d="primary" fill="none" :stroke="selected.color" stroke-width="2.4" vector-effect="non-scaling-stroke"/><path v-if="secondary" :d="secondary" fill="none" :stroke="selected.secondaryColor" stroke-width="2" stroke-dasharray="5 4" vector-effect="non-scaling-stroke"/></svg></div><template v-if="hover"><div v-for="dot in hover.dots" :key="dot.label" class="chart-dot" :style="{ left: dot.left, top: dot.top, background: dot.color }"></div><div class="chart-tip" :style="hover.tipStyle"><div class="chart-tip-head">{{ hover.ageLabel }}</div><div v-for="dot in hover.dots" :key="dot.label" class="chart-tip-row"><i :style="{ background: dot.color }"></i><span>{{ dot.label }}</span><b>{{ dot.value }}</b></div></div></template><div v-if="!primary" class="chart-empty">{{ selected.unavailable||$t('noTelemetry') }}</div></div><div class="chart-axis"><span>{{ windowLabel }}</span><span>{{ $t('liveNow') }}</span></div><div v-if="selected.secondaryLabel" class="legend"><span><i :style="{background:selected.color}"/>{{ selected.primaryLabel }}</span><span><i :style="{background:selected.secondaryColor}"/>{{ selected.secondaryLabel }}</span></div><div v-if="selected.segments" class="mem-stack"><div class="mem-bar"><span v-for="seg in selected.segments" :key="seg.label" :style="{width:seg.ratio.toFixed(2)+'%',background:seg.color}"></span></div><div class="mem-legend"><span v-for="seg in selected.segments" :key="seg.label"><i :style="{background:seg.color}"></i>{{ seg.label }} <b>{{ seg.value }}</b></span></div></div><div class="spec"><div v-for="s in selected.stats" :key="s.label" class="spec-cell" :title="s.hint||''"><span>{{ s.label }}</span><b :class="{'is-missing':!!s.hint}">{{ s.value }}</b></div></div></div></main>
 </div>
@@ -14,15 +14,15 @@ import {Icon} from '@iconify/vue'
 import {useI18n} from 'vue-i18n'
 import {useSystemStore} from '@/stores/system'
 import {useScrollClock} from '@/composables/useScrollClock'
+import {compactChartPoints,sampleIndexAt,visibleSamples} from '@/utils/liveChart'
 import {formatBytes,formatRate,formatUptime} from '@/utils/format'
 import {visibleGpuAdapters,type SystemInfo,type DiskInfo,type NetworkInterfaceInfo,type GpuInfo} from '@/models/system'
-const {t}=useI18n(),store=useSystemStore(),info=computed(()=>store.systemInfo),history=computed(()=>Array.isArray(store.liveHistory)?store.liveHistory.slice(-600):[]),selectedId=ref('cpu'),clock=ref(Date.now()),visibleGpus=computed(()=>visibleGpuAdapters(info.value?.gpus??[]))
+const {t}=useI18n(),store=useSystemStore(),info=computed(()=>store.systemInfo),history=computed(()=>Array.isArray(store.liveHistory)?store.liveHistory:[]),selectedId=ref('cpu'),clock=ref(Date.now()),visibleGpus=computed(()=>visibleGpuAdapters(info.value?.gpus??[]))
 let timer:number|null=null
 // 标题区不再显示「最近采样 Ns」：实时状态由下方曲线与「实时」标签表达
-const windowLabel=computed(()=>Math.round(spanMs.value/1000)+'s')
+const windowLabel=computed(()=>t(windowLabelKey.value))
 
-const {end:clockEnd,intervalSetting,lagMs,spanMs,accept}=useScrollClock()
-// 看起来就像「被截断」，也和坐标轴上显示的实际秒数对不上。
+const {end:clockEnd,intervalSetting,spanMs,windowLabel:windowLabelKey,accept}=useScrollClock()
 const chartEl=ref<HTMLElement|null>(null),chartWidth=ref(600),chartHeight=ref(160),pxPerMs=computed(()=>chartWidth.value/spanMs.value)
 // The curve SVG uses a fixed viewBox height of 160 but stretches to the CSS
 // box height, so viewBox-space y has to be scaled before it can be used as a
@@ -31,16 +31,18 @@ const yScale=computed(()=>chartHeight.value/160)
 let chartObserver:ResizeObserver|null=null
 // The raster always covers the visible window plus the lag; only the wrapper
 // is translated on each frame, so the path string survives sample arrival.
-const visibleHistory=computed(()=>{const h=history.value;if(!Array.isArray(h)||!h.length)return[];const latest=h[h.length-1]!.sampled_at,cutoff=latest-spanMs.value-lagMs.value-2*intervalSetting.value;let s=h.findIndex(p=>p.sampled_at>=cutoff);if(s<0||s>h.length-2)s=Math.max(0,h.length-2);return h.slice(s)})
+const visibleHistory=computed(()=>visibleSamples(history.value,spanMs.value,intervalSetting.value))
 const geometryStart=computed(()=>visibleHistory.value[0]?.sampled_at??0)
 const curveWidth=computed(()=>{const h=visibleHistory.value;if(!Array.isArray(h)||!h.length)return 0;return Math.max(chartWidth.value,(h[h.length-1]!.sampled_at-geometryStart.value+intervalSetting.value)*pxPerMs.value)})
 const offsetX=computed(()=>{if(!visibleHistory.value.length||clockEnd.value<=0)return 0;return -(clockEnd.value-spanMs.value-geometryStart.value)*pxPerMs.value})
 watch(history,h=>{if(!Array.isArray(h))return;const last=h[h.length-1];if(last)accept(last.sampled_at)})
 const color={cpu:'#20a8de',memory:'#8a63ed',disk:'#dc9220',network:'#18a367',gpu:'#e54c82'}
 type Spec={label:string;value:string;hint?:string}
-type Device={id:string;type:string;name:string;caption:string;icon:string;color:string;secondaryColor:string;value:string;unit:string;values:(number|null)[];max:number;chartLabel:string;primaryLabel:string;secondaryLabel?:string;unavailable?:string;stats:Spec[];segments?:{label:string;value:string;color:string;ratio:number}[]}
+type Device={id:string;type:string;name:string;caption:string;icon:string;color:string;secondaryColor:string;value:string;unit:string;values:(number|null)[];secondaryValues?:(number|null)[];max:number;chartLabel:string;primaryLabel:string;secondaryLabel?:string;unavailable?:string;stats:Spec[];segments?:{label:string;value:string;color:string;ratio:number}[]}
 function net(id:string){let rx:(number|null)[]=[],tx:(number|null)[]=[],h=Array.isArray(visibleHistory.value)?visibleHistory.value:[];for(let i=0;i<h.length;i++){if(!i){rx.push(null);tx.push(null);continue}let a=h[i-1]!,b=h[i]!,x=a.network.interfaces.find(n=>n.id===id),y=b.network.interfaces.find(n=>n.id===id),dt=b.sampled_at-a.sampled_at;if(!x||!y||dt<=0){rx.push(null);tx.push(null)}else{rx.push(Math.max(0,y.bytes_recv-x.bytes_recv)*1000/dt);tx.push(Math.max(0,y.bytes_sent-x.bytes_sent)*1000/dt)}}return{rx,tx}}
-const devices=computed<Device[]>(()=>{let s=info.value;if(!s)return[];let h=Array.isArray(visibleHistory.value)?visibleHistory.value:[];let cpu:Device={id:'cpu',type:'cpu',name:t('processor'),caption:s.cpu_model,icon:'mdi:cpu-64-bit',color:color.cpu,secondaryColor:'#83cce9',value:s.cpu_usage.toFixed(0),unit:'%',values:h.map(x=>x.cpu_usage),max:100,chartLabel:t('utilization'),primaryLabel:t('utilization'),stats:cpuSpec(s)};let mem:Device={id:'memory',type:'memory',name:t('memory'),caption:formatBytes(s.memory_used)+' / '+formatBytes(s.memory_total),icon:'mdi:memory',color:color.memory,secondaryColor:'#b8a4ef',value:s.memory_usage.toFixed(0),unit:'%',values:h.map(x=>x.memory_usage),max:100,chartLabel:t('utilization'),primaryLabel:t('utilization'),stats:memSpec(s),segments:memSegments(s)};let disks=s.disks.map(d=>({id:d.id,type:'disk',name:d.mount_point||d.name,caption:d.name||d.file_system||t('diskUsage'),icon:'mdi:harddisk',color:color.disk,secondaryColor:'#efc478',value:d.usage.toFixed(0),unit:'%',values:h.map(x=>x.disks.find(y=>y.id===d.id)?.usage??null),max:100,chartLabel:t('usedCapacity'),primaryLabel:t('usedCapacity'),unavailable:d.availability.reason||t('noTelemetry'),stats:diskSpec(d)} as Device));let nets=s.network.interfaces.map(n=>{let r=store.networkRates[n.id]||{recv:0,sent:0},rates=net(n.id);return{id:n.id,type:'network',name:n.name,caption:t('received')+' '+formatRate(r.recv)+' · '+t('sent')+' '+formatRate(r.sent),icon:'mdi:lan',color:color.network,secondaryColor:'#77cfa4',value:formatRate(r.recv),unit:'',values:rates.rx,max:Math.max(1024,...rates.rx.filter((x):x is number=>x!==null)),chartLabel:t('networkTraffic'),primaryLabel:t('received'),secondaryLabel:t('sent'),unavailable:n.availability.reason,stats:netSpec(n,r)} as Device});let gpus=visibleGpus.value.map(g=>({id:'gpu:'+g.id,type:'gpu',name:g.name,caption:g.memory_total?t('gpuMemory')+' '+formatBytes(g.memory_used||0)+' / '+formatBytes(g.memory_total):g.availability.reason||'GPU',icon:'mdi:expansion-card',color:color.gpu,secondaryColor:'#efa3bd',value:g.utilization_percent===null?'—':g.utilization_percent.toFixed(0),unit:'%',values:h.map(x=>x.gpus.find(y=>y.id===g.id)?.utilization_percent??null),max:100,chartLabel:t('utilization'),primaryLabel:t('utilization'),unavailable:g.availability.reason||s.gpu_availability.reason||t('noTelemetry'),stats:gpuSpec(g)} as Device));return[cpu,mem,...disks,...nets,...gpus]})
+const devices=computed<Device[]>(()=>{let s=info.value;if(!s)return[];let h=Array.isArray(visibleHistory.value)?visibleHistory.value:[];let cpu:Device={id:'cpu',type:'cpu',name:t('processor'),caption:s.cpu_model,icon:'mdi:cpu-64-bit',color:color.cpu,secondaryColor:'#83cce9',value:s.cpu_usage.toFixed(0),unit:'%',values:h.map(x=>x.cpu_usage),max:100,chartLabel:t('utilization'),primaryLabel:t('utilization'),stats:cpuSpec(s)};let mem:Device={id:'memory',type:'memory',name:t('memory'),caption:formatBytes(s.memory_used)+' / '+formatBytes(s.memory_total),icon:'mdi:memory',color:color.memory,secondaryColor:'#b8a4ef',value:s.memory_usage.toFixed(0),unit:'%',values:h.map(x=>x.memory_usage),max:100,chartLabel:t('utilization'),primaryLabel:t('utilization'),stats:memSpec(s),segments:memSegments(s)};let disks=s.disks.map(d=>({id:d.id,type:'disk',name:d.mount_point||d.name,caption:d.name||d.file_system||t('diskUsage'),icon:'mdi:harddisk',color:color.disk,secondaryColor:'#efc478',value:d.usage.toFixed(0),unit:'%',values:h.map(x=>x.disks.find(y=>y.id===d.id)?.usage??null),max:100,chartLabel:t('usedCapacity'),primaryLabel:t('usedCapacity'),unavailable:d.availability.reason||t('noTelemetry'),stats:diskSpec(d)} as Device));let nets=s.network.interfaces.map(n=>{let r=store.networkRates[n.id]||{recv:0,sent:0},rates=net(n.id);return{id:n.id,type:'network',name:n.name,caption:t('received')+' '+formatRate(r.recv)+' · '+t('sent')+' '+formatRate(r.sent),icon:'mdi:lan',color:color.network,secondaryColor:'#77cfa4',value:formatRate(r.recv),unit:'',values:rates.rx,secondaryValues:rates.tx,max:Math.max(1024,...rates.rx.filter((x):x is number=>x!==null)),chartLabel:t('networkTraffic'),primaryLabel:t('received'),secondaryLabel:t('sent'),unavailable:n.availability.reason,stats:netSpec(n,r)} as Device});let gpus=visibleGpus.value.map(g=>({id:'gpu:'+g.id,type:'gpu',name:g.name,caption:g.memory_total?t('gpuMemory')+' '+formatBytes(g.memory_used||0)+' / '+formatBytes(g.memory_total):g.availability.reason||'GPU',icon:'mdi:expansion-card',color:color.gpu,secondaryColor:'#efa3bd',value:g.utilization_percent===null?'—':g.utilization_percent.toFixed(0),unit:'%',values:h.map(x=>x.gpus.find(y=>y.id===g.id)?.utilization_percent??null),max:100,chartLabel:t('utilization'),primaryLabel:t('utilization'),unavailable:g.availability.reason||s.gpu_availability.reason||t('noTelemetry'),stats:gpuSpec(g)} as Device));return[cpu,mem,...disks,...nets,...gpus]})
+// Spark paths only change on a new sample, never on the animation clock.
+const deviceRows=computed(()=>devices.value.map(d=>({...d,spark:spark(d.values,d.max)})))
 // Argus 的规格清单：有数据填真值，没采集的保留格子并标注原因（悬停可见），
 // 这样换机器或后端补齐字段时布局不会跳变。
 function spec(label:string,value:string,hint?:string):Spec{return hint?{label,value,hint}:{label,value}}
@@ -137,12 +139,13 @@ function gpuSpec(g:GpuInfo):Spec[]{
   ]
 }
 const selected=computed(()=>devices.value.find(d=>d.id===selectedId.value)||devices.value[0])
-function values(d:Device,second=false){return d.type==='network'?net(d.id)[second?'tx':'rx']:d.values}
+function values(d:Device,second=false){return second ? d.secondaryValues ?? [] : d.values}
 type ChartPoint={x:number;y:number}
 const clampChartY=(y:number)=>Math.max(0,Math.min(160,y))
 // Fritsch–Carlson tangents: rounded peaks that never overshoot a sample, so
 // the GPU/CPU trace has the same rounded Bezier look as Argus.
-function smoothSegment(points:ChartPoint[]):string{
+function smoothSegment(raw:ChartPoint[]):string{
+  const points=compactChartPoints(raw)
   if(!points.length)return ''
   if(points.length===1)return `M ${points[0]!.x.toFixed(1)} ${points[0]!.y.toFixed(1)}`
   const spans:number[]=[],slopes:number[]=[]
@@ -155,7 +158,11 @@ function smoothSegment(points:ChartPoint[]):string{
   return out
 }
 function line(v:(number|null)[],max:number,bottom=150){let out='',segment:ChartPoint[]=[];const start=geometryStart.value,k=pxPerMs.value,t=visibleHistory.value;const flush=()=>{if(segment.length){out+=smoothSegment(segment);segment=[]}};v.forEach((n,i)=>{if(!valid(n)){flush();return}const x=((t[i]?.sampled_at??start)-start)*k;segment.push({x,y:clampChartY(chartY(n,max,bottom))})});flush();return out.trim()}
-function spark(v:(number|null)[],max:number){let dx=100/Math.max(1,v.length-1);return v.map((n,i)=>n===null?'':(i*dx).toFixed(1)+','+(25-Math.min(max,Math.max(0,n))/max*22).toFixed(1)).filter(Boolean).join(' ')}
+function spark(v:(number|null)[],max:number){
+  const dx=72/Math.max(1,v.length-1),points:ChartPoint[]=[]
+  v.forEach((n,i)=>{if(n!==null)points.push({x:i*dx,y:21-Math.min(max,Math.max(0,n))/max*20})})
+  return compactChartPoints(points).map(p=>p.x.toFixed(1)+','+p.y.toFixed(1)).join(' ')
+}
 const chartMax=computed(()=>{let d=selected.value;if(!d)return 100;if(d.type!=='network')return 100;return Math.max(1024,...values(d).filter((x):x is number=>x!==null),...values(d,true).filter((x):x is number=>x!==null))})
 const primary=computed(()=>selected.value?line(values(selected.value),chartMax.value):'')
 const secondary=computed(()=>selected.value?.secondaryLabel?line(values(selected.value,true),chartMax.value):'')
@@ -171,11 +178,8 @@ function sampleText(d:Device,n:number){return d.type==='network'?formatRate(n):d
 function valueAt(ts:(number|null)[],at:number):number|null{
   const h=visibleHistory.value
   if(!Array.isArray(h)||!h.length)return null
-  let lo=-1
-  for(let i=0;i<h.length;i++){
-    if(h[i]!.sampled_at<=at)lo=i
-    else break
-  }
+  const lo=sampleIndexAt(h,at)
+  if(lo<0)return null
   const a=lo>=0&&valid(ts[lo])?(ts[lo] as number):null
   const b=lo+1<h.length&&valid(ts[lo+1])?(ts[lo+1] as number):null
   if(a!=null&&b!=null){

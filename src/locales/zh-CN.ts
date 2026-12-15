@@ -752,7 +752,8 @@ export default {
   liveTrendHint: '实时采样曲线；帧率只影响绘制，不增加真实采样点。',
   // 告警阈值（资源采样超限提示）
   alertThresholds: '告警阈值',
-  alertHintLine: '每 30 秒采样一次；整机 CPU ≥ {sc}% / 内存 ≥ {sm}%，单实例 CPU ≥ {pc}% / 内存 ≥ {pm}%。仅当越过阈值时记一条「超限」，回落到阈值−2% 后记「已恢复」（持续超限不重复记录）。单实例 CPU 为多核累计，可超过 100%。',
+  settingIntegerError: '请输入 1 到 {max} 之间的整数。',
+  alertHintLine: '每 30 秒采样一次。整机 CPU ≥ {sc}% / 内存 ≥ {sm}%，单实例 CPU ≥ {pc}% / 内存 ≥ {pm}% 时记录一次超限。低于阈值 2 个百分点以上时恢复，阈值为 1% 或 2% 时降至阈值的一半以下即可恢复。单实例 CPU 为多核累计，可超过 100%。',
   alertNoRunning: '当前没有运行中的软件/应用，单实例告警不会触发',
   systemOverall: '整机',
   alertSystemCpu: '整机 CPU 超过',
@@ -1050,6 +1051,7 @@ export default {
   snapshotSize: '大小',
   restore: '恢复',
   restoreConfirm: '确认恢复该快照？当前数据将被覆盖，且需先停止实例。',
+  restoreNginxConfirm: '确认恢复 Nginx 快照？请先停止实例。恢复会覆盖网站文件和配置，快照中包含的站点列表也会替换当前列表。',
   restoreForceConfirm: '快照大版本或来源不一致，强制恢复可能不兼容。确定继续？',
   restoreNeedStop: '请先停止实例再恢复快照',
   restoreSuccess: '恢复成功，如需重新初始化请执行首次启动',
