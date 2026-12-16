@@ -41,6 +41,162 @@ function rustSources(dir, out = []) {
   return out
 }
 
+/** Rust 原始字符串前缀：r"..." / r#"..."# / r##"..."## */
+const RAW_STRING = /r(#*)"/y
+
+/**
+ * 剥离 Rust 源码里的注释：行注释整段丢掉、块注释（允许嵌套）只保留换行。
+ *
+ * 逐字符扫描而非正则——字符串字面量里的 `//`（例如 `"http://127.0.0.1"`）不是注释，
+ * 字面量内容必须原样留下（`i18n:key` 就在字面量里）。
+ */
+function stripRustComments(source) {
+  let out = ''
+  let i = 0
+  const n = source.length
+  while (i < n) {
+    const c = source[i]
+    const d = source[i + 1]
+    if (c === '/' && d === '/') {
+      while (i < n && source[i] !== '\n') i++
+      continue
+    }
+    if (c === '/' && d === '*') {
+      let depth = 1
+      i += 2
+      while (i < n && depth > 0) {
+        if (source[i] === '/' && source[i + 1] === '*') {
+          depth++
+          i += 2
+        } else if (source[i] === '*' && source[i + 1] === '/') {
+          depth--
+          i += 2
+        } else {
+          if (source[i] === '\n') out += '\n'
+          i++
+        }
+      }
+      continue
+    }
+    // 字符串字面量（含 b"..." / r#"..."#）：原样保留
+    RAW_STRING.lastIndex = i
+    const looksRaw = c === 'r' && !/[A-Za-z0-9_]/.test(source[i - 1] ?? '')
+    const raw = looksRaw ? RAW_STRING.exec(source) : null
+    if (raw) {
+      const closing = `"${raw[1]}`
+      const end = source.indexOf(closing, i + raw[0].length)
+      const stop = end === -1 ? n : end + closing.length
+      out += source.slice(i, stop)
+      i = stop
+      continue
+    }
+    if (c === '"') {
+      out += c
+      i++
+      while (i < n && source[i] !== '"') {
+        if (source[i] === '\\') {
+          out += source[i] + (source[i + 1] ?? '')
+          i += 2
+          continue
+        }
+        out += source[i]
+        i++
+      }
+      if (i < n) {
+        out += '"'
+        i++
+      }
+      continue
+    }
+    // 字符字面量（'"'、'\n'）：整段跳过，避免其中的引号被当成字符串开头
+    const chr = /^'(?:\\.|[^\\'])'/.exec(source.slice(i, i + 4))
+    if (chr) {
+      out += chr[0]
+      i += chr[0].length
+      continue
+    }
+    out += c
+    i++
+  }
+  return out
+}
+
+/** 从 `from` 起跳过字符串字面量，返回其后的位置（不是字面量则返回 `from`） */
+function skipString(source, from) {
+  if (source[from] !== '"') return from
+  let i = from + 1
+  while (i < source.length && source[i] !== '"') i += source[i] === '\\' ? 2 : 1
+  return Math.min(i + 1, source.length)
+}
+
+/**
+ * 去掉内联 `#[cfg(test)]` 项（模组/函数）：那里的 `i18n:xxx` 是测试夹具，
+ * 不该被当成"运行时用到的 key"。按属性后面第一个 `{`（或 `;`）做括号配对跳过整块。
+ */
+function stripCfgTestItems(source) {
+  const attr = '#[cfg(test)]'
+  let out = ''
+  let from = 0
+  for (;;) {
+    const at = source.indexOf(attr, from)
+    if (at === -1) return out + source.slice(from)
+    out += source.slice(from, at)
+    let i = at + attr.length
+    while (i < source.length && source[i] !== '{' && source[i] !== ';') {
+      const next = skipString(source, i)
+      i = next === i ? i + 1 : next
+    }
+    if (i >= source.length) return out
+    if (source[i] === ';') {
+      from = i + 1
+      continue
+    }
+    let depth = 0
+    while (i < source.length) {
+      const ch = source[i]
+      if (ch === '"') {
+        i = skipString(source, i)
+        continue
+      }
+      const chr = /^'(?:\\.|[^\\'])'/.exec(source.slice(i, i + 4))
+      if (chr) {
+        i += chr[0].length
+        continue
+      }
+      if (ch === '{') depth++
+      if (ch === '}') {
+        depth--
+        if (depth === 0) {
+          i++
+          break
+        }
+      }
+      i++
+    }
+    from = i
+  }
+}
+
+/** 扫描前先剥掉注释与内联测试块，只留下真正会随发布生效的代码 */
+const liveCode = (text) => stripCfgTestItems(stripRustComments(text))
+
+test('the Rust i18n scanner ignores comments, inline test modules and string-safe //', () => {
+  const sample = `fn real() -> String { "i18n:realKey".into() } // i18n:lineCommentKey
+/* i18n:blockKey
+   /* i18n:nestedBlockKey */
+   i18n:stillBlockKey */
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t() { assert_eq!(err(), "i18n:inlineTestKey"); }
+}
+fn url() -> &'static str { "http://127.0.0.1" }
+fn after() { "i18n:afterKey" }
+`
+  const keys = [...liveCode(sample).matchAll(/i18n:([A-Za-z0-9_.-]+)/g)].map((m) => m[1])
+  assert.deepEqual(keys, ['realKey', 'afterKey'])
+})
+
 test('every i18n: key referenced by Rust sources exists in both locales', () => {
   const root = fileURLToPath(new URL('..', import.meta.url))
   const zhKeys = new Set(flatten(zh))
@@ -48,10 +204,9 @@ test('every i18n: key referenced by Rust sources exists in both locales', () => 
   const found = new Map() // key → 首次出现的位置（便于定位漏翻来源）
   for (const rootName of ['crates', 'src-tauri']) {
     for (const file of rustSources(join(root, rootName))) {
-      const lines = readFileSync(file, 'utf8').split(/\r?\n/)
+      const code = liveCode(readFileSync(file, 'utf8'))
+      const lines = code.split(/\r?\n/)
       lines.forEach((line, index) => {
-        // 注释里的示例（如 `i18n:key`）不是真实 key
-        if (/^\s*\/\//.test(line)) return
         for (const match of line.matchAll(/i18n:([A-Za-z0-9_.-]+)/g)) {
           const key = match[1]
           if (!found.has(key)) found.set(key, `${file}:${index + 1}`)

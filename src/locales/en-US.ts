@@ -304,6 +304,8 @@ export default {
   upgradeTo: 'Upgrade to {v}',
   upgradeHint: 'Install a newer version from catalog (keeps old version, does not auto-start)',
   rollbackTo: 'Rollback to {v}',
+  upgradeLeftoverLeft:
+    'Upgrade finished, but the old version directory could not be removed. You can delete it manually: {path}',
 
   // Software categories (SoftwareListPage group titles)
   database: 'Database',
@@ -603,6 +605,8 @@ export default {
   genCert: 'Generate self-signed cert',
   genCerting: 'Generating self-signed certificate…',
   sslDomainRequired: 'Please enter a domain first',
+  sslCertRequired:
+    'HTTPS is enabled but no certificate exists. Generate a self-signed certificate first or use ACME.',
   sslCertPath: 'Certificate (.crt)',
   sslKeyPath: 'Private key (.key)',
   sslHint: 'Cert files must be readable by nginx; HTTPS is served on standard port 443, and the configured port redirects HTTP to HTTPS',
@@ -656,6 +660,9 @@ export default {
   bundleNoPublishableFiles: 'The bundle contains no publishable files.',
   siteBundleChanged: 'The site bundle changed or its directory is missing. Refresh the site and try again.',
   siteBundleZipOnly: 'Only .zip static bundles are supported',
+  siteBundleTooLarge: 'The bundle exceeds the size limit',
+  siteZipReadFailed: 'Failed to read the zip file',
+  siteBundleDecodeFailed: 'Failed to decode the uploaded data',
   siteServerNameRequired: 'Fill in server_name (domain) first',
   siteDnsAccountRequired: 'Select a DNS account in the site SSL settings first',
   siteCertIssueConfigChanged: 'The site certificate configuration changed during issuance',
@@ -669,6 +676,12 @@ export default {
   nginxConfInvalid: 'nginx configuration validation failed. Check the site configuration and retry.',
   nginxReloadFailed: 'Failed to reload nginx. Check that nginx is running.',
   certDomainInvalid: 'Invalid domain name. Check it and retry.',
+  certDirCreateFailed: 'Failed to create the certificate directory',
+  certParamsInvalid: 'Invalid certificate parameters',
+  certKeyGenerateFailed: 'Failed to generate the key pair',
+  certGenerateFailed: 'Failed to generate the certificate',
+  certWriteFailed: 'Failed to write the certificate',
+  certKeyWriteFailed: 'Failed to write the private key',
   uninstallBlockedNginxSites: 'Delete all sites before uninstalling nginx',
   runningSiteConfigDisabled: 'Site is running. Stop it first to edit config.',
   confirmDeleteSite: 'Delete site "{name}"? This will delete config and uploaded files, cannot be recovered.',

@@ -352,6 +352,64 @@ fn fresh_pending_uploads_still_capped_by_hard_limit() {
     assert!(left <= max_bytes, "总量应压回上限内，实际 {left} > {max_bytes}");
 }
 
+/// 回归（A1）：第一趟（保留期）删除失败的文件必须
+/// ①照常计入总量（否则容量淘汰失去依据、硬上限形同虚设）；
+/// ②本轮后续趟次不重复尝试删除（避免同一文件反复重试、反复 warn）；
+/// ③`keep` 永不删。
+#[test]
+fn expired_pending_that_fails_to_delete_still_counts_and_is_not_retried() {
+    use super::bundles::{gc_pending_with, PENDING_MAX_AGE};
+    use std::time::{Duration, SystemTime};
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let pending = base.join("sites-data/.pending");
+    fs::create_dir_all(&pending).unwrap();
+    // 直接写文件（不经 stage_site_bundle）：大小可控，便于把 max_bytes 卡在临界值上。
+    let write = |name: &str, len: usize| fs::write(pending.join(name), vec![b'x'; len]).unwrap();
+    write("expired.zip", 3000);
+    write("aged.zip", 1000);
+    write("keep.zip", 500);
+    let now = SystemTime::now();
+    // expired 超保留期(24h) → 第一趟候选；aged 静置 3h（> PENDING_MIN_AGE 1h）→ 容量趟候选
+    for (name, age_secs) in [("expired.zip", 25 * 3600u64), ("aged.zip", 3 * 3600)] {
+        let handle = fs::OpenOptions::new().write(true).open(pending.join(name)).unwrap();
+        handle
+            .set_times(fs::FileTimes::new().set_modified(now - Duration::from_secs(age_secs)))
+            .unwrap();
+    }
+
+    // 记录每次删除尝试：(文件名, 趟次原因)
+    let mut calls: Vec<(String, String)> = Vec::new();
+    // 上限 = expired(3000) + keep(500)：只有把「第一趟删不掉的 expired」也计入总量(4500)
+    // 才会触发容量趟去淘汰 aged(1000)；漏计则总量 1500 ≤ 3500 直接返回、aged 不会被删。
+    gc_pending_with(&pending, Some("keep.zip"), now, PENDING_MAX_AGE, 3500, |path, reason| {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        calls.push((name.clone(), reason.to_owned()));
+        if name == "expired.zip" {
+            false // 模拟删除失败（如文件仍被外部进程占用）
+        } else {
+            fs::remove_file(path).is_ok()
+        }
+    });
+
+    // ① 第一趟删不掉的文件仍计入总量：容量趟因此淘汰了 aged
+    assert!(
+        calls.iter().any(|(n, r)| n.as_str() == "aged.zip" && r.contains("容量")),
+        "删不掉的包必须计入总量，否则 aged 不会被容量趟淘汰: {calls:?}"
+    );
+    assert!(!pending.join("aged.zip").exists(), "总量已超上限，aged 应被容量趟淘汰");
+    // ② 同一文件本轮不重复尝试
+    let attempts: Vec<&(String, String)> =
+        calls.iter().filter(|(n, _)| n.as_str() == "expired.zip").collect();
+    assert_eq!(attempts.len(), 1, "第一趟失败的文件不应在本轮后续趟次重复尝试: {calls:?}");
+    assert!(attempts[0].1.contains("保留期"), "唯一一次尝试应来自保留期趟: {calls:?}");
+    assert!(pending.join("expired.zip").exists(), "删除失败的文件应仍在磁盘上");
+    // ③ keep 永不被删
+    assert!(!calls.iter().any(|(n, _)| n.as_str() == "keep.zip"), "keep 不得被尝试删除: {calls:?}");
+    assert!(pending.join("keep.zip").exists(), "keep 的文件必须保留");
+}
+
 #[test]
 fn disabled_proxy_has_real_config_before_first_enable() {
     let d = tempfile::tempdir().unwrap();

@@ -129,16 +129,18 @@ pub fn upload_site_bundle(
     zip_path: String,
 ) -> Result<String, String> {
     let nginx = resolve_nginx(&sm)?;
+    // 前端 translateError 只替换 `i18n:<key>` 片段、保留后面的细节，故译文写在语言包里、
+    // 系统错误细节用 `: {e}` 拼在后面。
     let size = std::fs::metadata(&zip_path)
-        .map_err(|e| format!("读取 zip 失败: {e}"))?
+        .map_err(|e| format!("i18n:siteZipReadFailed: {e}"))?
         .len();
     if size > MAX_SITE_BUNDLE_BYTES {
         return Err(format!(
-            "压缩包超过 {} MB 上限",
+            "i18n:siteBundleTooLarge: {} MB",
             MAX_SITE_BUNDLE_BYTES / 1024 / 1024
         ));
     }
-    let bytes = std::fs::read(&zip_path).map_err(|e| format!("读取 zip 失败: {e}"))?;
+    let bytes = std::fs::read(&zip_path).map_err(|e| format!("i18n:siteZipReadFailed: {e}"))?;
     let _ = loc_path; // 保留旧版 IPC 参数。暂存包按上传分配唯一标识。
     stage_site_bundle(Path::new(&nginx.install_path), &id, &bytes)
 }
@@ -164,11 +166,11 @@ pub fn upload_site_bundle_data(
     }
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data_base64.as_bytes())
-        .map_err(|e| format!("文件数据 base64 解码失败: {e}"))?;
+        .map_err(|e| format!("i18n:siteBundleDecodeFailed: {e}"))?;
     // 与 JAR 上传同一量级上限（前端一次读入内存，再大没有意义）
     if bytes.len() as u64 > MAX_SITE_BUNDLE_BYTES {
         return Err(format!(
-            "压缩包超过 {} MB 上限",
+            "i18n:siteBundleTooLarge: {} MB",
             MAX_SITE_BUNDLE_BYTES / 1024 / 1024
         ));
     }
@@ -246,28 +248,28 @@ pub fn generate_self_signed_cert(
     let certs_dir = PathBuf::from(&nginx.install_path)
         .join("sites-data")
         .join("certs");
-    std::fs::create_dir_all(&certs_dir).map_err(|e| format!("创建证书目录失败: {e}"))?;
+    std::fs::create_dir_all(&certs_dir).map_err(|e| format!("i18n:certDirCreateFailed: {e}"))?;
 
     // rcgen 生成自签 X.509：SAN=domain，CN=domain
-    let mut params =
-        rcgen::CertificateParams::new(vec![d.clone()]).map_err(|e| format!("证书参数错误: {e}"))?;
+    let mut params = rcgen::CertificateParams::new(vec![d.clone()])
+        .map_err(|e| format!("i18n:certParamsInvalid: {e}"))?;
     params
         .distinguished_name
         .push(rcgen::DnType::CommonName, &d);
-    let key_pair = rcgen::KeyPair::generate().map_err(|e| format!("密钥生成失败: {e}"))?;
+    let key_pair = rcgen::KeyPair::generate().map_err(|e| format!("i18n:certKeyGenerateFailed: {e}"))?;
     let cert = params
         .self_signed(&key_pair)
-        .map_err(|e| format!("证书生成失败: {e}"))?;
+        .map_err(|e| format!("i18n:certGenerateFailed: {e}"))?;
 
     let file_base = sanitize_cert_name(&d);
     let rel = |ext: &str| format!("sites-data/certs/{file_base}.{ext}");
     std::fs::write(certs_dir.join(format!("{file_base}.crt")), cert.pem())
-        .map_err(|e| format!("证书写入失败: {e}"))?;
+        .map_err(|e| format!("i18n:certWriteFailed: {e}"))?;
     std::fs::write(
         certs_dir.join(format!("{file_base}.key")),
         key_pair.serialize_pem(),
     )
-    .map_err(|e| format!("私钥写入失败: {e}"))?;
+    .map_err(|e| format!("i18n:certKeyWriteFailed: {e}"))?;
 
     Ok((rel("crt"), rel("key")))
 }

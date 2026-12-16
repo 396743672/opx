@@ -370,6 +370,12 @@ async function save() {
       saveError.value = t('sslDomainRequired')
       return
     }
+    // 启用了 HTTPS 却没有证书路径：后端会写出 `listen 443 ssl;` 但没有 ssl_certificate，
+    // nginx -t 直接失败。ACME 待签发（sslNeedIssue）时 enabled 会被归一化为 false，不在此拦。
+    if (!sslNeedIssue.value && form.value.ssl.enabled && !form.value.ssl.cert_path) {
+      saveError.value = t('sslCertRequired')
+      return
+    }
   }
   saving.value = true
   busyKind.value = 'save'

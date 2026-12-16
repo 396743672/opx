@@ -111,6 +111,32 @@ test('useRunningSoftware detaches listeners from onUnmounted', () => {
   assert.match(src, /detachListeners\?\.\(\)/, 'onUnmounted must invoke detach')
 })
 
+test('SoftwareListPage surfaces the leftover old-version directory after an upgrade', () => {
+  const src = code(read('../src/modules/software-manager/pages/SoftwareListPage.vue'))
+  // 后端 install-progress 的 completed 事件带 leftover_path（旧版本目录删不掉时的路径）
+  assert.match(src, /payload\.leftover_path/, 'install-progress completed must read leftover_path')
+  assert.match(src, /toast\(/, 'leftover_path must be surfaced to the user')
+  // 必须走 8s 的长提示（默认 3s 读不完一整条带路径的文案）
+  assert.match(
+    src,
+    /toast\(\s*t\('upgradeLeftoverLeft',\s*\{\s*path:\s*payload\.leftover_path\s*\}\s*\),\s*'err',\s*8000\)/,
+    'leftover_path must raise a long-lived error toast',
+  )
+  assert.match(src, /upgradeLeftoverLeft/)
+})
+
+test('SiteEditDialog refuses to save HTTPS without any certificate', () => {
+  const src = read('../src/modules/website-manager/components/SiteEditDialog.vue')
+  const save = code(src.slice(src.indexOf('async function save()'), src.indexOf('// 解除手写模式')))
+  // `listen 443 ssl;` 缺 ssl_certificate 会让 nginx -t 失败：表单保存前必须拦下来。
+  // ACME 待签发（sslNeedIssue）不拦——那条路径会把 enabled 归一化成 false 再自动签发。
+  assert.ok(
+    save.includes('!sslNeedIssue.value && form.value.ssl.enabled && !form.value.ssl.cert_path'),
+    'form save must block HTTPS without a certificate (but not the ACME pending path)',
+  )
+  assert.ok(save.includes("t('sslCertRequired')"), 'the blocked save must show sslCertRequired')
+})
+
 test('PerformancePage line() compacts long series before smoothing', () => {
   const src = read('../src/modules/system-monitor/pages/PerformancePage.vue')
   const line = code(src.slice(src.indexOf('function line('), src.indexOf('function spark(')))

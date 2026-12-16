@@ -56,6 +56,22 @@ pub(super) fn gc_pending(
     max_age: Duration,
     max_bytes: u64,
 ) {
+    gc_pending_with(pending, keep, now, max_age, max_bytes, |path, reason| {
+        remove_pending(path, reason)
+    });
+}
+
+/// [`gc_pending`] 的实现体：删除动作经 `remove` 注入（默认是真实删文件的
+/// [`remove_pending`]），以便单测模拟「删除失败」这条真实磁盘上很难稳定复现的路径。
+/// 返回 `false` 表示没删掉（文件仍在磁盘上）。
+pub(super) fn gc_pending_with(
+    pending: &Path,
+    keep: Option<&str>,
+    now: SystemTime,
+    max_age: Duration,
+    max_bytes: u64,
+    mut remove: impl FnMut(&Path, &str) -> bool,
+) {
     let Ok(entries) = fs::read_dir(pending) else {
         return;
     };
@@ -76,7 +92,7 @@ pub(super) fn gc_pending(
         let age = now.duration_since(modified).unwrap_or_default();
         let mut attempted = false;
         if Some(name.as_str()) != keep && age > max_age {
-            if remove_pending(&entry.path(), "暂存包超过保留期") {
+            if remove(&entry.path(), "暂存包超过保留期") {
                 continue;
             }
             // 删不掉 = 文件还在：必须照常计入总量并留作容量淘汰候选。
@@ -101,7 +117,7 @@ pub(super) fn gc_pending(
             continue;
         }
         *attempted = true;
-        if remove_pending(path, "暂存区超过容量上限") {
+        if remove(path, "暂存区超过容量上限") {
             total = total.saturating_sub(*len);
         }
     }
@@ -114,7 +130,7 @@ pub(super) fn gc_pending(
             continue;
         }
         *attempted = true;
-        if remove_pending(path, "暂存区超过容量硬上限") {
+        if remove(path, "暂存区超过容量硬上限") {
             total = total.saturating_sub(*len);
         }
     }
