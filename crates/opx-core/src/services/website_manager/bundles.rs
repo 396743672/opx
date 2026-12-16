@@ -41,13 +41,14 @@ pub fn stage_site_bundle(base: &Path, id: &str, bytes: &[u8]) -> Result<String, 
 ///   会显式收到「暂存的静态包不存在，请重新上传」并可自愈（重新上传一份即可）。
 /// - 新上传的包只受 [`PENDING_MIN_AGE`] 保护一段时间，并非永久免疫淘汰。
 ///
-/// 两趟淘汰：
+/// 三趟淘汰：
 /// - 第一趟（保留期）：超过 `max_age`（相对 `now`）的直接删除，`keep` 除外。
 /// - 第二趟（容量软上限）：超 `max_bytes` 时从最旧（mtime）开始删，但跳过 `keep`
 ///   与 [`PENDING_MIN_AGE`] 内的新包——它们可能正被某个打开的编辑窗口使用。
 /// - 第三趟（容量硬上限）：软上限一趟全被新包挡住时（多个刚上传的包总量就超了），
 ///   仍按 mtime 从旧到新删除（继续跳过 `keep`），直到总量 ≤ `max_bytes`。
-/// 删除失败只 warn（下一轮再试），不减计总量以免掩盖真实占用。
+/// 删除失败只 warn（下一轮再试）：文件仍在磁盘上，故**照常计入总量与后续淘汰候选**，
+/// 否则真实占用被掩盖、硬上限形同虚设；同一文件在本轮后续趟次不再重复尝试/warn。
 pub(super) fn gc_pending(
     pending: &Path,
     keep: Option<&str>,
@@ -58,7 +59,9 @@ pub(super) fn gc_pending(
     let Ok(entries) = fs::read_dir(pending) else {
         return;
     };
-    let mut live: Vec<(String, PathBuf, SystemTime, u64)> = Vec::new();
+    // (name, path, modified, len, attempted)：attempted = 本轮已试过删除但失败，
+    // 后续趟次据此跳过，避免同一文件被反复重试、反复 warn。
+    let mut live: Vec<(String, PathBuf, SystemTime, u64, bool)> = Vec::new();
     let mut total = 0u64;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -71,40 +74,46 @@ pub(super) fn gc_pending(
         }
         let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
         let age = now.duration_since(modified).unwrap_or_default();
+        let mut attempted = false;
         if Some(name.as_str()) != keep && age > max_age {
-            remove_pending(&entry.path(), "暂存包超过保留期");
-            continue;
+            if remove_pending(&entry.path(), "暂存包超过保留期") {
+                continue;
+            }
+            // 删不掉 = 文件还在：必须照常计入总量并留作容量淘汰候选。
+            attempted = true;
         }
         total += meta.len();
-        live.push((name, entry.path(), modified, meta.len()));
+        live.push((name, entry.path(), modified, meta.len(), attempted));
     }
     if total <= max_bytes {
         return;
     }
-    live.sort_by_key(|(_, _, modified, _)| *modified);
-    let mut evicted = vec![false; live.len()];
-    for (i, (name, path, modified, len)) in live.iter().enumerate() {
+    live.sort_by_key(|(_, _, modified, _, _)| *modified);
+    // 第二趟（软上限）：超量时从最旧开始删，跳过 keep / 新包 / 已试过失败的项。
+    for (name, path, modified, len, attempted) in live.iter_mut() {
         if total <= max_bytes {
             break;
         }
-        if Some(name.as_str()) == keep
+        if *attempted
+            || Some(name.as_str()) == keep
             || now.duration_since(*modified).unwrap_or_default() < PENDING_MIN_AGE
         {
             continue;
         }
+        *attempted = true;
         if remove_pending(path, "暂存区超过容量上限") {
             total = total.saturating_sub(*len);
-            evicted[i] = true;
         }
     }
-    // 硬上限：软上限被新包挡住时也要守住 max_bytes（keep 本身不删）。
-    for (i, (name, path, _, len)) in live.iter().enumerate() {
+    // 第三趟（硬上限）：软上限被新包挡住时也要守住 max_bytes（keep 本身不删）。
+    for (name, path, _, len, attempted) in live.iter_mut() {
         if total <= max_bytes {
             break;
         }
-        if evicted[i] || Some(name.as_str()) == keep {
+        if *attempted || Some(name.as_str()) == keep {
             continue;
         }
+        *attempted = true;
         if remove_pending(path, "暂存区超过容量硬上限") {
             total = total.saturating_sub(*len);
         }

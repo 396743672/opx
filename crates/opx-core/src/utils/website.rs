@@ -47,13 +47,13 @@ pub fn resolve_nginx(installed: &[InstalledSoftware]) -> Result<InstalledSoftwar
 pub fn sanitize_domain(domain: &str) -> Result<String, String> {
     let d = domain.trim();
     if d.is_empty() {
-        return Err("请先填写 server_name（域名）".to_string());
+        return Err("i18n:siteServerNameRequired".to_string());
     }
     if d
         .chars()
         .any(|c| c.is_whitespace() || c == '/' || c == '\\')
     {
-        return Err(format!("域名不合法: {}", d));
+        return Err(format!("i18n:certDomainInvalid: {}", d));
     }
     Ok(d.to_string())
 }

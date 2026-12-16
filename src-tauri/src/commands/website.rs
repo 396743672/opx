@@ -160,7 +160,7 @@ pub fn upload_site_bundle_data(
     use base64::Engine as _;
 
     if !file_name.to_ascii_lowercase().ends_with(".zip") {
-        return Err("只支持 .zip 静态包".to_string());
+        return Err("i18n:siteBundleZipOnly".to_string());
     }
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data_base64.as_bytes())
@@ -287,7 +287,7 @@ pub async fn issue_site_certificate(
     let raw = site
         .server_name
         .clone()
-        .ok_or_else(|| "请先填写 server_name（域名）".to_string())?;
+        .ok_or_else(|| "i18n:siteServerNameRequired".to_string())?;
     let domain = sanitize_domain(&raw)?;
     let target = format!("{} ({})", site.name, domain);
 
@@ -299,7 +299,7 @@ pub async fn issue_site_certificate(
             .as_deref()
             .and_then(|id| accounts.iter().find(|a| a.id == id))
             .cloned()
-            .ok_or_else(|| "请先在站点 SSL 配置里选择 DNS 账号".to_string())?;
+            .ok_or_else(|| "i18n:siteDnsAccountRequired".to_string())?;
         let acme_settings = crate::services::acme::AcmeSettings {
             account,
             use_staging: crate::commands::config::read_settings()?.acme_use_staging,
@@ -330,7 +330,7 @@ pub async fn issue_site_certificate(
 
         wm.update_site(&nginx, &site_id, |updated| {
             if updated.server_name != site.server_name || updated.ssl.dns_account_id != site.ssl.dns_account_id {
-                return Err("签发期间站点证书配置已变更".into());
+                return Err("i18n:siteCertIssueConfigChanged".into());
             }
             updated.ssl.enabled = true;
             updated.ssl.acme = true;

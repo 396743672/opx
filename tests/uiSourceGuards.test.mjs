@@ -83,6 +83,24 @@ test('SiteEditDialog keeps the source tab locked for new sites, waits for the re
   assert.ok(sourceView.includes('v-if="nameError"'), 'source view must render nameError')
 })
 
+test('SiteEditDialog clears nameError on tab switch and saves source with the created site id', () => {
+  const src = read('../src/modules/website-manager/components/SiteEditDialog.vue')
+  // 切页签必须清掉上一次的名称校验错误，否则源码页会显示过期红字
+  const watcher = code(src.slice(src.indexOf('watch(tab')))
+  const head = watcher.slice(0, watcher.indexOf("if (t === 'source')"))
+  assert.ok(head.includes("nameError.value = ''"), 'tab watcher must reset nameError')
+  // 新建站点的源码保存：set_site_conf 必须用 save_website 返回的 id，而不是 props.site.id
+  const save = code(src.slice(src.indexOf('async function save()'), src.indexOf('// 解除手写模式')))
+  const sourceBranch = save.slice(save.indexOf("if (tab.value === 'source')"), save.indexOf('} else {'))
+  assert.match(sourceBranch, /const\s+created\s*=\s*await\s+invoke<Site>\('save_website'/)
+  assert.ok(sourceBranch.includes('created.id'), 'source save must reuse the id returned by save_website')
+  assert.equal(
+    /set_site_conf',\s*\{\s*id:\s*props\.site\.id/.test(sourceBranch),
+    false,
+    'set_site_conf must not use props.site.id for a freshly created site',
+  )
+})
+
 test('useRunningSoftware detaches listeners from onUnmounted', () => {
   const src = code(read('../src/composables/useRunningSoftware.ts'))
   assert.match(src, /export function attachRunningSoftware\(/)

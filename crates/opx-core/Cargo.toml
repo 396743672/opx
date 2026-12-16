@@ -78,8 +78,7 @@ walkdir = "2.0"
 sha2 = "0.10"
 
 # —— 阶段 1.3：随 lock_screen / autostart 迁入（锁屏 + 开机自启）——
-# keyring —— lock_screen 的 macOS/Linux 凭据库存取（Secret Service / Keychain）
-keyring = "3"
+# 注：keyring 已移到下方 [target.'cfg(not(windows))'.dependencies]（见该段注释）。
 # argon2 —— lock_screen 的 Argon2id 派生（verifier PHC 字符串）
 argon2 = "0.5"
 # rand_core 已随 Nacos 认证声明于上方，lock_screen 的 OsRng 复用，不重复声明。
@@ -110,3 +109,10 @@ windows = { version = "0.61.3", features = ["Win32_System_Com"] }
 # lifecycle.rs force_kill —— Unix 下直接 syscall 发 SIGKILL，不依赖 PATH 上的 `kill` 二进制
 # （精简/沙箱环境可能 PATH 不含 /usr/bin，导致 `Command::new("kill")` 找不到文件被静默吞掉）。
 libc = "0.2"
+
+# —— 仅非 Windows 依赖（Windows 有自己的 Win32 凭据库实现，用不到 keyring）——
+# lock_screen_keyring.rs / springboot_credentials_keyring.rs：macOS/Linux 走系统凭据库
+# （Keychain / Secret Service）。放在 target 段可避免 Windows 构建报 `unused dependency keyring`。
+# 用 not(windows) 而非 unix：两个 keyring 后端都挂在 #[cfg(not(windows))] 下。
+[target.'cfg(not(windows))'.dependencies]
+keyring = "3"

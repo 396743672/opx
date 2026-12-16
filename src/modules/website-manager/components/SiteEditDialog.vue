@@ -378,11 +378,15 @@ async function save() {
       if (!sourceReady.value || !sourceText.value) return
       // 新建站点尚未落库：set_site_conf 按 id 找站点会直接失败（「未找到该站点」），
       // 必须先走 save_website 建站，再把源码写进去。顺序不能反，也不能跳过。
+      let createdId = props.site.id
       if (props.isNew) {
-        await invoke<Site>('save_website', { site: form.value })
+        // 新站点刚建站：后续 set_site_conf 必须用后端返回的真实 id，
+        // 不能用 props.site.id（新建态该字段可能是临时值）。
+        const created = await invoke<Site>('save_website', { site: form.value })
+        createdId = created.id
       }
       if (sourceDirty.value) {
-        await invoke('set_site_conf', { id: props.site.id, content: sourceText.value.value })
+        await invoke('set_site_conf', { id: createdId, content: sourceText.value.value })
       }
     } else {
       // 签发成功前只在提交副本中关闭 HTTPS，失败时用户仍能编辑账号并重试。
@@ -495,6 +499,8 @@ watch(tab, async (t, _, onCleanup) => {
   let cancelled = false
   onCleanup(() => { cancelled = true })
   sourceReady.value = false
+  // 切换页签即清空上次的名称校验报错：否则源码页会继续显示表单页留下的过期红字
+  nameError.value = ''
   if (t === 'source') {
     if (sourceDirty.value) return // 已有编辑不覆盖
     if (props.isNew) {
