@@ -55,10 +55,40 @@ jobs:
       - name: Build frontend (vue-tsc typecheck + vite build)
         run: npm run build
 
-      - name: Run backend tests (cargo test)
+      - name: Run frontend tests (node:test)
+        # 必须写 glob 而不是目录 `tests/`（Node 22 会把目录当入口文件 → MODULE_NOT_FOUND）。
+        # 加引号交给 node 自己展开 glob，Windows pwsh / Linux bash 行为一致。
+        run: node --test "tests/*.test.mjs"
+
+      - name: Run backend tests (cargo test --workspace)
         working-directory: src-tauri
+        # --workspace：opx-core / opx-http 的单元测试必须真正跑到（此前只测 opx 包本身）。
         # 门禁：把 rustc warning（含 dead_code / unused）视为失败——防止死代码与未用项再次累积。
         # 依赖 crate 受 cargo 的 cap-lints 保护，其 warning 不受影响。
         env:
           RUSTFLAGS: '-Dwarnings'
-        run: cargo test
+        run: cargo test --workspace
+
+  core-linux:
+    name: Core library tests (Linux, non-root)
+    # GitHub 托管 ubuntu runner 的默认用户**非 root**——只读目录/权限/句柄相关的
+    # 容错分支（安装目录清理、只读文件覆盖等）只有在这种环境下才真的走到。
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - name: Install native build tools
+        # 只跑 opx-core 库测试：不装 webkit/gtk 等 Tauri 系统依赖（那是 opx 包才需要的）。
+        # pkg-config / cmake / build-essential 是 opx-core 里带 native 构建的依赖所需。
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake build-essential pkg-config
+
+      - name: Run core library tests
+        # 不设 RUSTFLAGS=-Dwarnings：Linux 专属 #[cfg(unix)] 分支与 Windows 口径不同，
+        # 这一条只当跨平台行为门禁。
+        run: cargo test -p opx-core --lib

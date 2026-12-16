@@ -124,6 +124,52 @@ mod restore_tests {
         assert_eq!(fs::read_dir(root.path().join("backups"))?.count(), 2);
         Ok(())
     }
+
+    /// 备份/恢复都写临时文件的句柄（不再二次打开同一路径），且不留下临时文件。
+    /// Windows 上老写法（`fs::copy(.., tmp.path())`）会直接 Sharing Violation，
+    /// Unix 不报错但同样的行为断言保证两个平台一致。
+    #[test]
+    fn backup_and_restore_write_through_the_temp_handle() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let config = root.path().join("app.conf");
+        fs::write(&config, b"original")?;
+        let backup = backup_config(&config)?;
+        assert_eq!(fs::read(&backup)?, b"original");
+        // 备份目录里只有备份文件本身，没有残留在途的临时文件
+        assert_eq!(fs::read_dir(root.path().join("backups"))?.count(), 1);
+        fs::write(&config, b"changed")?;
+        restore_config(&config, backup.file_name().unwrap().to_str().unwrap())?;
+        assert_eq!(fs::read(&config)?, b"original");
+        // 配置目录只有配置 + backups/，没有 .tmp 之类的中间文件
+        let names: Vec<String> = fs::read_dir(root.path())?
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.contains(&"app.conf".to_string()));
+        assert!(names.contains(&"backups".to_string()));
+        assert_eq!(names.len(), 2, "配置目录多出中间文件: {:?}", names);
+        Ok(())
+    }
+
+    /// 恢复时沿用目标已有权限：0600 的配置不会被 0644 覆盖，反之亦然。
+    #[cfg(unix)]
+    #[test]
+    fn restore_keeps_target_permissions() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir()?;
+        let config = root.path().join("app.conf");
+        fs::write(&config, b"secret")?;
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+        let backup = backup_config(&config)?;
+        assert_eq!(fs::metadata(&backup)?.permissions().mode() & 0o777, 0o600);
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o640))?;
+        restore_config(&config, backup.file_name().unwrap().to_str().unwrap())?;
+        assert_eq!(
+            fs::metadata(&config)?.permissions().mode() & 0o777,
+            0o640,
+            "恢复不得改变目标配置的权限位"
+        );
+        Ok(())
+    }
 }
 
 pub fn backup_config(file_path: &Path) -> Result<PathBuf> {
@@ -139,12 +185,43 @@ pub fn restore_config(file_path: &Path, backup_name: &str) -> Result<()> {
     anyhow::ensure!(Path::new(backup_name).file_name() == Some(backup_name.as_ref())
         && backup_name.ends_with(&format!("_{name}")), "备份文件名不匹配");
     let selected = parent.join("backups").join(backup_name);
-    let staged = tempfile::NamedTempFile::new_in(parent)?;
-    std::fs::copy(selected, staged.path())?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    // 直接写暂存文件的句柄：Windows 下 NamedTempFile 的是独占句柄（share_mode=0），
+    // 再对 staged.path() 做 fs::copy/File::create 会被第二个句柄拒绝（Sharing Violation）。
+    if let Some(meta) = std::fs::metadata(file_path)
+        .or_else(|_| std::fs::metadata(&selected))
+        .ok()
+    {
+        inherit_permissions(&meta, staged.as_file())?;
+    }
+    copy_into(&selected, staged.as_file_mut())?;
     staged.as_file().sync_all()?;
     create_backup(file_path)?;
     staged.persist(file_path)?;
     rotate_backups(file_path)
+}
+
+/// 把源文件内容写入已打开的句柄（不重新打开目标路径，见 `restore_config` 的说明）。
+fn copy_into(source: &Path, target: &mut std::fs::File) -> std::io::Result<()> {
+    let mut input = std::fs::File::open(source)?;
+    std::io::copy(&mut input, target)?;
+    Ok(())
+}
+
+/// 让暂存文件继承 `metadata` 的权限位（Unix mode / Windows 属性）。
+///
+/// 重写配置时若丢掉原有权限（原本 0644 的 my.cnf 被 0600 的临时文件覆盖），
+/// 以其他账号运行的服务就读不到自己的配置。Windows 的只读属性会挡住随后的 rename 覆盖，
+/// 故先去掉（Unix 没有这个概念，mode 原样保留）。
+fn inherit_permissions(metadata: &std::fs::Metadata, staged: &std::fs::File) -> std::io::Result<()> {
+    let perms = metadata.permissions();
+    #[cfg(windows)]
+    let perms = {
+        let mut perms = perms;
+        perms.set_readonly(false);
+        perms
+    };
+    staged.set_permissions(perms)
 }
 
 fn create_backup(file_path: &Path) -> Result<PathBuf> {
@@ -164,7 +241,11 @@ fn create_backup(file_path: &Path) -> Result<PathBuf> {
         return Ok(backup_path);
     }
     let mut tmp = tempfile::NamedTempFile::new_in(&backup_dir)?;
-    std::fs::copy(file_path, tmp.path())?;
+    // 写已打开的句柄而不是 tmp.path()（Windows 独占句柄 + 第二句柄 = Sharing Violation）
+    if let Ok(meta) = std::fs::metadata(file_path) {
+        inherit_permissions(&meta, tmp.as_file())?;
+    }
+    copy_into(file_path, tmp.as_file_mut())?;
     for seq in 1u32.. {
         match tmp.persist_noclobber(&backup_path) {
             Ok(_) => return Ok(backup_path),

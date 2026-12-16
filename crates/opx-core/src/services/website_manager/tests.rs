@@ -230,6 +230,128 @@ fn site(id: &str, name: &str) -> Site {
     })).unwrap()
 }
 
+/// 回归（M-1）：手写模式站点首次保存时 `.conf` 与 `.conf.disabled` 都不存在，
+/// 不能因为读不到「另一份」文件就报错阻断保存。
+#[test]
+fn new_custom_conf_site_saves_without_any_existing_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let (wm, nginx) = setup(base);
+    let mut s = site("hand", "handwritten");
+    s.custom_conf = true;
+    s.enabled = true;
+    let saved = wm.save_site(&nginx, s).unwrap();
+    assert!(saved.custom_conf);
+    let conf = base.join("conf/sites").join(nginx_conf::site_conf_filename(&saved));
+    assert!(conf.is_file(), "首次保存应落一份可用配置");
+    assert!(!fs::read_to_string(&conf).unwrap().is_empty());
+
+    // 已经存在的手写配置不得被表单生成内容覆盖
+    fs::write(&conf, "server { listen 80; }").unwrap();
+    wm.save_site(&nginx, saved).unwrap();
+    assert_eq!(fs::read_to_string(&conf).unwrap(), "server { listen 80; }");
+}
+
+/// 回归（H-3）：取消编辑/保存失败留下的暂存包按保留期回收，仍可能被编辑窗口使用的包不动。
+#[test]
+fn abandoned_pending_uploads_expire_and_fresh_ones_survive() {
+    use super::bundles::{gc_pending, PENDING_MAX_AGE, PENDING_MAX_BYTES};
+    use std::time::{Duration, SystemTime};
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let pending = base.join("sites-data/.pending");
+    let first = package(base, "1", "first");
+    let second = package(base, "1", "second");
+    let name = |r: &str| r.rsplit('/').next().unwrap().to_string();
+    let keep = name(&second);
+    let now = SystemTime::now();
+
+    // 保留期内：两个都还在（可能还有编辑窗口正在使用）
+    gc_pending(&pending, Some(&keep), now, PENDING_MAX_AGE, PENDING_MAX_BYTES);
+    assert_eq!(fs::read_dir(&pending).unwrap().count(), 2);
+
+    // 超过保留期：除本次保留的那个外全部回收
+    let later = now + PENDING_MAX_AGE + Duration::from_secs(60);
+    gc_pending(&pending, Some(&keep), later, PENDING_MAX_AGE, PENDING_MAX_BYTES);
+    let left: Vec<String> = fs::read_dir(&pending)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(left, vec![keep.clone()]);
+    assert!(!pending.join(name(&first)).exists());
+
+    // 容量超限：只淘汰「已经静置」的最旧包，刚上传的那份必须留住
+    let third = package(base, "1", "third");
+    let fresh = name(&third);
+    let kept_path = pending.join(&keep);
+    let old = now - Duration::from_secs(3 * 60 * 60);
+    let handle = fs::OpenOptions::new().write(true).open(&kept_path).unwrap();
+    handle
+        .set_times(fs::FileTimes::new().set_modified(old))
+        .unwrap();
+    drop(handle);
+    let one_file = fs::metadata(pending.join(&fresh)).unwrap().len();
+    // 3 小时前的包已静置超过 PENDING_MIN_AGE(1h)，会参与容量淘汰；刚上传的那份不会
+    gc_pending(&pending, Some(&fresh), now, PENDING_MAX_AGE, one_file);
+    assert!(!kept_path.exists(), "静置超过阈值的最旧包应被容量淘汰");
+    assert!(pending.join(&fresh).exists(), "刚上传的包不得被淘汰");
+}
+
+/// 回归（F-6）：全是刚上传（<1h，软上限一趟全跳过）的包时，硬上限趟仍须把总量压到
+/// `max_bytes` 以内，且不删本次 `keep` 的包。
+#[test]
+fn fresh_pending_uploads_still_capped_by_hard_limit() {
+    use super::bundles::{gc_pending, PENDING_MAX_AGE};
+    use std::time::{Duration, SystemTime};
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let pending = base.join("sites-data/.pending");
+    let first = package(base, "1", "first-package");
+    let second = package(base, "1", "second-package");
+    let third = package(base, "1", "third-package");
+    let name = |r: &str| r.rsplit('/').next().unwrap().to_string();
+    let (n1, n2, n3) = (name(&first), name(&second), name(&third));
+    let size = fs::metadata(pending.join(&n1)).unwrap().len();
+    let now = SystemTime::now();
+    // 三个包都在 PENDING_MIN_AGE 内（10 分钟 / 5 分钟 / 刚刚），但 mtime 有先后
+    for (file, age_secs) in [(&n1, 600u64), (&n2, 300), (&n3, 0)] {
+        let handle = fs::OpenOptions::new()
+            .write(true)
+            .open(pending.join(file))
+            .unwrap();
+        handle
+            .set_times(
+                fs::FileTimes::new().set_modified(now - Duration::from_secs(age_secs)),
+            )
+            .unwrap();
+    }
+    let total: u64 = [&n1, &n2, &n3]
+        .iter()
+        .map(|n| fs::metadata(pending.join(n)).unwrap().len())
+        .sum();
+
+    // 上限设为「去掉最旧的一个就够」：软上限趟全部跳过（都是新包），硬上限趟删掉最旧的那个
+    let max_bytes = total - size;
+    gc_pending(&pending, Some(&n3), now, PENDING_MAX_AGE, max_bytes);
+
+    assert!(
+        !pending.join(&n1).exists(),
+        "硬上限趟应淘汰最旧的新包，否则暂存区会被刚上传的包打满"
+    );
+    assert!(pending.join(&n2).exists(), "总量已 ≤ 上限，不应继续淘汰");
+    assert!(pending.join(&n3).exists(), "本次 keep 的包不得被淘汰");
+    let left: u64 = fs::read_dir(&pending)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.metadata().ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .sum();
+    assert!(left <= max_bytes, "总量应压回上限内，实际 {left} > {max_bytes}");
+}
+
 #[test]
 fn disabled_proxy_has_real_config_before_first_enable() {
     let d = tempfile::tempdir().unwrap();

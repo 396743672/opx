@@ -77,17 +77,22 @@ fn write_manifest(
     max_keep: usize,
 ) -> anyhow::Result<()> {
     let p = manifest_path(installed_id);
-    if let Some(parent) = p.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    let dir = p.parent().context("快照清单路径无父目录")?;
+    std::fs::create_dir_all(dir)?;
     // 滚动保留最近 max_keep 个快照（按传入顺序保留末尾最近）
     let kept: &[SnapshotMeta] = if metas.len() > max_keep {
         &metas[metas.len() - max_keep..]
     } else {
         metas
     };
-    let content = serde_json::to_string_pretty(kept)?;
-    std::fs::write(&p, content)?;
+    // 原子写：先写同目录临时文件 → fsync → rename 覆盖。
+    // 旧实现直接 `fs::write` 到目标路径，写到一半断电/崩溃会留下半截 JSON，
+    // 而 `read_manifest` 把解析失败当成空列表 → 所有快照记录一次性丢失（zip 还在但查不到）。
+    let mut candidate = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer_pretty(candidate.as_file_mut(), kept)?;
+    candidate.as_file().sync_all()?;
+    // 保留原有只读保护状态（Windows 有只读位；Unix 下不改权限位），manifest 本身不加只读。
+    paths::persist_keeping_readonly(candidate, &p)?;
     Ok(())
 }
 
@@ -175,6 +180,12 @@ fn write_snapshot_zip(
     if let Some(sites) = sites {
         zip.start_file(WEBSITE_LIST_ENTRY, opts)?;
         serde_json::to_writer(&mut zip, &*sites)?;
+        // 有站点记录时，站点列表本身就是备份内容（数据目录为空也仍是有效快照）；
+        // 但**空**站点列表不算：否则「数据目录空 + 没有站点」会产出一个什么都恢复不了的
+        // 空快照，把 ensure!(has_files) 这道空快照门槛架空。
+        if !sites.websites.is_empty() {
+            has_files = true;
+        }
     }
     zip.finish()?.sync_all()?;
     drop(zip);
@@ -270,12 +281,29 @@ pub fn create_snapshot(
         Vec::new()
     };
     manifest.push(meta.clone());
-    write_manifest(installed_id, &manifest, max_keep)?;
-    // 清理被淘汰快照的 zip 文件（manifest 已由 write_manifest 裁剪保留最近 5 个）
+    if let Err(e) = write_manifest(installed_id, &manifest, max_keep) {
+        // 清单没写成功 → 刚落的 zip 不在任何列表里，`resolve_snapshot_id` 又会按 zip 存在
+        // 继续顺延，于是它永远查不到也清不掉（孤立快照）。必须回删已落盘的 zip。
+        if let Err(rm) = std::fs::remove_file(&zip_path) {
+            tracing::warn!(
+                path = %zip_path.display(),
+                error = %rm,
+                "快照清单写入失败，且孤立 zip 清理失败，请手工删除"
+            );
+        }
+        return Err(e);
+    }
+    // 清理被淘汰快照的 zip 文件（manifest 已由 write_manifest 裁剪保留最近 max_keep 个）
     for id in dropped {
         let old_zip = backups_root(installed_id).join(format!("{}.zip", id));
         if old_zip.exists() {
-            let _ = std::fs::remove_file(&old_zip);
+            if let Err(e) = std::fs::remove_file(&old_zip) {
+                tracing::warn!(
+                    path = %old_zip.display(),
+                    error = %e,
+                    "旧快照已从清单淘汰但 zip 未删除，文件成为可手工清理的孤立快照"
+                );
+            }
         }
     }
     Ok(meta)
@@ -365,13 +393,20 @@ pub fn delete_snapshot(
     snapshot_id: &str,
     max_keep: usize,
 ) -> anyhow::Result<()> {
+    // 先删 zip 再写清单：反序（先写清单）一旦 zip 删不掉，就会留下「清单里没有、
+    // 文件还在」的孤立快照，永远查不到也清不掉。zip 删不掉就整条失败、清单保持原样，
+    // 用户可以重试。
+    let zip_path = backups_root(installed_id).join(format!("{}.zip", snapshot_id));
+    match std::fs::remove_file(&zip_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("删除快照文件失败: {}", zip_path.display()))
+        }
+    }
     let mut manifest = read_manifest(installed_id);
     manifest.retain(|m| m.id != snapshot_id);
     write_manifest(installed_id, &manifest, max_keep)?;
-    let zip_path = backups_root(installed_id).join(format!("{}.zip", snapshot_id));
-    if zip_path.exists() {
-        std::fs::remove_file(&zip_path)?;
-    }
     Ok(())
 }
 
@@ -800,6 +835,152 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(second).unwrap(), "occupied");
         assert_eq!(fs::read_dir(base.path()).unwrap().count(), 3);
+    }
+
+    /// 回归（H-4）：清单写失败时，刚落盘的 zip 必须回删，否则成为永远查不到、也清不掉的孤立快照。
+    #[test]
+    fn snapshot_manifest_failure_removes_the_orphan_zip() {
+        use crate::event::{sinks::FanOutSink, EventSink};
+        use crate::models::software::{Catalog, InstalledSoftwareList};
+        use std::sync::{Arc, RwLock};
+
+        let root = tempfile::tempdir().unwrap();
+        let id = format!("__orphan_{}", uuid::Uuid::new_v4());
+        let data = root.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("dump.rdb"), "payload").unwrap();
+        let sw = serde_json::from_value(serde_json::json!({
+            "id": id, "name": "redis", "key": "redis", "version": "8.4.11",
+            "install_path": root.path(), "install_time": "2024-01-01T00:00:00",
+            "status": "Stopped", "port": 6379, "config": {}, "is_custom": false,
+            "auto_start_on_app_start": false, "startup_order": 0,
+            "source": { "Builtin": { "version": "8.4.11" } }
+        }))
+        .unwrap();
+        let manager = SoftwareManager {
+            installed: RwLock::new(InstalledSoftwareList { software: vec![sw] }),
+            catalog: RwLock::new(Catalog {
+                updated_at: None,
+                entries: vec![],
+            }),
+            install_tasks: Default::default(),
+        };
+        let sink: Arc<dyn EventSink> = Arc::new(FanOutSink::new(vec![]));
+        let websites = WebsiteManager::with_store(root.path().join("websites.json"));
+        // 用同名目录占住 manifest.json → write_manifest 必然失败
+        let backups = backups_root(&id);
+        fs::create_dir_all(backups.join("manifest.json")).unwrap();
+        let _error = create_snapshot(&manager, &websites, &sink, &id, BackupMode::Hot, None, None, 5)
+            .expect_err("清单写不进去时必须报错，不能假装成功");
+        let zips: Vec<String> = fs::read_dir(&backups)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".zip"))
+            .collect();
+        fs::remove_dir_all(&backups).unwrap();
+        assert!(zips.is_empty(), "清单写失败不得留下孤立 zip: {zips:?}");
+    }
+
+    /// 回归（H-4）：清单原子写——写完不残留临时文件，连续重写后读回内容完整。
+    #[test]
+    fn test_write_manifest_is_atomic_and_leaves_no_temp_files() {
+        let id = format!("__atomic_{}", unique_suffix());
+        let backups = backups_root(&id);
+        let metas = vec![meta("a"), meta("b")];
+        write_manifest(&id, &metas, 5).unwrap();
+        let mut names: Vec<String> = fs::read_dir(&backups)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        // 同目录临时文件必须在 rename 时被一并消费掉
+        let _ = fs::remove_dir_all(&backups);
+        assert_eq!(names, vec!["manifest.json".to_string()]);
+    }
+
+    /// 回归（H-4）：连续两次写入都能完整读回（rename 覆盖不会截断/串内容）。
+    #[test]
+    fn test_write_manifest_rewrites_keep_full_content() {
+        let id = format!("__rewrite_{}", unique_suffix());
+        let backups = backups_root(&id);
+        let first: Vec<SnapshotMeta> = (0..2).map(|i| meta(&format!("f{}", i))).collect();
+        let second: Vec<SnapshotMeta> = (0..3).map(|i| meta(&format!("s{}", i))).collect();
+        write_manifest(&id, &first, 5).unwrap();
+        write_manifest(&id, &second, 5).unwrap();
+        let raw = fs::read_to_string(manifest_path(&id)).unwrap();
+        let got = read_manifest(&id);
+        let entries: Vec<String> = fs::read_dir(&backups)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        let _ = fs::remove_dir_all(&backups);
+
+        assert_eq!(got.len(), 3);
+        assert_eq!(
+            got.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+            vec!["s0".to_string(), "s1".to_string(), "s2".to_string()]
+        );
+        // 落盘 JSON 本身完整可解析（不是半截文件）
+        let parsed: Vec<SnapshotMeta> = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[2].source_version, "8.4.11");
+        assert_eq!(entries, vec!["manifest.json".to_string()]);
+    }
+
+    /// 回归（H-4）：数据目录里没有文件、但站点列表有内容时仍是有效快照。
+    #[test]
+    fn snapshot_with_site_list_only_is_not_empty() {
+        let base = tempfile::tempdir().unwrap();
+        let dirs = [base.path().join("sites-data")];
+        fs::create_dir_all(&dirs[0]).unwrap();
+        let store = base.path().join("websites.json");
+        let list = serde_json::json!({
+            "websites": [{
+                "id": "app", "name": "app", "listen": 8080, "enabled": false,
+                "locations": [{ "kind": "Static", "path": "/" }]
+            }]
+        });
+        fs::write(&store, serde_json::to_vec_pretty(&list).unwrap()).unwrap();
+        let websites = WebsiteManager::with_store(store.clone());
+        let archive = base.path().join("site.zip");
+        write_snapshot_zip(&archive, &dirs, base.path(), Some(&websites)).unwrap();
+        assert!(archive.is_file(), "有站点记录时，站点列表本身就是备份内容");
+
+        // 空数据目录 + 没有站点列表 → 仍然是空快照，必须报错
+        assert!(write_snapshot_zip(&base.path().join("empty.zip"), &dirs, base.path(), None).is_err());
+
+        // 空数据目录 + **空**站点列表 → 同样是空快照，不得创建（否则什么也恢复不了）
+        fs::write(&store, br#"{"websites":[]}"#).unwrap();
+        let empty = WebsiteManager::with_store(store);
+        let rejected = base.path().join("empty-list.zip");
+        let error = write_snapshot_zip(&rejected, &dirs, base.path(), Some(&empty)).unwrap_err();
+        assert!(
+            error.to_string().contains("未找到可备份的数据文件"),
+            "空站点列表不应算作备份内容: {error}"
+        );
+        assert!(!rejected.exists());
+    }
+
+    /// 回归（H-4）：删除快照先删 zip 再写清单；zip 删不掉时清单保持原样以便重试。
+    #[test]
+    fn delete_snapshot_removes_zip_before_manifest() {
+        let id = format!("__delete_{}", uuid::Uuid::new_v4());
+        let backups = backups_root(&id);
+        fs::create_dir_all(&backups).unwrap();
+        write_manifest(&id, &[meta("a"), meta("b")], 5).unwrap();
+        fs::write(backups.join("a.zip"), "zip").unwrap();
+        delete_snapshot(&id, "a", 5).unwrap();
+        assert!(!backups.join("a.zip").exists());
+        assert_eq!(read_manifest(&id).len(), 1);
+
+        // zip 删不掉（被同名目录占住）→ 整条失败，清单里那条仍在，用户可重试
+        fs::create_dir(backups.join("b.zip")).unwrap();
+        assert!(delete_snapshot(&id, "b", 5).is_err());
+        let left = read_manifest(&id);
+        fs::remove_dir_all(&backups).unwrap();
+        assert_eq!(left.len(), 1, "zip 未删成功时不得先改清单");
+        assert_eq!(left[0].id, "b");
     }
 
     /// 预期：默认保留 5 个快照（write_manifest 按 max_keep 滚动保留末尾最近的）。

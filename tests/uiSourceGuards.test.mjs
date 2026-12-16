@@ -1,0 +1,105 @@
+// 前端 .vue 组件的结构性回归守卫。
+// 这些平台的交互只能在浏览器里手点（SSR 不跑 onMounted / 无法驱动 v-model），
+// 但回归点都是"某段代码必须存在/不能存在"，用源码断言就能挡住改坏。
+// 源码断言只在契约变化时才需要改动，改动前请确认你确实改变了这里的契约。
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { readFileSync } from 'node:fs'
+
+const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8').replace(/\r\n/g, '\n')
+
+/** 去掉 // 行注释：断言看的是代码行为，注释里出现的同名符号不该影响顺序判断 */
+const code = (text) => text.replace(/^\s*\/\/.*$/gm, '')
+
+test('PerformancePage takes max through maxValue instead of spreading thousands of arguments', () => {
+  const src = read('../src/modules/system-monitor/pages/PerformancePage.vue')
+  assert.match(src, /import\s*\{[^}]*\bmaxValue\b[^}]*\}\s*from\s*'@\/utils\/liveChart'/)
+  assert.match(src, /max:maxValue\(rates\.rx,1024\)/)
+  assert.match(src, /Math\.max\(1024,maxValue\(values\(d\)\),maxValue\(values\(d,true\)\)\)/)
+  // 1h 窗口 + 250ms 采样 ≈ 14,401 点：任何 Math.max(...x) 都是爆栈隐患
+  assert.equal(/Math\.max\([^()]*\.\.\./.test(src), false, 'Math.max spread is forbidden here')
+  // 迷你图（spark）必须先降采样再出点
+  assert.match(src, /compactChartPoints\(points\)/)
+})
+
+test('SettingsPage opens the web UI with the port currently typed in the input', () => {
+  const src = read('../src/modules/settings/pages/SettingsPage.vue')
+  assert.match(src, /webPortFor\(integerInputs\.web_port,\s*settingsStore\.settings\?\.web_port\)/)
+  assert.equal(
+    /settingsStore\.settings\?\.web_port \?\?/.test(src),
+    false,
+    'openWebUi must not fall back to the 400ms-debounced setting',
+  )
+  // 自动保存的 watch 依赖必须覆盖整数字段（漏掉 integerInputs 会让端口等字段改完不保存）
+  const watchBlock = src.slice(src.indexOf('watch(\n  [closeActionValue'))
+  const deps = watchBlock.slice(0, watchBlock.indexOf('],'))
+  assert.ok(deps.includes('closeActionValue'), 'auto-save watch block not found')
+  assert.ok(deps.includes('integerInputs'), 'integerInputs missing from auto-save deps')
+  assert.ok(deps.includes('webEnabledValue'), 'webEnabledValue missing from auto-save deps')
+})
+
+test('SiteEditDialog lets a new site edit and save the source view', () => {
+  const src = read('../src/modules/website-manager/components/SiteEditDialog.vue')
+  // 新建站点写入预览后必须放行 sourceReady，否则 textarea 永久只读、保存按钮永久置灰
+  const watcher = code(src.slice(src.indexOf('watch(tab')))
+  const isNewBranch = watcher.slice(watcher.indexOf('if (props.isNew)'), watcher.indexOf('} else {'))
+  assert.ok(isNewBranch.includes('generateNginxPreview'), 'new-site preview branch not found')
+  assert.ok(isNewBranch.includes('sourceReady.value = true'), 'isNew branch must unlock sourceReady')
+  // 新建站点还未落库：set_site_conf 按 id 找站点会失败，必须先 save_website 再写源码
+  const save = code(src.slice(src.indexOf('async function save()'), src.indexOf('// 解除手写模式')))
+  // 名称校验：新建站点即使从源码视图保存也必须校验（空名落库 = 打不开的站点）；
+  // 已有站点在源码视图下不校验，保持原有行为。
+  assert.ok(
+    save.includes("(tab.value === 'form' || props.isNew) && !validateName()"),
+    'new sites must validate the name even when saving from the source tab',
+  )
+  const sourceBranch = save.slice(save.indexOf("if (tab.value === 'source')"), save.indexOf('} else {'))
+  assert.ok(sourceBranch.includes('save_website'), 'source-tab save must create the site first')
+  assert.ok(
+    sourceBranch.indexOf('save_website') < sourceBranch.indexOf('set_site_conf'),
+    'save_website must run before set_site_conf',
+  )
+})
+
+test('SiteEditDialog keeps the source tab locked for new sites, waits for the ref and shows name errors', () => {
+  const src = read('../src/modules/website-manager/components/SiteEditDialog.vue')
+  // F-1=A：新建站点不开放源码 Tab（后端按 id 找站点，未落库的站点写不了源码）
+  assert.match(src, /:disabled="isNew"/)
+  // nextTick 必须在 <script setup> 里正确引入，否则 isNew 分支等不到 textarea ref
+  assert.match(src, /import\s*\{[^}]*\bnextTick\b[^}]*\}\s*from\s*'vue'/)
+  const watcher = code(src.slice(src.indexOf('watch(tab')))
+  const isNewBranch = watcher.slice(watcher.indexOf('if (props.isNew)'), watcher.indexOf('} else {'))
+  assert.ok(isNewBranch.includes('await nextTick()'), 'isNew branch must wait for the textarea ref')
+  assert.ok(
+    isNewBranch.indexOf('await nextTick()') < isNewBranch.indexOf('sourceText.value.value'),
+    'nextTick must run before the preview is written',
+  )
+  assert.ok(isNewBranch.includes('cancelled'), 'detach/cancel guard must survive the await')
+  // F-2：名称校验失败时源码页也要能看到 nameError（表单页已有同名提示）
+  const sourceView = src.slice(
+    src.indexOf('class="body source-view"'),
+    src.indexOf('<textarea ref="sourceText"'),
+  )
+  assert.ok(sourceView.includes('v-if="nameError"'), 'source view must render nameError')
+})
+
+test('useRunningSoftware detaches listeners from onUnmounted', () => {
+  const src = code(read('../src/composables/useRunningSoftware.ts'))
+  assert.match(src, /export function attachRunningSoftware\(/)
+  const mounted = src.slice(src.indexOf('onMounted('), src.indexOf('onUnmounted('))
+  assert.ok(mounted.includes('attachRunningSoftware('), 'onMounted must attach the listeners')
+  const unmounted = src.slice(src.indexOf('onUnmounted('))
+  assert.ok(unmounted.includes('.()'), 'onUnmounted must call the detach function')
+  assert.match(src, /detachListeners\?\.\(\)/, 'onUnmounted must invoke detach')
+})
+
+test('PerformancePage line() compacts long series before smoothing', () => {
+  const src = read('../src/modules/system-monitor/pages/PerformancePage.vue')
+  const line = code(src.slice(src.indexOf('function line('), src.indexOf('function spark(')))
+  assert.ok(line.includes('compactChartPoints(segment)'), 'long segments must be compacted by pixel column')
+  assert.ok(
+    line.indexOf('compactChartPoints(segment)') < line.indexOf('smoothSegment('),
+    'compaction must happen before smoothing',
+  )
+  assert.ok(line.includes('chartWidth.value'), 'compaction threshold comes from the chart width')
+})

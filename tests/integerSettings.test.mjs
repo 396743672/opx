@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { integerLimits, validInteger, validIntegerChanges } from '../src/modules/settings/integerSettings.ts'
+import {
+  DEFAULT_WEB_PORT,
+  integerLimits,
+  validInteger,
+  validIntegerChanges,
+  webPortFor,
+} from '../src/modules/settings/integerSettings.ts'
 
 test('all integer settings enforce the backend ranges before saving', () => {
   for (const [field, max] of Object.entries(integerLimits)) {
@@ -24,4 +30,16 @@ test('invalid drafts preserve saved integers while other changes continue to sav
   Object.assign(saved, validIntegerChanges(draft))
   assert.equal(saved.alert_system_cpu, 10)
   assert.equal(saved.web_port, 8081)
+})
+
+test('web UI port prefers the still-unsaved valid input over the debounced setting', () => {
+  // 保存有 400ms 防抖：刚把端口改成 8081 立刻点「打开」，必须用 8081 而不是旧的 8080
+  assert.equal(webPortFor(8081, 8080), 8081)
+  assert.equal(webPortFor(8080, 8080), 8080)
+  // 输入框被清空 / 非法时退回已保存值，再退回后端默认端口
+  assert.equal(webPortFor('', 8080), 8080)
+  assert.equal(webPortFor(8.5, 8080), 8080)
+  assert.equal(webPortFor(70000, 8080), 8080)
+  assert.equal(webPortFor('', undefined), DEFAULT_WEB_PORT)
+  assert.equal(webPortFor(null, -1), 17580)
 })

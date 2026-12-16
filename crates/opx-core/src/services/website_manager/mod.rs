@@ -99,7 +99,7 @@ impl WebsiteManager {
         update: impl FnOnce(&mut Site) -> Result<(), String>,
     ) -> Result<(), String> {
         self.apply(nginx, id, None, |sites| {
-            let site = sites.iter_mut().find(|s| s.id == id).ok_or("未找到站点")?;
+            let site = sites.iter_mut().find(|s| s.id == id).ok_or("i18n:siteNotFound")?;
             update(site)
         })
     }
@@ -107,7 +107,7 @@ impl WebsiteManager {
     /// 传入源码即锁定为手写模式；传入 None 从表单重新生成配置。
     pub fn set_source(&self, nginx: &InstalledSoftware, id: &str, source: Option<&str>) -> Result<(), String> {
         self.apply(nginx, id, source, |sites| {
-            let site = sites.iter_mut().find(|s| s.id == id).ok_or("未找到站点")?;
+            let site = sites.iter_mut().find(|s| s.id == id).ok_or("i18n:siteNotFound")?;
             site.custom_conf = source.is_some();
             Ok(())
         })

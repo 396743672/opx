@@ -113,8 +113,14 @@ pub fn set_website_enabled(
     })
 }
 
+/// 静态包单包上限（桌面端读文件前与 Web 端解码后同一口径）。
+const MAX_SITE_BUNDLE_BYTES: u64 = 200 * 1024 * 1024;
+
 /// 上传静态包（桌面端）：把本机 zip 暂存到 `<nginx>/sites-data/.pending/`，
 /// 返回标记路径供保存站点时解压。
+///
+/// 读入内存前先按元数据拦上限：Web 入口早已有 200 MB 上限，桌面端此前直接
+/// `fs::read` 整个文件，选到一个超大 zip 会把进程内存打满。
 #[tauri::command]
 pub fn upload_site_bundle(
     sm: State<'_, Arc<SoftwareManager>>,
@@ -123,6 +129,15 @@ pub fn upload_site_bundle(
     zip_path: String,
 ) -> Result<String, String> {
     let nginx = resolve_nginx(&sm)?;
+    let size = std::fs::metadata(&zip_path)
+        .map_err(|e| format!("读取 zip 失败: {e}"))?
+        .len();
+    if size > MAX_SITE_BUNDLE_BYTES {
+        return Err(format!(
+            "压缩包超过 {} MB 上限",
+            MAX_SITE_BUNDLE_BYTES / 1024 / 1024
+        ));
+    }
     let bytes = std::fs::read(&zip_path).map_err(|e| format!("读取 zip 失败: {e}"))?;
     let _ = loc_path; // 保留旧版 IPC 参数。暂存包按上传分配唯一标识。
     stage_site_bundle(Path::new(&nginx.install_path), &id, &bytes)
@@ -151,9 +166,11 @@ pub fn upload_site_bundle_data(
         .decode(data_base64.as_bytes())
         .map_err(|e| format!("文件数据 base64 解码失败: {e}"))?;
     // 与 JAR 上传同一量级上限（前端一次读入内存，再大没有意义）
-    const MAX: usize = 200 * 1024 * 1024;
-    if bytes.len() > MAX {
-        return Err(format!("压缩包超过 {} MB 上限", MAX / 1024 / 1024));
+    if bytes.len() as u64 > MAX_SITE_BUNDLE_BYTES {
+        return Err(format!(
+            "压缩包超过 {} MB 上限",
+            MAX_SITE_BUNDLE_BYTES / 1024 / 1024
+        ));
     }
     let nginx = resolve_nginx(&sm)?;
     let _ = loc_path;
@@ -187,7 +204,7 @@ pub fn get_site_conf(
         }
         return Ok(nginx_conf::generate_server_block(s));
     }
-    Err("站点不存在，请先保存站点".into())
+    Err("i18n:siteNotSaved".into())
 }
 
 /// 写入站点 nginx 配置文件，保存后自动 reload
@@ -266,7 +283,7 @@ pub async fn issue_site_certificate(
 ) -> Result<(), String> {
     let site = wm
         .get(&site_id)
-        .ok_or_else(|| format!("未找到站点: {}", site_id))?;
+        .ok_or_else(|| format!("i18n:siteNotFound: {}", site_id))?;
     let raw = site
         .server_name
         .clone()

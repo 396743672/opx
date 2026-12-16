@@ -64,6 +64,20 @@ export function cpuScaleMax(points: { cpu_usage: number }[]): number {
   return Math.ceil(peak / 100) * 100
 }
 
+/**
+ * 序列最大值（忽略 null / 非有限值）。
+ *
+ * 1 小时窗口 + 250ms 采样是 14,401 点，`Math.max(...values)` 会把上万个参数摊开到
+ * 调用栈上（V8 有上限，超出即 RangeError: too many arguments），逐项比较才安全。
+ */
+export function maxValue(values: (number | null | undefined)[], fallback = 0): number {
+  let peak = fallback
+  for (const value of values) {
+    if (value != null && Number.isFinite(value) && value > peak) peak = value
+  }
+  return peak
+}
+
 type Point = { x: number; y: number }
 
 // Keep both extremes of each pixel column in time order. Hover still uses the raw samples.

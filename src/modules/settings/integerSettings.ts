@@ -25,3 +25,18 @@ export function validIntegerChanges(inputs: IntegerInputs) {
   }
   return changes
 }
+
+/** 后端默认 Web 端口（AppSettings::default_web_port） */
+export const DEFAULT_WEB_PORT = 17580
+
+/**
+ * 打开 Web 管理入口时用的端口。
+ *
+ * 保存有 400ms 防抖：改完端口立刻点「打开」时 `settings.web_port` 还是旧值，
+ * 会打开一个已经不再监听的 URL。以输入框里的有效端口为准，其次已保存值，最后默认端口。
+ */
+export function webPortFor(input: unknown, saved?: number | null): number {
+  if (validInteger('web_port', input)) return input
+  if (validInteger('web_port', saved)) return saved
+  return DEFAULT_WEB_PORT
+}

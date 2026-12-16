@@ -172,11 +172,16 @@ impl InstallTarget<'_> {
         self.committed = true;
         drop(installed);
 
-        // 设置写入失败时软件已登记，不能再删除安装目录。
+        // 设置写入失败时软件已登记，不能再删除安装目录；也不能把已经成功的安装报成失败——
+        // 目录已被占位、记录已落盘，用户重试会被 reserve_install 查重拒绝，陷入
+        // 「失败却装上、删不掉也重装不了」。降级为独立警告，安装照常提交。
         if let Some(id) = jre {
-            self.manager
-                .update_jre_default(Some(id))
-                .context("安装已完成，但设置默认 JRE 失败")?;
+            if let Err(e) = self.manager.update_jre_default(Some(id)) {
+                tracing::warn!(
+                    error = %format!("{e:#}"),
+                    "安装已完成，但设置默认 JRE 失败；请到设置里手动选择默认 JRE"
+                );
+            }
         }
         Ok(())
     }
@@ -188,11 +193,9 @@ fn persist_records(list: &InstalledSoftwareList) -> Result<()> {
     let mut candidate = tempfile::NamedTempFile::new_in(config)?;
     serde_json::to_writer_pretty(candidate.as_file_mut(), list)?;
     candidate.as_file().sync_all()?;
-    #[cfg(windows)]
-    paths::relax_file_permissions(&dest);
-    let result = candidate.persist(&dest);
-    paths::restrict_file_permissions(&dest);
-    result?;
+    // 统一走 paths 的原子写助手：写前放只读位 → persist → 任何退出路径都收紧
+    // （Unix 0600 / Windows 只读位），不再出现「已放开未收紧」的权限窗口。
+    paths::persist_file_restricted(candidate, &dest)?;
     Ok(())
 }
 

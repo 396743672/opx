@@ -91,3 +91,74 @@ test('monitor follows a restart PID through delayed refreshes and reconnects', a
   onStatus('Stopped', null)
   assert.deepEqual(pids(), [])
 })
+
+test('attachRunningSoftware unsubscribes its listeners and survives detach during listen', async (t) => {
+  const server = await createServer({
+    configFile: false,
+    resolve: { alias: { '@': fileURLToPath(new URL('../src', import.meta.url)) } },
+    server: { middlewareMode: true, hmr: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+    plugins: [{
+      name: 'mock-transport',
+      load(id) {
+        if (id.endsWith('/src/stores/settings.ts')) return 'export const useSettingsStore = () => ({})'
+        if (id.endsWith('/src/utils/ipc.ts')) return "export { invoke } from './transport'"
+        if (id.endsWith('/src/utils/transport.ts')) return `
+          const transport = {}
+          export const getTransport = () => transport
+          export const invoke = (...args) => transport.invoke(...args)
+          export const listen = (...args) => transport.listen(...args)
+        `
+      },
+    }],
+  })
+  t.after(() => server.close())
+  const { attachRunningSoftware } = await server.ssrLoadModule('/src/composables/useRunningSoftware.ts')
+
+  let refreshes = 0
+  let offResyncCalls = 0
+  let offListenCalls = 0
+  let resyncHandler
+  let listenHandler
+  let resolveListen
+  const detach = attachRunningSoftware({
+    refreshApps: () => { refreshes++ },
+    onResync: (fn) => {
+      resyncHandler = fn
+      return () => { offResyncCalls++ }
+    },
+    listen: (name, fn) => {
+      assert.equal(name, 'springboot-status-changed')
+      listenHandler = fn
+      return new Promise((resolve) => { resolveListen = () => resolve(() => { offListenCalls++ }) })
+    },
+  })
+
+  // Both registrations point at refreshApps and are live while mounted.
+  resyncHandler()
+  listenHandler()
+  assert.equal(refreshes, 2)
+
+  // Unmount happens while `listen` is still pending: its unlisten must run on arrival.
+  detach()
+  assert.equal(offResyncCalls, 1, 'resync callback is unregistered on detach')
+  assert.equal(offListenCalls, 0, 'the pending listen has nothing to unlisten yet')
+  resolveListen()
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(offListenCalls, 1, 'leaked listener is unsubscribed as soon as listen resolves')
+  assert.equal(offResyncCalls, 1, 'detach is idempotent')
+
+  // Normal unmount after listen resolved: detach calls the real unlisten exactly once.
+  let off = 0
+  const detach2 = attachRunningSoftware({
+    refreshApps: () => {},
+    onResync: () => () => {},
+    listen: async () => () => { off++ },
+  })
+  await Promise.resolve()
+  await Promise.resolve()
+  detach2()
+  detach2()
+  assert.equal(off, 1)
+})

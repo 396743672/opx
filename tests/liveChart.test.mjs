@@ -7,6 +7,7 @@ import {
   compactChartPoints,
   cpuScaleMax,
   historyWindowMs,
+  maxValue,
   sampleIndexAt,
   visibleSamples,
 } from '../src/utils/liveChart.ts'
@@ -68,4 +69,51 @@ test('dense curves keep both extremes per pixel in time order and preserve endpo
   assert.equal(drawn.at(-1), points.at(-1))
   for (const index of [101, 102, 130, 131]) assert.ok(drawn.includes(points[index]))
   assert.ok(drawn.every((point, i) => !i || point.x > drawn[i - 1].x))
+})
+
+test('history is capped at 20000 samples and stays strictly ordered on replay', () => {
+  const cutoff = 0
+  const history = Array.from({ length: 25_000 }, (_, i) => ({ sampled_at: i }))
+  const next = appendChartSample(history, { sampled_at: 25_000 }, cutoff)
+  assert.equal(next.length, 20_000, 'history must never exceed MAX_LIVE_SAMPLES')
+  assert.equal(next[0].sampled_at, 5_001, 'oldest samples were dropped')
+  assert.equal(next.at(-1).sampled_at, 25_000)
+  assert.equal(history.length, 25_000, 'input array is not mutated in place')
+
+  // Out-of-order sample (settings replay / clock skew): everything at or after it is dropped
+  // so the series handed to the chart stays strictly increasing.
+  const replayed = appendChartSample([{ sampled_at: 1 }, { sampled_at: 2 }, { sampled_at: 3 }], { sampled_at: 1.5 }, 0)
+  assert.deepEqual(replayed, [{ sampled_at: 1 }, { sampled_at: 1.5 }])
+  const older = appendChartSample([{ sampled_at: 5 }, { sampled_at: 6 }], { sampled_at: 2 }, 0)
+  assert.deepEqual(older, [{ sampled_at: 2 }])
+  for (let i = 1; i < replayed.length; i++) {
+    assert.ok(replayed[i].sampled_at > replayed[i - 1].sampled_at)
+  }
+})
+
+test('maxValue copes with huge series without spreading arguments', () => {
+  assert.equal(maxValue([], 1024), 1024)
+  assert.equal(maxValue([null, undefined, NaN, 3, 9], 1024), 1024)
+  assert.equal(maxValue([null, 2048, 3], 1024), 2048)
+  assert.equal(maxValue([-5], 1024), 1024)
+  // 20k values would be near the argument-count limit for Math.max(...values)
+  const big = Array.from({ length: 20_000 }, (_, i) => (i === 12_345 ? 4_096 : 1))
+  assert.equal(maxValue(big, 0), 4_096)
+})
+
+test('compactChartPoints bounds a 1h series to two points per pixel column and preserves extremes', () => {
+  const width = 600
+  const points = Array.from({ length: 14_401 }, (_, i) => ({ x: (i / 14_400) * width, y: 50 }))
+  points[7_000].y = -20 // global minimum
+  points[11_111].y = 130 // global maximum
+  const drawn = compactChartPoints(points)
+  assert.ok(drawn.length <= 2 * width + 2, `expected <= ${2 * width + 2} points, got ${drawn.length}`)
+  assert.equal(drawn[0], points[0])
+  assert.equal(drawn.at(-1), points.at(-1))
+  assert.ok(drawn.includes(points[7_000]), 'global minimum must survive compaction')
+  assert.ok(drawn.includes(points[11_111]), 'global maximum must survive compaction')
+  const ys = drawn.map((p) => p.y)
+  assert.equal(Math.min(...ys), -20)
+  assert.equal(Math.max(...ys), 130)
+  for (let i = 1; i < drawn.length; i++) assert.ok(drawn[i].x >= drawn[i - 1].x)
 })

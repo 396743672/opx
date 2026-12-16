@@ -223,7 +223,8 @@ pub async fn upgrade_software(
                 serde_json::json!({
                     "install_id": install_id_for_task,
                     "phase": "failed",
-                    "error": format!("{}", e),
+                    // {:#} 展开 anyhow 错误链：{ } 只打印最外层，底层原因（磁盘/权限/网络）全丢
+                    "error": format!("{:#}", e),
                     "stage": "upgrade"
                 }),
             );
@@ -313,16 +314,23 @@ async fn do_upgrade(
     // 先完整写出新的备份，失败时既有备份和当前安装目录均保持不变。
     let backup_dir = instance_backup_dir(&software, &target_version);
     std::fs::create_dir_all(&backup_dir)?;
-    let temp = tempfile::NamedTempFile::new_in(&backup_dir)?;
-    zip_dir(old, temp.path())?;
+    let mut temp = tempfile::NamedTempFile::new_in(&backup_dir)?;
+    // 直接往临时文件的句柄里写 zip：Windows 下 NamedTempFile 是独占句柄，老写法
+    // `File::create(temp.path())` 会以第二句柄重开同一路径 → Sharing Violation。
+    zip_dir(old, temp.as_file_mut())?;
+    temp.as_file().sync_all()?;
     temp.persist(backup_dir.join(format!("{}.bak.zip", software.version)))?;
     change.commit(&format!("{} {}", catalog_entry.name, target_version))?;
+    // 旧版本目录在切换成功后删除；删不掉（被占用）不影响结果，但必须在事件里说清楚，
+    // 否则磁盘上悄悄留着一份孤儿旧目录，用户无从得知。
+    let leftover = old.try_exists().unwrap_or(false).then(|| old.display().to_string());
     sink.emit_ser(
         "install-progress",
         serde_json::json!({
             "install_id": install_id,
             "phase": "completed",
             "installed_id": software.id,
+            "leftover_path": leftover,
         }),
     );
     Ok(())
@@ -413,11 +421,15 @@ fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> anyhow::R
     Ok(())
 }
 
-/// 递归压缩目录为 zip 压缩包（Deflated）。zip 内条目为相对路径，统一 `/` 分隔。
+/// 递归把目录压缩进**已打开的写入器**（Deflated）。zip 内条目为相对路径，统一 `/` 分隔。
 /// 空目录跳过（备份目录树由文件承载，空目录无保留价值）。
-fn zip_dir(src: &std::path::Path, dst_zip: &std::path::Path) -> std::io::Result<()> {
-    let file = std::fs::File::create(dst_zip)?;
-    let mut zip = zip::ZipWriter::new(file);
+///
+/// 接收写入器而不是目标路径：Windows 下 `tempfile::NamedTempFile` 持有独占句柄
+/// （`share_mode(0)`），对它已打开的文件再 `File::create(path)` 会被拒绝
+/// （Sharing Violation / os error 32）。调用方传 `temp.as_file_mut()` 即可，
+/// Windows 与 Unix 走同一条路径。
+fn zip_dir<W: std::io::Write + std::io::Seek>(src: &std::path::Path, writer: W) -> std::io::Result<W> {
+    let mut zip = zip::ZipWriter::new(writer);
     let opts =
         zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     let mut files = 0;
@@ -436,8 +448,7 @@ fn zip_dir(src: &std::path::Path, dst_zip: &std::path::Path) -> std::io::Result<
     if files == 0 {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "源目录为空"));
     }
-    zip.finish()?.sync_all()?;
-    Ok(())
+    Ok(zip.finish()?)
 }
 
 /// 解压 zip 到 dst_dir（完整目录树）。跳过目录条目；覆盖写（以解压文件为准）。
@@ -1990,7 +2001,8 @@ mod tests {
         std::fs::write(src.join("sub/a.txt"), b"a").unwrap();
 
         let zip_path = tmp.join("backup.bak.zip");
-        super::zip_dir(&src, &zip_path).unwrap();
+        let file = std::fs::File::create(&zip_path).unwrap();
+        super::zip_dir(&src, file).unwrap();
 
         let mut archive = zip::ZipArchive::new(std::fs::File::open(&zip_path).unwrap()).unwrap();
         // 断言相对路径（/ 分隔，无绝对路径/.. ）
@@ -2014,6 +2026,43 @@ mod tests {
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 
+    /// 回归（P0）：zip 必须写进 NamedTempFile **已打开的句柄**，不得二次打开同一路径。
+    /// Windows 下 `File::create(temp.path())` 会被独占句柄拒绝（Sharing Violation / os error 32）；
+    /// 这里用 Seek+read 从同一句柄读回字节并解压校验，两个平台都能挡住"重开路径"的写法。
+    #[test]
+    fn zip_dir_writes_into_the_open_temp_handle() {
+        use std::io::{Read, Seek, SeekFrom};
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("apps/mysql/8.0.36");
+        std::fs::create_dir_all(src.join("data")).unwrap();
+        std::fs::write(src.join("data/ibdata1"), b"page").unwrap();
+
+        let dir = tmp.path().join("backups");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut temp = tempfile::NamedTempFile::new_in(&dir).unwrap();
+        super::zip_dir(&src, temp.as_file_mut()).unwrap();
+        temp.as_file().sync_all().unwrap();
+
+        // 内容确实落在同一个（仍被独占的）句柄里：换新句柄读不算数，必须从本句柄读回
+        let mut bytes = Vec::new();
+        temp.as_file_mut().seek(SeekFrom::Start(0)).unwrap();
+        temp.as_file_mut().read_to_end(&mut bytes).unwrap();
+        assert!(bytes.starts_with(b"PK"), "句柄内应已有 zip 数据");
+        // 备份目录里只有那一个在途临时文件（persist 之后就是备份本身）
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+        let dest = dir.join("8.0.36.bak.zip");
+        temp.persist(&dest).unwrap();
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&dest).unwrap()).unwrap();
+        let mut body = String::new();
+        archive
+            .by_name("data/ibdata1")
+            .unwrap()
+            .read_to_string(&mut body)
+            .unwrap();
+        assert_eq!(body, "page");
+    }
+
     /// 模拟软件目录：<apps_dir>/<key>/<cur> + <key>/<old>.bak.zip
     fn make_apps_layout(tmp: &std::path::Path, key: &str, cur: &str, old: &str) {
         let apps = tmp.join("apps");
@@ -2024,7 +2073,9 @@ mod tests {
         let src = tmp.join("oldsrc");
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(src.join("old.txt"), b"old").unwrap();
-        super::zip_dir(&src, &apps.join(key).join(format!("{}.bak.zip", old))).unwrap();
+        let dst = apps.join(key).join(format!("{}.bak.zip", old));
+        let file = std::fs::File::create(&dst).unwrap();
+        super::zip_dir(&src, file).unwrap();
     }
 
     #[test]

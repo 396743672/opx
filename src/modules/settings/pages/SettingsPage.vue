@@ -639,7 +639,7 @@ import PageHeader from '@/components/PageHeader.vue'
 import SwitchBtn from '@/components/SwitchBtn.vue'
 import CategoryTabs, { type CategoryTab } from '@/modules/software-manager/components/CategoryTabs.vue'
 import IntegerSettingInput from '../components/IntegerSettingInput.vue'
-import { validInteger, validIntegerChanges, type IntegerInputs } from '../integerSettings'
+import { validInteger, validIntegerChanges, webPortFor, type IntegerInputs } from '../integerSettings'
 
 const { t } = useI18n()
 const settingsStore = useSettingsStore()
@@ -754,7 +754,9 @@ async function loadLocalAddresses() {
 async function openWebUi() {
   if (!webToken.value) return
   try {
-    const port = settingsStore.settings?.web_port ?? 17580
+    // 以输入框里的有效端口为准：保存有 400ms 防抖，刚改完端口立刻点「打开」时
+    // settingsStore 里还是旧端口，会打开一个已经不再监听的 URL。
+    const port = webPortFor(integerInputs.web_port, settingsStore.settings?.web_port)
     // fragment 传 token：不随请求上送、不入访问日志（设计 D3 / ADR §3.4）。
     // router 兼容形态 `#/?token=`：裸 `#token=` 会被 hash 路由当路径改写销毁
     // 桌面端仅在明确开启 LAN 访问时使用当前网卡地址；否则服务只监听 loopback。

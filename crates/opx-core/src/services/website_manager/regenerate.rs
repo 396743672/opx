@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::models::software::{InstalledSoftware, SoftwareStatus};
 use crate::models::website::{Site, WebsiteList};
 use crate::services::website_manager::nginx_conf;
+use crate::utils::paths;
 use crate::utils::process;
 
 /// 决定调用哪个 nginx 可执行文件。
@@ -53,12 +54,22 @@ fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
 
 fn replace(path: &Path, content: Option<&[u8]>) -> io::Result<()> {
     if let Some(bytes) = content {
-        let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+        let parent = path.parent().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("配置路径无父目录: {}", path.display()),
+            )
+        })?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        // 继承原配置权限（Unix mode / Windows 属性）：nginx 配置可能被非 opx 账号读取，
+        // 不能因为换了临时文件就把它变成 0600。
         if let Ok(metadata) = fs::metadata(path) {
             file.as_file().set_permissions(metadata.permissions())?;
         }
         file.write_all(bytes)?;
-        file.persist(path)?;
+        // 按约定顺序替换：先放开目标只读位 → persist → 恢复。Unix 下本函数不改权限位
+        // （继承来的 mode 原样保留），Windows 下清只读位才能 rename 覆盖。
+        paths::persist_keeping_readonly(file, path)?;
         Ok(())
     } else {
         fs::remove_file(path)
@@ -94,7 +105,7 @@ impl ConfigChanges {
         for site in sites {
             let filename = nginx_conf::site_conf_filename(site);
             if !names.insert(filename.to_ascii_lowercase()) {
-                return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("站点配置文件重名: {filename}")));
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("i18n:siteConfNameConflict: {filename}")));
             }
             let mut dest = dir.join(&filename);
             let mut other = dir.join(format!("{filename}.disabled"));
@@ -106,7 +117,12 @@ impl ConfigChanges {
             } else if site.custom_conf {
                 // 手写模式只切换文件名，不能用表单覆盖已保存的手写配置。
                 if !dest.try_exists()? {
-                    let bytes = fs::read(&other)?;
+                    // 手写配置还得从停用态文件（.conf.disabled）搬过来；两个文件都不存在时
+                    // （首次保存的手写站点）退回表单生成内容，不能让 read 的 NotFound 阻断保存。
+                    let bytes = match read_optional(&other)? {
+                        Some(bytes) => bytes,
+                        None => nginx_conf::generate_server_block(site).into_bytes(),
+                    };
                     self.set(&dest, Some(&bytes))?;
                 }
             } else {

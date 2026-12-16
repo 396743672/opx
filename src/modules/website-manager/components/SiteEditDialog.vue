@@ -110,6 +110,7 @@
         </div>
 
         <div class="body source-view" v-else>
+          <div v-if="nameError" class="text-xs text-destructive">{{ nameError }}</div>
           <div v-if="site.custom_conf" class="locked-tip between">
             <span><Icon icon="mdi:code-tags" /> {{ $t('customConfLocked') }}</span>
             <button class="btn sm" @click="unlock">{{ $t('restoreForm') }}</button>
@@ -171,7 +172,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
+import { ref, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
 import { Icon } from '@iconify/vue'
 import { invoke } from '@/utils/ipc'
 import { listen } from '@/utils/transport'
@@ -357,7 +358,9 @@ function validateName(): boolean {
 }
 
 async function save() {
-  if (tab.value === 'form' && !validateName()) return
+  // 新建站点即使从源码视图保存也要校验名称（空名落库 = 一个打不开、改不名的站点）；
+  // 已有站点在源码视图下不校验，保持原有行为。
+  if ((tab.value === 'form' || props.isNew) && !validateName()) return
   if (tab.value === 'form') {
     if (sslNeedIssue.value && !form.value.ssl.dns_account_id) {
       saveError.value = t('acmeNeedAccount')
@@ -373,6 +376,11 @@ async function save() {
   try {
     if (tab.value === 'source') {
       if (!sourceReady.value || !sourceText.value) return
+      // 新建站点尚未落库：set_site_conf 按 id 找站点会直接失败（「未找到该站点」），
+      // 必须先走 save_website 建站，再把源码写进去。顺序不能反，也不能跳过。
+      if (props.isNew) {
+        await invoke<Site>('save_website', { site: form.value })
+      }
       if (sourceDirty.value) {
         await invoke('set_site_conf', { id: props.site.id, content: sourceText.value.value })
       }
@@ -490,10 +498,14 @@ watch(tab, async (t, _, onCleanup) => {
   if (t === 'source') {
     if (sourceDirty.value) return // 已有编辑不覆盖
     if (props.isNew) {
-      // 新建态：从表单数据生成预览
-      if (sourceText.value) {
-        sourceText.value.value = generateNginxPreview(form.value)
-      }
+      // 新建态：从表单数据生成预览。watch 默认 flush:'pre'，首次进入源码视图时
+      // 模板 ref 还可能没绑定（v-else 分支尚未渲染）→ 必须等一次 nextTick 再写 textarea。
+      await nextTick()
+      if (cancelled || !sourceText.value) return
+      sourceText.value.value = generateNginxPreview(form.value)
+      // 预览写好后同样要放行：readonly 与「保存」按钮都看 sourceReady，
+      // 漏了这一步新建站点的源码视图会永久只读 + 保存置灰。
+      sourceReady.value = true
     } else {
       // 已有站点：从后端读取配置
       try {

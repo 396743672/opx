@@ -48,6 +48,29 @@ fn clear_install_contents(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 镜像回退前清理上一个源留下的半成品，**尽力而为**。
+///
+/// 清理失败不得中断回退：残留文件被占用/只读（Windows 索引、杀软、仍开着句柄）恰恰
+/// 是「换源重试」的常见场景，这里若用 `?` 返回，整个多源容错就失效了。真正的问题会在
+/// 后续下载/解压步骤（或全部镜像失败后的最终错误）里如实上报。
+fn clear_before_fallback(path: &Path) {
+    clear_before_fallback_with(path, clear_install_contents);
+}
+
+/// 同 [`clear_before_fallback`]，但清理动作可注入（测试用注入失败验证「只 warn、不中断」）。
+fn clear_before_fallback_with<F>(path: &Path, clear: F)
+where
+    F: FnOnce(&Path) -> Result<()>,
+{
+    if let Err(e) = clear(path) {
+        tracing::warn!(
+            path = %path.display(),
+            error = %format!("{e:#}"),
+            "镜像回退前清理残留文件失败，继续尝试下一个镜像源"
+        );
+    }
+}
+
 /// install_id → (action, target, detail)：供 emit_event 在终态补写审计完成记录。
 /// ponytail: 命令侧与 emit_event 之间隔着 50 余处调用点，逐点透传审计上下文改动过大；
 /// 用一张按 install_id 索引的小表收口，终态事件一次性 take 后即释放。
@@ -787,7 +810,7 @@ pub async fn download_with_mirror_fallback(
     for (attempt, mirror) in candidates.into_iter().enumerate() {
         if attempt > 0 {
             // 上一源若在解压阶段失败，install_path 会留下半成品；先清空再试，避免新旧内容叠加。
-            clear_install_contents(install_path)?;
+            clear_before_fallback(install_path);
             eprintln!(
                 "[software] mirror fallback -> {} ({})",
                 mirror.name, mirror.url
@@ -1217,5 +1240,64 @@ mod tests {
     fn candidates_empty_when_no_downloadable_mirror() {
         let v = version(vec![mirror("builtin", true)]);
         assert!(mirror_candidates(&v, 0).is_empty());
+    }
+
+    /// 回归（H-2）：回退前的清空是「尽力而为」——失败只警告，不再用 `?` 中断镜像回退。
+    #[test]
+    fn fallback_cleanup_failure_does_not_block_retry() {
+        let base = tempfile::tempdir().unwrap();
+
+        // 1) 清理必然报错（目录不存在 → read_dir 直接失败）：调用方拿不到 Err，回退继续走
+        clear_before_fallback(&base.path().join("missing"));
+
+        // 2) 正常路径仍能把残留清干净
+        let path = base.path().join("install");
+        fs::create_dir_all(path.join("sub")).unwrap();
+        fs::write(path.join("busy.txt"), b"partial download").unwrap();
+        fs::write(path.join("sub/deep.txt"), b"x").unwrap();
+        clear_before_fallback(&path);
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+
+        // 3) Unix：删除被拒（只读目录）同样只是警告 —— 不返回错误、不中断回退
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = base.path().join("locked");
+            fs::create_dir_all(&locked).unwrap();
+            // 能力探测：只读目录**挡不住**删除时（root 会忽略目录写权限，Linux CI 与容器
+            // 常以 root 运行）本用例走不到失败分支，此时跳过断言，避免在 CI 上假红。
+            fs::write(locked.join("probe.txt"), b"x").unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+            let enforced = fs::remove_file(locked.join("probe.txt")).is_err();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+            if enforced {
+                fs::write(locked.join("busy.txt"), b"x").unwrap();
+                fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+                clear_before_fallback(&locked);
+                assert!(
+                    locked.join("busy.txt").exists(),
+                    "只读目录挡住了删除，这一步走的应是失败分支"
+                );
+                fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+    }
+
+    /// 回归（F-5）：注入清理失败（模拟文件被占用）——只 warn，不 panic、不返回错误，
+    /// 否则多源回退会在「上一源半成品删不掉」时整体失效。
+    #[test]
+    fn injected_cleanup_failure_only_warns() {
+        let base = tempfile::tempdir().unwrap();
+        let path = base.path().join("install");
+        let calls = std::cell::Cell::new(0u32);
+        clear_before_fallback_with(&path, |p| {
+            assert_eq!(p, path.as_path());
+            calls.set(calls.get() + 1);
+            Err(anyhow::anyhow!("模拟占用"))
+        });
+        assert_eq!(calls.get(), 1, "清理动作应被调用一次");
+
+        // 成功的清理同样不返回值（调用点保持 `clear_before_fallback(path);` 不变）
+        clear_before_fallback_with(&path, |_| Ok(()));
     }
 }

@@ -76,6 +76,106 @@ mod tests {
         assert_eq!(fs::read_to_string(root.path().join("node-apps/before/before.js")).unwrap(), "original");
         assert!(!root.path().join("node-apps/after").exists());
     }
+
+    /// 回归（H-1）：回滚某一步失败时，其余步骤仍必须执行。
+    /// 场景：删除新入口失败（Windows 被杀软/索引占用很常见）时，原始入口必须从 .bak 还原、
+    /// 目录必须改回原名，并在失败列表里写明保留路径。
+    #[test]
+    fn rollback_keeps_going_after_a_failed_step() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("node-apps");
+        let from = base.join("before");
+        let to = base.join("after");
+        fs::create_dir_all(&to).unwrap();
+        let original = to.join("before.js");
+        let backup = to.join(".old.bak");
+        fs::write(&backup, "original").unwrap();
+        // 新入口用同名目录占位：remove_file 在 Unix/Windows 都必然失败。
+        let target = to.join("after.js");
+        fs::create_dir(&target).unwrap();
+
+        let failures = rollback_entry(true, true, true, &target, &backup, &original, &to, &from);
+        assert_eq!(failures.len(), 1, "只有删除新入口这一步应失败: {failures:?}");
+        assert!(failures[0].contains(&target.display().to_string()));
+        // 原始入口已从 .bak 还原，并随目录改回原名一起回到 node-apps/before/before.js
+        assert_eq!(fs::read_to_string(from.join("before.js")).unwrap(), "original");
+        assert!(!backup.exists());
+        assert!(from.is_dir(), "应用目录必须改回原名");
+        assert!(!to.exists());
+    }
+
+    /// 回归（P0）：入口复制走 NamedTempFile 的已打开句柄，不二次打开同一路径。
+    /// 复制完成后入口内容正确，且目录内不残留临时文件，换名后仍保持可覆盖（0644/非只读）。
+    #[test]
+    fn replace_entry_keeps_uploaded_entry_and_leaves_no_temp_files() {
+        let root = tempfile::tempdir().unwrap();
+        let m = manager(root.path(), false);
+        let upload = root.path().join("uploaded.js");
+        fs::write(&upload, "new entry").unwrap();
+        let mut params: UpdateNodeAppParams = from_value(json!({"name": "before"})).unwrap();
+        params.entry_path = Some(upload.to_string_lossy().into_owned());
+        let app = m.update("id", params).unwrap();
+        let entry = root.path().join(&app.entry_path);
+        assert_eq!(fs::read_to_string(&entry).unwrap(), "new entry");
+        let names: Vec<String> = fs::read_dir(entry.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().all(|n| !n.ends_with(".bak")), "备份应已清理: {names:?}");
+        assert_eq!(names.iter().filter(|n| n.ends_with(".js")).count(), 1);
+        // 入口文件必须可覆盖（下一次换包要能写进去），Unix 上即非 0600 的只读态
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&entry).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o644, "入口应被归一为 0644");
+        }
+    }
+}
+
+/// 回滚 `replace_entry` 已做的文件操作：删新入口 → 还原原始入口 → 目录改回原名。
+///
+/// 每一步独立捕获错误并继续尝试，返回未能完成的步骤（含保留路径），由调用方合并进错误信息。
+/// 不在中途 `?` 返回：任一步失败就短路会让后面两步都不执行，原始入口滞留在 `.bak` /
+/// 目录停在改名后的位置，内存与清单却仍指旧路径，Node 应用直接起不来。
+fn rollback_entry(
+    installed: bool,
+    moved: bool,
+    renamed: bool,
+    target: &Path,
+    backup: &Path,
+    original: &Path,
+    to: &Path,
+    from: &Path,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    if installed {
+        if let Err(e) = fs::remove_file(target) {
+            failures.push(format!(
+                "删除新入口 {} 失败: {e}（请手工删除，否则入口文件与新清单不一致）",
+                target.display()
+            ));
+        }
+    }
+    if moved {
+        if let Err(e) = fs::rename(backup, original) {
+            failures.push(format!(
+                "还原原始入口 {} 失败: {e}（原始入口保留在 {}，请手工改回）",
+                original.display(),
+                backup.display()
+            ));
+        }
+    }
+    if renamed {
+        if let Err(e) = fs::rename(to, from) {
+            failures.push(format!(
+                "应用目录改回 {} 失败: {e}（目录当前为 {}）",
+                from.display(),
+                to.display()
+            ));
+        }
+    }
+    failures
 }
 
 impl NodeAppManager {
@@ -276,12 +376,27 @@ impl NodeAppManager {
         let to = base.join(&app.name);
         let renamed = old.name != app.name;
         if renamed && to.try_exists()? {
-            anyhow::ensure!(from.canonicalize()? == to.canonicalize()?, "目标应用目录已存在");
+            // 先确认源目录在，才能区分「目标已存在」与「源目录缺失」；
+            // 直接 canonicalize()? 会因源不存在报 io 错误，掩盖真正的冲突原因。
+            anyhow::ensure!(
+                from.try_exists()? && from.canonicalize()? == to.canonicalize()?,
+                "目标应用目录已存在: {}",
+                to.display()
+            );
         }
         let source = upload.map(PathBuf::from).unwrap_or_else(|| root.join(&old.entry_path));
-        let staged = tempfile::NamedTempFile::new_in(&base)?;
-        fs::copy(&source, staged.path()).map_err(|e| anyhow::anyhow!("复制入口文件失败: {e}"))?;
-        paths::relax_file_permissions(staged.path());
+        let mut staged = tempfile::NamedTempFile::new_in(&base)?;
+        // 写已打开的句柄：Windows 下 NamedTempFile 是独占句柄，fs::copy(_, staged.path())
+        // 会以第二句柄重开同一路径 → Sharing Violation（os error 32）。
+        {
+            let mut input = fs::File::open(&source)
+                .map_err(|e| anyhow::anyhow!("打开入口文件失败 {}: {e}", source.display()))?;
+            std::io::copy(&mut input, staged.as_file_mut())
+                .map_err(|e| anyhow::anyhow!("复制入口文件失败: {e}"))?;
+        }
+        // 入口是部署产物，需可读可覆盖（Unix 0644 / Windows 清只读）。
+        // 走句柄而不是路径：独占句柄期间按路径设置属性会被拒绝且静默失败。
+        paths::relax_handle_permissions(staged.as_file());
         if renamed {
             fs::rename(&from, &to)?;
         }
@@ -299,20 +414,22 @@ impl NodeAppManager {
             installed = true;
             commit()
         })();
-        if result.is_err() {
-            if installed {
-                fs::remove_file(&target)?;
+        if let Err(error) = result {
+            // 回滚逐步尝试、互不短路：Windows 上删除/改名常被索引或杀软占用，
+            // 若第一步失败就 `?` 返回，后面的还原全部跳过 → 入口滞留在 .bak、
+            // 目录已改名、内存与清单仍指旧路径，应用彻底起不来。
+            let failures = rollback_entry(installed, moved, renamed, &target, &backup, &original, &to, &from);
+            if failures.is_empty() {
+                return Err(error);
             }
-            if moved {
-                fs::rename(&backup, &original)?;
-            }
-            if renamed {
-                fs::rename(&to, &from)?;
-            }
-        } else if moved {
-            let _ = fs::remove_file(backup);
+            anyhow::bail!("{error:#}；回滚未完成：{}", failures.join("；"));
         }
-        result
+        if moved {
+            if let Err(e) = fs::remove_file(&backup) {
+                tracing::warn!(path = %backup.display(), error = %e, "入口替换成功，旧入口备份清理失败");
+            }
+        }
+        Ok(())
     }
 
     pub fn delete(&self, id: &str) -> bool {
