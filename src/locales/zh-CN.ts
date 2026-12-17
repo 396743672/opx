@@ -184,7 +184,7 @@ export default {
   setupPortBusy: '端口被占用，请换一个',
   setupLan: '允许局域网访问',
   setupLanRisk: '警告：HTTP 为明文传输，局域网内设备可嗅探令牌，请仅在可信网络中开启',
-  setupLanOffHint: '关闭后仅服务器本机可访问；远程管理可用 SSH 隧道：ssh -L 17580:127.0.0.1:17580 user@server',
+  setupLanOffHint: '关闭后仅服务器本机可访问；远程管理可用 SSH 隧道：ssh -L 17580:127.0.0.1:17580 user{\'@\'}server',
   setupFwAllowed: '系统防火墙已放行 {port}/tcp',
   setupFwNotAllowed: '系统防火墙尚未放行 {port}/tcp，完成后可在「端口与防火墙」页一键放行',
   setupFwNoBackend: '未检测到 ufw / firewalld；若启用了其它防火墙，请手动放行 {port}/tcp',
@@ -334,10 +334,10 @@ export default {
   remoteHintMysqlLocalOnly:
     '当前监听 {bind}：只有本机能连。改成对外地址（如 {address}）并重启后才能被外部访问。',
   remoteHintMysqlNeedGrant:
-    'MySQL 只允许 root@localhost 登录，外部客户端会报 1130 Host is not allowed。可在实例内创建允许远程登录的同名账号（密码沿用初始化密码）。',
+    'MySQL 只允许 root{\'@\'}localhost 登录，外部客户端会报 1130 Host is not allowed。可在实例内创建允许远程登录的同名账号（密码沿用初始化密码）。',
   remoteHintMysqlGrant: '允许 root 远程登录',
   remoteHintMysqlGranting: '授权中…',
-  remoteHintMysqlGranted: '已允许 root 从任意主机登录（root@\'%\'）',
+  remoteHintMysqlGranted: '已允许 root 从任意主机登录（root{\'@\'}\'%\'）',
   remoteHintRedisLocalOnly: '当前监听 {bind}：只有本机能连。改成对外地址（如 {address}）并重启后才能被外部访问。',
   remoteHintRedisProtected:
     '保护模式开着且没有访问密码：Redis 会拒绝所有非本机连接（DENIED … protected mode）。可设置访问密码，或关闭保护模式。',

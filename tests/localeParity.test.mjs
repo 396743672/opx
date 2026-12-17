@@ -220,3 +220,21 @@ test('every i18n: key referenced by Rust sources exists in both locales', () => 
     .map(([key, where]) => `${key} (used at ${where.replace(root, '')})`)
   assert.deepEqual(missing, [], 'Rust i18n keys missing from zh-CN/en-US locales')
 })
+
+// 运行时编译守卫：字面量 @ 必须写成 {'@'}，否则 vue-i18n 的 createCompileError
+// 打出 code 10（INVALID_LINKED_FORMAT）→ 全局 errorHandler 弹「运行出错 10」+ 白屏。
+// tsc/vite 抓不到（消息是字符串，只有渲染时才编译）。这里直接以子进程调用
+// scripts/check-i18n.mjs（build 也用它），保证 build 与 node --test 单一逻辑源。
+test('all locale messages compile without vue-i18n runtime errors', async () => {
+  const { spawnSync } = await import('node:child_process')
+  const root = fileURLToPath(new URL('..', import.meta.url))
+  const res = spawnSync(process.execPath, ['scripts/check-i18n.mjs'], {
+    cwd: root,
+    encoding: 'utf8',
+  })
+  assert.equal(
+    res.status,
+    0,
+    `i18n 消息编译校验失败（字面量 @ 要写成 {'@'}）:\n${res.stdout}\n${res.stderr}`,
+  )
+})

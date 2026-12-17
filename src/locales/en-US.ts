@@ -184,7 +184,7 @@ export default {
   setupPortBusy: 'Port is in use, pick another one',
   setupLan: 'Allow LAN access',
   setupLanRisk: 'Warning: HTTP is plaintext — devices on the LAN can sniff the token. Enable only on trusted networks',
-  setupLanOffHint: 'When off, only the server itself can access; for remote management use an SSH tunnel: ssh -L 17580:127.0.0.1:17580 user@server',
+  setupLanOffHint: 'When off, only the server itself can access; for remote management use an SSH tunnel: ssh -L 17580:127.0.0.1:17580 user{\'@\'}server',
   setupFwAllowed: 'System firewall allows {port}/tcp',
   setupFwNotAllowed:
     'System firewall does not allow {port}/tcp yet — allow it from the Ports & Firewall page after finishing',
@@ -337,10 +337,10 @@ export default {
   remoteHintMysqlLocalOnly:
     'Currently listening on {bind}: local only. Switch to an external address (e.g. {address}) and restart.',
   remoteHintMysqlNeedGrant:
-    "MySQL only allows root@localhost, so remote clients get 1130 Host is not allowed. Create a matching account that allows remote hosts (same password as the init password).",
+    "MySQL only allows root{'@'}localhost, so remote clients get 1130 Host is not allowed. Create a matching account that allows remote hosts (same password as the init password).",
   remoteHintMysqlGrant: 'Allow remote root login',
   remoteHintMysqlGranting: 'Granting…',
-  remoteHintMysqlGranted: "root is now allowed to log in from any host (root@'%')",
+  remoteHintMysqlGranted: "root is now allowed to log in from any host (root{'@'}'%')",
   remoteHintRedisLocalOnly:
     'Currently listening on {bind}: local only. Switch to an external address (e.g. {address}) and restart.',
   remoteHintRedisProtected:
