@@ -74,7 +74,7 @@ pub fn build_registry<R: tauri::Runtime>(handle: &tauri::AppHandle<R>) -> Regist
 
     // ===== system（3；app_version 为桌面专属不挂）=====
     reg.register("system_info", |_ctx, _args| {
-        Box::pin(async move { val(system::system_info()) })
+        Box::pin(async move { ok(system::system_info().await) })
     });
     reg.register("get_last_startup_report", |_ctx, _args| {
         Box::pin(async move { val(system::get_last_startup_report()) })

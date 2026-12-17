@@ -1,8 +1,19 @@
 use opx_core::models::system::SystemInfo;
 
+/// 采样一次含 WMI/PDH/DXGI 同步调用（本机实测 p50 781ms、冷启动 2946ms）。
+/// Tauri 同步命令跑在 UI 主线程，必须移到 blocking 线程池；invoke 的调用方式不变。
+async fn on_blocking_pool<T>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, String>
+where
+    T: Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|err| format!("system sampler task failed: {err}"))
+}
+
 #[tauri::command]
-pub fn system_info() -> SystemInfo {
-    opx_core::services::system_monitor::info::sample_system()
+pub async fn system_info() -> Result<SystemInfo, String> {
+    on_blocking_pool(opx_core::services::system_monitor::info::sample_system).await
 }
 
 /// 最近一次应用启动编排报告（无记录返回 null，前端展示空态）
@@ -57,5 +68,44 @@ pub fn list_local_addresses() -> LocalAddressList {
             .collect(),
         effective: netutils::default_service_bind(),
         configured,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// 回归：命令的重活必须离开调用线程（Tauri 同步命令会占用 UI 主线程）。
+    #[tokio::test]
+    async fn blocking_work_does_not_run_on_calling_thread() {
+        let caller = std::thread::current().id();
+        let worker = on_blocking_pool(move || std::thread::current().id())
+            .await
+            .expect("blocking task must join");
+        assert_ne!(caller, worker);
+    }
+
+    /// 回归：await system_info 期间，调用方自己的单线程 executor 仍可推进其它任务。
+    #[tokio::test(flavor = "current_thread")]
+    async fn awaiting_system_info_does_not_stall_the_executor() {
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let counter = ticks.clone();
+        let ticker = tokio::spawn(async move {
+            loop {
+                counter.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+
+        let before = ticks.load(Ordering::Relaxed);
+        let info = system_info().await.expect("system_info must succeed");
+        let after = ticks.load(Ordering::Relaxed);
+        ticker.abort();
+
+        assert!(after > before, "采样阻塞了调用方 executor（同步命令回归）");
+        assert!(info.cpu_count > 0 || info.memory_total > 0);
     }
 }

@@ -1,7 +1,6 @@
 use once_cell::sync::Lazy;
 use std::sync::Mutex;
-use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 use sysinfo::{CpuRefreshKind, Disks, MemoryRefreshKind, Networks, RefreshKind, System};
 
 use crate::models::system::{
@@ -22,9 +21,10 @@ fn new_cpu_mem_system() -> System {
             .with_cpu(CpuRefreshKind::everything())
             .with_memory(MemoryRefreshKind::everything()),
     );
-    // sysinfo CPU usage is a delta between two refreshes. Keep the initial
-    // probe separate so the first user-visible sample is meaningful.
-    thread::sleep(Duration::from_millis(200));
+    // sysinfo 的 CPU 占用是两次刷新间的增量，原本在这里 sleep(200ms) 建立基线，
+    // 但两个 CollectorState 的初始化都在启动路径上，合计阻塞 400ms。采样间隔
+    // 是 1s（recorder 30s），首个样本即使为 0% 也会在下一轮恢复真实值，
+    // 不值得用启动卡顿换一次精确读数。
     system.refresh_cpu_usage();
     system.refresh_memory();
     system
@@ -277,6 +277,19 @@ fn collect_system_info(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
+
+    /// 回归：采集器初始化不得再为 CPU 基线 sleep 200ms（FAST + SLOW 共 400ms 启动阻塞）。
+    #[test]
+    fn collector_init_does_not_sleep_on_startup_path() {
+        let start = Instant::now();
+        let _system = new_cpu_mem_system();
+        assert!(
+            start.elapsed() < Duration::from_millis(150),
+            "采集器初始化耗时 {:?}，200ms sleep 回归了启动路径",
+            start.elapsed()
+        );
+    }
 
     #[test]
     fn stable_device_keys_include_kind_and_identity() {
@@ -296,5 +309,58 @@ mod tests {
             return None;
         }
         Some(((current - previous) as u128 * 1_000 / elapsed_ms as u128) as u64)
+    }
+
+    /// 计时 probe（默认不跑）：`cargo test -p opx-core --lib perf_probe_windows_sampler_breakdown -- --ignored --nocapture --test-threads=1`
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "计时 probe：量化 Windows 采样路径各段耗时"]
+    fn perf_probe_windows_sampler_breakdown() {
+        use std::time::Instant;
+
+        fn time<T>(label: &str, rounds: usize, mut f: impl FnMut() -> T) {
+            let mut samples = Vec::with_capacity(rounds);
+            for _ in 0..rounds {
+                let start = Instant::now();
+                let _ = f();
+                samples.push(start.elapsed().as_millis() as u64);
+            }
+            samples.sort_unstable();
+            println!(
+                "{label}: n={rounds} min={} p50={} max={} ms",
+                samples[0],
+                samples[samples.len() / 2],
+                samples[samples.len() - 1]
+            );
+        }
+
+        time("cold sample_system", 1, sample_system);
+        time("sample_system", 5, sample_system);
+        time("cold sample_system_slow", 1, sample_system_slow);
+        time(
+            "specs::collect",
+            5,
+            crate::services::system_monitor::specs::collect,
+        );
+        time(
+            "sample_cpu_frequency",
+            5,
+            || crate::services::system_monitor::windows_telemetry::sample_cpu_frequency(Some(3000)),
+        );
+        time(
+            "sample_disk_io",
+            5,
+            crate::services::system_monitor::windows_telemetry::sample_disk_io,
+        );
+        time(
+            "sample_cpu_power",
+            5,
+            crate::services::system_monitor::windows_telemetry::sample_cpu_power,
+        );
+        time(
+            "sample_gpus",
+            5,
+            crate::services::system_monitor::windows_gpu::sample_gpus,
+        );
     }
 }

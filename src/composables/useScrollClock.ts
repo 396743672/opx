@@ -1,6 +1,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useSettingsStore } from '@/stores/settings'
 import { chartLagMs, chartWindow, collectIntervalMs } from '@/utils/liveChart'
+import { appBooting } from '@/composables/appBooting'
 
 type ClockMode = 'fluid' | 'balanced' | 'pixel' | 'off'
 
@@ -28,6 +29,9 @@ export function useScrollClock() {
   let frameId: number | null = null
   let lastPaint = 0
   let disposed = false
+  // 后台标签页 / 最小化窗口不跑 rAF：Tauri 内置 webview 不会像浏览器标签页那样
+  // 可靠地自动降频，常驻 rAF 会和白屏拖动争抢主线程。
+  let hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden'
 
   function mode(): ClockMode {
     const value = settingsStore.settings?.monitor_animation_mode ?? 'balanced'
@@ -67,7 +71,9 @@ export function useScrollClock() {
   }
 
   function schedule() {
-    if (disposed || frameId !== null || refreshHz() <= 0) return
+    // 遮罩期、不可见、无数据都早返回，避免启动空转与后台常驻刷新。
+    if (disposed || appBooting.value || hidden || frameId !== null || refreshHz() <= 0 || !latest)
+      return
     frameId = window.requestAnimationFrame(tick)
   }
 
@@ -113,11 +119,55 @@ export function useScrollClock() {
     },
   )
 
+  function onVisibilityChange() {
+    hidden = document.visibilityState === 'hidden'
+    if (hidden) {
+      // 隐藏：取消在途帧，彻底停掉循环，而不是等浏览器偶然降频。
+      if (frameId !== null) {
+        window.cancelAnimationFrame(frameId)
+        frameId = null
+      }
+      return
+    }
+    // 恢复可见：把右沿补到当前时刻后重新排帧（新采样到达时 accept 也会补一帧）。
+    publish(clockEnd(performance.now()))
+    schedule()
+  }
+
+  // 启动遮罩升降：盖上时取消在途帧，撤下时把右沿补到当前时刻并立即重新排帧。
+  // sync 刷新确保遮罩解除当帧就续上时钟，不依赖调度器下一拍。
+  watch(
+    appBooting,
+    (value) => {
+      if (value) {
+        if (frameId !== null) {
+          window.cancelAnimationFrame(frameId)
+          frameId = null
+        }
+        return
+      }
+      publish(clockEnd(performance.now()))
+      schedule()
+    },
+    { flush: 'sync' },
+  )
+
+  // setup 阶段同步注册即可（组件 setup 一定同步执行）；不依赖 onMounted 的时机，
+  // 既保证 mounted 前就收到可见性变化，也让 composable 脱离组件可被独立验证。
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibilityChange)
+  }
+
   onMounted(schedule)
   onUnmounted(() => {
     disposed = true
-    if (frameId !== null) window.cancelAnimationFrame(frameId)
-    frameId = null
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
+    if (frameId !== null) {
+      window.cancelAnimationFrame(frameId)
+      frameId = null
+    }
   })
 
   return { end, intervalSetting, spanMs, windowLabel, accept }

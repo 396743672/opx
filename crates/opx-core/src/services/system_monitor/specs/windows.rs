@@ -2,12 +2,13 @@
 //!
 //! 约定：
 //! - 静态信息（插槽、缓存、内存条规格）进程内只查一次并缓存；
-//! - 每次采样只查会变的计数（进程 / 线程 / 句柄 / 已提交 / 分页池）；
+//! - 会变的 WMI 计数（进程 / 线程 / 句柄 / 已提交 / 分页池）按 TTL 缓存；
 //! - WMI 不可用（COM 初始化失败、被裁剪的精简系统）时全部留空，不影响其它采样。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use wmi::{COMLibrary, Variant, WMIConnection, WMIError};
@@ -21,14 +22,61 @@ struct StaticSpecs {
     memory: MemorySpec,
 }
 
+/// 前端默认 1000ms 采样；动态字段不进折线图，2s（两个采样周期）让 WMI 建连 +
+/// 4 条查询减半。最坏新鲜度损失 1s，换来的是每秒少一次数百毫秒的系统级查询。
+const DYNAMIC_TTL: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct DynamicSpecsCache {
+    refreshed_at: Option<Instant>,
+    specs: SystemSpecs,
+}
+
+impl DynamicSpecsCache {
+    /// `now` 由调用方传入，便于用固定时钟验证 TTL 边界。
+    fn get(&mut self, now: Instant, refresh: impl FnOnce() -> SystemSpecs) -> SystemSpecs {
+        let stale = self
+            .refreshed_at
+            .is_none_or(|at| now.duration_since(at) >= DYNAMIC_TTL);
+        if stale {
+            self.specs = refresh();
+            self.refreshed_at = Some(now);
+        }
+        self.specs.clone()
+    }
+}
+
+static DYNAMIC_CACHE: OnceLock<Mutex<DynamicSpecsCache>> = OnceLock::new();
+
+fn dynamic_specs() -> SystemSpecs {
+    let mut cache = DYNAMIC_CACHE
+        .get_or_init(|| Mutex::new(DynamicSpecsCache::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.get(Instant::now(), || {
+        let mut fresh = SystemSpecs::default();
+        if let Some(conn) = connect() {
+            collect_dynamic(&conn, &mut fresh);
+        }
+        fresh
+    })
+}
+
 pub(super) fn collect(specs: &mut SystemSpecs) {
     let cached = static_specs();
     specs.cpu = cached.cpu;
     specs.memory = cached.memory;
 
-    if let Some(conn) = connect() {
-        collect_dynamic(&conn, specs);
-    }
+    let dynamic = dynamic_specs();
+    specs.cpu.processes = dynamic.cpu.processes;
+    specs.cpu.threads = dynamic.cpu.threads;
+    specs.cpu.handles = dynamic.cpu.handles;
+    specs.memory.available = dynamic.memory.available;
+    specs.memory.committed_total = dynamic.memory.committed_total;
+    specs.memory.committed_used = dynamic.memory.committed_used;
+    specs.memory.cached = dynamic.memory.cached;
+    specs.memory.paged_pool = dynamic.memory.paged_pool;
+    specs.memory.non_paged_pool = dynamic.memory.non_paged_pool;
 
     // 免提权 Win32/PDH 补齐 WMI 缺失或误报的字段：这些值优先于 WMI。
     if let Some(counts) = super::super::windows_telemetry::sample_performance_counts() {
@@ -326,6 +374,35 @@ fn form_factor_name(code: u64) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 回归：TTL 内复用缓存，到期才重查 WMI（用注入时钟，不依赖真实等待）。
+    #[test]
+    fn dynamic_specs_cache_refreshes_only_after_ttl() {
+        let mut cache = DynamicSpecsCache::default();
+        let base = Instant::now();
+        let fetches = AtomicU32::new(0);
+        let mut refresh = || {
+            let n = fetches.fetch_add(1, Ordering::Relaxed) + 1;
+            let mut specs = SystemSpecs::default();
+            specs.cpu.processes = Some(n);
+            specs
+        };
+
+        assert_eq!(cache.get(base, &mut refresh).cpu.processes, Some(1));
+        assert_eq!(
+            cache
+                .get(base + Duration::from_millis(1_999), &mut refresh)
+                .cpu
+                .processes,
+            Some(1)
+        );
+        assert_eq!(fetches.load(Ordering::Relaxed), 1, "TTL 内不应重查 WMI 动态字段");
+        assert_eq!(
+            cache.get(base + DYNAMIC_TTL, &mut refresh).cpu.processes,
+            Some(2)
+        );
+        assert_eq!(fetches.load(Ordering::Relaxed), 2, "TTL 到期必须重查一次");
+    }
 
     #[test]
     fn memory_type_codes_match_smbios() {

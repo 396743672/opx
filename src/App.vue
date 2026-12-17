@@ -40,6 +40,7 @@ import ToastHost from '@/components/ToastHost.vue'
 import TokenGate from '@/components/TokenGate.vue'
 import { useSettingsStore } from '@/stores/settings'
 import { useSystemStore } from '@/stores/system'
+import { appBooting } from '@/composables/appBooting'
 import { useLifecycleStore } from '@/modules/software-manager/stores/lifecycle'
 import { useLockStore } from '@/stores/lock'
 import { invoke } from '@/utils/ipc'
@@ -59,8 +60,8 @@ const { t } = useI18n()
 
 const showCloseDialog = ref(false)
 const showStopProgress = ref(false)
-/** 启动加载态：设置加载 + 首次系统数据就绪前显示遮罩 */
-const booting = ref(true)
+/** 启动加载态：与图表 rAF 时钟共享，设置加载完成即解除（骨架首屏） */
+const booting = appBooting
 
 // Web 模式且未持有 token（D3）：展示令牌输入页；HTTP 通道 401 时同样唤起
 const transport = getTransport()
@@ -150,23 +151,15 @@ onMounted(async () => {
     }
   })
 
-  // 监听首次系统数据就绪，解除启动遮罩
-  const stopBootWatch = watch(
-    () => systemStore.systemInfo,
-    (info) => {
-      if (info) {
-        booting.value = false
-        stopBootWatch()
-      }
-    }
-  )
-  // 超时兜底：3s 后强制解除，避免后端异常导致永久白屏
+  // 超时兜底：3s 后强制解除，避免设置加载异常导致永久白屏（正常路径已不依赖它）
   const bootTimeout = window.setTimeout(() => {
     booting.value = false
-    stopBootWatch()
   }, 3000)
 
   await settingsStore.loadSettings()
+  // 骨架首屏：设置就绪即解除遮罩，不等 ~2.6s 的冷首采样；DashboardPage 自带骨架承接首屏，
+  // systemInfo 到达后自动填充。图表时钟通过 appBooting 同步暂停/恢复，遮罩期不空转。
+  booting.value = false
   // 首启引导（安装引导设计 §5）：新装（first_run_done=false）强制进入 /setup；
   // 存量安装该字段为 null（升级豁免）。watch 持续兜底，防止引导前手动改路由绕过。
   if (settingsStore.settings?.first_run_done === false) {
@@ -180,7 +173,7 @@ onMounted(async () => {
       }
     },
   )
-  // 启动系统数据轮询（首次 fetchAll 完成后 watch 会触发解除遮罩）
+  // 启动系统数据轮询（首屏已在设置加载完成后解除遮罩，此处仅开始采样）
   systemStore.startPolling()
 
   unlistenClose = await listen('close-requested', () => {
