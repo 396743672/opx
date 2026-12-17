@@ -237,6 +237,36 @@
                 />
                 <div class="text-muted text-sm">{{ $t('stopTimeoutHint') }}</div>
               </div>
+
+              <div class="field actuator-settings">
+                <div class="field-label">{{ $t('actuatorSettings') }}</div>
+                <input
+                  class="input input-mono"
+                  v-model.trim="form.actuator_url"
+                  :placeholder="$t('actuatorUrlPlaceholder')"
+                />
+                <div class="text-muted text-sm">{{ $t('actuatorUrlHint') }}</div>
+                <input
+                  class="input"
+                  v-model.trim="form.actuator_username"
+                  :placeholder="$t('actuatorUsernamePlaceholder')"
+                />
+                <input
+                  class="input"
+                  type="password"
+                  v-model="actuatorPassword"
+                  :placeholder="$t('actuatorPasswordPlaceholder')"
+                  autocomplete="new-password"
+                />
+                <div v-if="props.app?.actuator_password_set" class="text-muted text-sm">
+                  {{ $t('actuatorPasswordSaved') }}
+                </div>
+                <label v-if="props.app?.actuator_password_set" class="checkbox-label">
+                  <input type="checkbox" v-model="clearActuatorPassword" class="checkbox" />
+                  {{ $t('actuatorClearPassword') }}
+                </label>
+                <div class="text-muted text-sm">{{ $t('actuatorCredentialHint') }}</div>
+              </div>
             </div>
           </details>
         </div>
@@ -453,8 +483,12 @@ const form = reactive({
   jdk_type: '',
   stop_timeout_secs: 30,
   local_ip: '',
+  actuator_url: '',
+  actuator_username: '',
 })
 
+const actuatorPassword = ref('')
+const clearActuatorPassword = ref(false)
 const programArgsText = ref('')
 
 /** 选 jar 时探测到的元信息（Spring Boot 版本 / 所需 JDK），仅用于提示，不参与提交 */
@@ -600,6 +634,8 @@ onMounted(async () => {
     form.jdk_type = props.app.jdk_type
     form.stop_timeout_secs = props.app.stop_timeout_secs
     form.local_ip = props.app.local_ip ?? ''
+    form.actuator_url = props.app.actuator_url ?? ''
+    form.actuator_username = props.app.actuator_username ?? ''
     programArgsText.value = props.app.program_args.join('\n')
 
     const parsed = parseJvmOpts(props.app.jvm_opts)
@@ -772,6 +808,9 @@ async function save() {
         group: form.group,
         stop_timeout_secs: form.stop_timeout_secs,
         local_ip: form.local_ip,
+        actuator_url: form.actuator_url,
+        actuator_username: form.actuator_username,
+        actuator_password: clearActuatorPassword.value ? '' : (actuatorPassword.value || undefined),
       })
       emit('saved', updated)
     } else {
@@ -793,6 +832,9 @@ async function save() {
         group: form.group,
         stop_timeout_secs: form.stop_timeout_secs,
         local_ip: form.local_ip,
+        actuator_url: form.actuator_url,
+        actuator_username: form.actuator_username,
+        actuator_password: actuatorPassword.value || undefined,
       })
       emit('saved', created)
     }

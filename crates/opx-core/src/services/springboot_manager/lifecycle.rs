@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use std::sync::Arc;
 
@@ -7,6 +7,7 @@ use crate::event::{EventSink, EventSinkExt};
 use crate::models::software::SoftwareStatus;
 use crate::models::springboot::AppStatus;
 use crate::services::springboot_manager::SpringBootManager;
+use crate::services::springboot_credentials;
 use crate::services::software_manager::lifecycle;
 use crate::services::software_manager::SoftwareManager;
 use crate::utils::process::hidden;
@@ -155,6 +156,12 @@ pub async fn start_app(
     if let Some(p) = app.port { cmd.arg(format!("--server.port={}", p)); }
     if !app.profile.is_empty() { cmd.arg(format!("--spring.profiles.active={}", app.profile)); }
     for arg in &app.program_args { cmd.arg(arg); }
+    if should_inject_graceful_shutdown(&app, springboot_mgr) {
+        cmd.arg("--server.shutdown=graceful");
+        tracing::info!(app_id, "Spring Boot 未配置 server.shutdown，已临时追加 graceful");
+    } else if spring_boot_supports_graceful(app.spring_boot_version.as_deref()) {
+        tracing::info!(app_id, "检测到用户已配置 server.shutdown，保持原参数");
+    }
     // 注入环境变量：全局 → 分组 → 应用（同名覆盖）
     for (k, v) in springboot_mgr.get_global_env_vars() { cmd.env(k, v); }
     if let Some(ref group) = app.group {
@@ -240,6 +247,236 @@ pub async fn start_app(
     Err("应用启动超时（5min），PID 仍存活但未就绪，请检查日志和端口配置".to_string())
 }
 
+/// Spring Boot 2.3 起支持 server.shutdown=graceful。
+fn spring_boot_supports_graceful(version: Option<&str>) -> bool {
+    let Some(version) = version else { return false };
+    let mut parts = version.trim().split('.');
+    let Some(major) = parts.next().and_then(|v| v.parse::<u32>().ok()) else { return false };
+    let minor = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+    major > 2 || (major == 2 && minor >= 3)
+}
+
+fn has_server_shutdown_arg(args: &[String]) -> bool {
+    args.iter().enumerate().any(|(index, arg)| {
+        let trimmed = arg.trim();
+        trimmed == "--server.shutdown"
+            || trimmed.starts_with("--server.shutdown=")
+            || (trimmed == "--server.shutdown" && args.get(index + 1).is_some())
+    })
+}
+
+fn has_server_shutdown_sysprop(opts: &[String]) -> bool {
+    opts.iter().any(|opt| opt.trim().starts_with("-Dserver.shutdown="))
+}
+
+fn has_server_shutdown_env(env_vars: &[(String, String)]) -> bool {
+    env_vars
+        .iter()
+        .any(|(key, _value)| key.trim().eq_ignore_ascii_case("SERVER_SHUTDOWN"))
+}
+
+fn should_inject_graceful_shutdown(
+    app: &crate::models::springboot::SpringBootApp,
+    manager: &SpringBootManager,
+) -> bool {
+    if !spring_boot_supports_graceful(app.spring_boot_version.as_deref())
+        || has_server_shutdown_arg(&app.program_args)
+        || has_server_shutdown_sysprop(&app.jvm_opts)
+        || has_server_shutdown_env(&app.env_vars)
+    {
+        return false;
+    }
+    if has_server_shutdown_env(&manager.get_global_env_vars()) {
+        return false;
+    }
+    if let Some(group) = app.group.as_deref() {
+        if has_server_shutdown_env(&manager.get_group_env_vars(group)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// 只允许访问本机回环地址，避免把“停止应用”配置成远程 HTTP 操作。
+fn actuator_url(app: &crate::models::springboot::SpringBootApp) -> Result<Option<reqwest::Url>, String> {
+    let raw = if app.actuator_url.trim().is_empty() {
+        let Some(port) = app.port else { return Ok(None) };
+        format!("http://127.0.0.1:{port}/actuator/shutdown")
+    } else {
+        app.actuator_url.trim().to_string()
+    };
+    let mut url = reqwest::Url::parse(&raw).map_err(|e| format!("Actuator 地址无效: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("Actuator 地址只支持 http 或 https".to_string());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("Actuator 地址不能内嵌用户名或密码，请使用认证配置".to_string());
+    }
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    if !matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") {
+        return Err("Actuator 地址必须是本机回环地址（127.0.0.1、localhost 或 ::1）".to_string());
+    }
+    if url.path().is_empty() || url.path() == "/" {
+        url.set_path("/actuator/shutdown");
+    }
+    Ok(Some(url))
+}
+
+/// Actuator 只负责发起关闭；进程是否真正退出仍由 PID 轮询确认。
+async fn request_actuator_shutdown(app: &crate::models::springboot::SpringBootApp) -> bool {
+    let Some(url) = (match actuator_url(app) {
+        Ok(value) => value,
+        Err(reason) => {
+            tracing::warn!(app_id = %app.id, reason = %reason, "Actuator 停止地址不可用，继续后备停止流程");
+            return false;
+        }
+    }) else {
+        return false;
+    };
+    let client = match reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_millis(750))
+        .timeout(Duration::from_millis(1500))
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => {
+            tracing::warn!(app_id = %app.id, %error, "Actuator HTTP 客户端创建失败");
+            return false;
+        }
+    };
+
+    let password = if app.actuator_username.trim().is_empty() {
+        None
+    } else {
+        match springboot_credentials::get_password(&app.id) {
+            Ok(password) => password,
+            Err(error) => {
+                tracing::warn!(app_id = %app.id, %error, "Actuator 密码读取失败，将尝试无认证请求");
+                None
+            }
+        }
+    };
+    if !app.actuator_username.trim().is_empty() && password.is_none() {
+        tracing::warn!(app_id = %app.id, "Actuator 已配置用户名但没有可用密码，将尝试无认证请求");
+    }
+
+    let mut request = client.post(url.clone());
+    if let Some(password) = password.as_deref() {
+        request = request.basic_auth(app.actuator_username.trim(), Some(password));
+    }
+    match request.send().await {
+        Ok(response) if response.status().is_success() => {
+            tracing::info!(app_id = %app.id, status = response.status().as_u16(), "Actuator 已接受停止请求");
+            true
+        }
+        Ok(response) => {
+            let status = response.status();
+            if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+                tracing::warn!(app_id = %app.id, status = status.as_u16(), "Actuator 需要认证或权限不足，继续后备停止流程");
+            } else {
+                tracing::info!(app_id = %app.id, status = status.as_u16(), "Actuator 停止端点不可用，继续后备停止流程");
+            }
+            false
+        }
+        Err(error) => {
+            // 连接阶段失败表示请求未到达；对端断开/超时可能已经触发了关闭，
+            // 所以仍先等待 PID，再决定是否进入下一层。
+            let may_have_been_accepted = !error.is_connect();
+            tracing::info!(app_id = %app.id, %error, may_have_been_accepted, "Actuator 请求失败");
+            may_have_been_accepted
+        }
+    }
+}
+
+async fn wait_for_exit(pid: u32, timeout: Duration) -> bool {
+    if !is_pid_alive(pid) {
+        return true;
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        tokio::time::sleep(remaining.min(Duration::from_millis(250))).await;
+        if !is_pid_alive(pid) {
+            return true;
+        }
+    }
+}
+
+/// 强杀前尽可能核对 PID 仍然是本应用的 Java 进程，避免 PID 复用误杀其他进程。
+fn pid_matches_app(app_id: &str, pid: u32, jar_path: &str) -> bool {
+    if lifecycle::get(app_id).is_some_and(|registered| registered.pid != pid) {
+        return false;
+    }
+    let mut system = sysinfo::System::new();
+    system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[sysinfo::Pid::from_u32(pid)]));
+    let Some(process) = system.process(sysinfo::Pid::from_u32(pid)) else { return false };
+    let target = std::path::Path::new(jar_path)
+        .canonicalize()
+        .unwrap_or_else(|_| std::path::PathBuf::from(jar_path));
+    let target = normalize_identity(&target.to_string_lossy());
+    process.cmd().iter().any(|argument| {
+        let value = argument.to_string_lossy().trim_matches('"').to_string();
+        let value_path = std::path::Path::new(&value)
+            .canonicalize()
+            .map(|p| normalize_identity(&p.to_string_lossy()))
+            .unwrap_or_else(|_| normalize_identity(&value));
+        value_path == target || value_path.contains(&target)
+    })
+}
+
+fn normalize_identity(value: &str) -> String {
+    let normalized = value.replace('\\', "/").trim().to_string();
+    if cfg!(windows) { normalized.to_ascii_lowercase() } else { normalized }
+}
+
+#[cfg(not(windows))]
+fn send_jvm_shutdown(pid: u32) -> Result<(), String> {
+    let result = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error().to_string())
+    }
+}
+
+#[cfg(windows)]
+fn force_kill(pid: u32) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+    };
+    let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+    if handle == 0 {
+        return Err(format!("打开目标进程失败，Windows 错误码 {}", unsafe { GetLastError() }));
+    }
+    let terminated = unsafe { TerminateProcess(handle, 1) } != 0;
+    let error = if terminated {
+        None
+    } else {
+        Some(unsafe { GetLastError() })
+    };
+    unsafe { CloseHandle(handle) };
+    match error {
+        None => Ok(()),
+        Some(code) => Err(format!("TerminateProcess 失败，Windows 错误码 {code}")),
+    }
+}
+
+#[cfg(unix)]
+fn force_kill(pid: u32) -> Result<(), String> {
+    let result = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error().to_string())
+    }
+}
+
 /// 停止结果：把「操作是否成功」与「是否走了优雅路径」分开。
 ///
 /// 应用被强制终止**同样是停止成功**，只是没能执行 shutdown hook —— 这属于要告知
@@ -296,23 +533,8 @@ fn stop_outcome(
 
 /// 停止 Spring Boot 应用。
 ///
-/// Windows 上没有 SIGTERM，让 JVM 走完 shutdown hook 的唯一通道是
-/// **attach + agent 注入** —— 应用零配置：用 JDK 的 attach API 把一小段代码注入
-/// 目标 JVM，让它自己 `System.exit(0)`（详见 [`agent`](super::agent)）；
-/// 仍未退出则强制终止。
-///
-/// 已实测无效、故未采用的手段：`jcmd <pid> Shutdown`（该命令不存在，JDK 8/21 均报
-/// `Unknown diagnostic command`）、`taskkill /PID` 不带 `/F`（WM_CLOSE 只对进程
-/// 自己拥有的窗口有效）、`AttachConsole` + `CTRL_BREAK`（API 返回成功但信号不送达）。
-///
-/// 已移除的手段：`POST <Actuator 停止端点>`。它依赖应用侧配置（默认关闭、属性名还随
-/// 大版本变），在「端点被禁用 / 站点关闭」的应用上每次停止都会先白等一次连接超时；
-/// 而注入对 JRE 与 JDK 目标一律有效，覆盖了它原本的唯一价值场景。
-///
-/// Unix 上 `kill -TERM` 本身就是 JVM 能响应的信号，无需再注入。
-///
-/// 返回的 [`StopOutcome`] 只描述「是否走完了优雅流程」；应用真的没停掉才算 `Err`。
-// `software_mgr` 仅在 Windows 优雅停止分支（注入 agent）使用，Linux 下未使用。
+/// 停止顺序固定为：Actuator → 平台 JVM 关闭通道 → 身份校验后的强制结束。
+/// 每一层都先等待真实 PID 退出；只有确认进程已消失才更新为 Stopped。
 #[cfg_attr(not(windows), allow(unused_variables))]
 pub async fn stop_app(
     app_id: &str,
@@ -334,92 +556,116 @@ pub async fn stop_app(
         (app_id.to_string(), "Stopping", None::<u32>, None::<String>),
     );
 
+    let fail_stop = |message: String| -> String {
+        let _ = springboot_mgr.update_status(
+            app_id,
+            AppStatus::Error,
+            app.pid,
+            Some(message.clone()),
+        );
+        sink.emit_ser(
+            "springboot-status-changed",
+            (app_id.to_string(), "Error", app.pid, Some(message.clone())),
+        );
+        message
+    };
+
     let mut outcome = StopOutcome::graceful();
     if let Some(pid) = app.pid {
-        // ① 发出优雅停止请求。两条通道按平台分工：
-        //    Unix —— SIGTERM 是 JVM 能真正响应的信号，Spring Boot 的优雅停机就建立在其上
-        //    Windows —— 没有 SIGTERM，用 attach + agent 注入让 JVM 自己 System.exit(0)
-        #[cfg(not(windows))]
-        let term_sent = {
-            let _ = std::process::Command::new("kill")
-                .args(["-TERM", &pid.to_string()])
-                .output();
-            tracing::info!(app_id, pid, "已发送 SIGTERM");
-            true
-        };
-        #[cfg(windows)]
-        let term_sent = false;
+        let timeout = Duration::from_secs(app.stop_timeout_secs.clamp(1, 600));
+        let mut graceful_exited = !is_pid_alive(pid);
+        let mut has_channel = false;
+        let mut no_channel_reason: Option<String> = None;
 
-        // agent 让 JVM **自己** System.exit(0)，走完整关闭流程 —— 这是 Windows 上
-        // 唯一「应用不用改任何配置」的优雅停止通道，也是本平台唯一的通道。
-        // 没通道时把原因带出来，最终拼进给用户的提示里。
-        #[cfg(windows)]
-        let (agent_requested, no_channel_reason) =
-            match agent::resolve_launcher(&app, software_mgr) {
-                Ok(launcher) => match agent::request_graceful_exit(pid, launcher).await {
-                    Ok(agent::InjectOutcome::Accepted) => {
-                        tracing::info!(app_id, pid, "已注入停止 agent，JVM 将自行退出");
-                        (true, None)
+        // ① 优先请求用户明确配置的 Actuator，未配置地址但有端口时使用默认端点。
+        if !graceful_exited && request_actuator_shutdown(&app).await {
+            has_channel = true;
+            graceful_exited = wait_for_exit(pid, timeout).await;
+        }
+
+        // ② Actuator 未触发或等待超时后，使用平台 JVM 关闭通道。
+        if !graceful_exited {
+            #[cfg(not(windows))]
+            {
+                match send_jvm_shutdown(pid) {
+                    Ok(()) => {
+                        has_channel = true;
+                        tracing::info!(app_id, pid, "已发送 SIGTERM");
                     }
-                    // 启动器跑起来了但报错：命令可能已经送达——attach 是客户端先发命令
-                    // 再读响应，跨版本时客户端解析响应失败而目标已执行（实测）。
-                    // 所以仍算「发出过停止请求」，值得等待。
-                    Ok(agent::InjectOutcome::Failed(why)) => {
-                        tracing::info!(app_id, pid, why = %why, "停止 agent 注入报错，仍等待应用退出");
-                        (true, None)
+                    Err(reason) => {
+                        no_channel_reason = Some(format!("发送 SIGTERM 失败：{reason}"));
+                        tracing::warn!(app_id, pid, reason = %reason, "SIGTERM 不可用");
                     }
-                    Err(why) => {
-                        tracing::info!(app_id, pid, why = %why, "停止 agent 注入不可用");
-                        (false, Some(why))
-                    }
-                },
-                Err(why) => {
-                    tracing::info!(app_id, pid, why = %why, "停止 agent 不可用");
-                    (false, Some(why))
                 }
-            };
-        #[cfg(not(windows))]
-        let (agent_requested, no_channel_reason): (bool, Option<String>) = (false, None);
-
-        // ② 等它自己退——**只在确实发出过它能响应的请求时才等**。
-        //    没有任何通道时进程不可能自行退出，等满超时纯属空耗
-        //    （Windows 上本机没装 JDK 而应用又不是 JDK 启动时就是这种情况，干等只会让停止显得变慢）。
-        let has_channel = term_sent || agent_requested;
-        let timeout_secs = if has_channel {
-            app.stop_timeout_secs.clamp(1, 600)
-        } else {
-            0
-        };
-        let mut exited = false;
-        for _ in 0..timeout_secs {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            if !is_pid_alive(pid) {
-                exited = true;
-                break;
+                graceful_exited = wait_for_exit(pid, timeout).await;
+            }
+            #[cfg(windows)]
+            {
+                match agent::resolve_launcher(&app, software_mgr) {
+                    Ok(launcher) => match agent::request_graceful_exit(pid, launcher).await {
+                        Ok(agent::InjectOutcome::Accepted) => {
+                            has_channel = true;
+                            tracing::info!(app_id, pid, "已注入停止 agent，JVM 将自行退出");
+                        }
+                        Ok(agent::InjectOutcome::Failed(reason)) => {
+                            has_channel = true;
+                            tracing::info!(app_id, pid, reason = %reason, "停止 agent 返回错误，仍等待目标退出");
+                        }
+                        Err(reason) => {
+                            no_channel_reason = Some(reason.clone());
+                            tracing::warn!(app_id, pid, reason = %reason, "停止 agent 不可用");
+                        }
+                    },
+                    Err(reason) => {
+                        no_channel_reason = Some(reason.clone());
+                        tracing::warn!(app_id, pid, reason = %reason, "停止 agent 不可用");
+                    }
+                }
+                graceful_exited = wait_for_exit(pid, if has_channel { timeout } else { Duration::ZERO }).await;
             }
         }
 
-        // ③ 还没退 → 强杀
-        if exited {
-            tracing::info!(app_id, pid, "应用已自行退出");
-        } else {
-            force_kill(pid);
-            tracing::warn!(
-                app_id,
+        // ③ 所有优雅通道都没有让进程退出：核对身份后才允许强杀。
+        if !graceful_exited {
+            if !is_pid_alive(pid) {
+                graceful_exited = true;
+            } else if !pid_matches_app(app_id, pid, &app.jar_path) {
+                return Err(fail_stop(format!(
+                    "停止已中止：PID {pid} 不再对应应用 JAR，未执行强制结束，避免误杀其他进程"
+                )));
+            } else {
+                match force_kill(pid) {
+                    Ok(()) => tracing::warn!(app_id, pid, "优雅停止未完成，已发送强制结束"),
+                    Err(reason) => {
+                        if is_pid_alive(pid) {
+                            return Err(fail_stop(format!("强制结束 PID {pid} 失败：{reason}")));
+                        }
+                    }
+                }
+                if !wait_for_exit(pid, Duration::from_secs(5)).await {
+                    return Err(fail_stop(format!("强制结束后 PID {pid} 仍存活，未标记为已停止")));
+                }
+                outcome = stop_outcome(
+                    pid,
+                    has_channel,
+                    false,
+                    timeout.as_secs(),
+                    no_channel_reason.as_deref(),
+                );
+            }
+        }
+        if graceful_exited {
+            outcome = stop_outcome(
                 pid,
-                timeout_secs,
                 has_channel,
-                reason = ?no_channel_reason,
-                "应用未自行退出，已强制终止"
+                true,
+                timeout.as_secs(),
+                no_channel_reason.as_deref(),
             );
         }
-        outcome = stop_outcome(pid, has_channel, exited, timeout_secs, no_channel_reason.as_deref());
     }
 
-    // 从进程注册表中注销
     lifecycle::unregister(app_id);
-
-    // ponytail: 无论优雅退出还是强制终止，进程已死就设 Stopped
     springboot_mgr
         .update_status(app_id, AppStatus::Stopped, None, None)
         .map_err(|e| e.to_string())?;
@@ -429,24 +675,6 @@ pub async fn stop_app(
     );
 
     Ok(outcome)
-}
-
-/// 强制终止进程（Windows `taskkill /F`；Unix `kill -9`）。
-fn force_kill(pid: u32) {
-    #[cfg(windows)]
-    {
-        let _ = hidden("taskkill")
-            .args(["/PID", &pid.to_string(), "/F"])
-            .output();
-    }
-    #[cfg(unix)]
-    {
-        // 直接 syscall 发 SIGKILL，不依赖 PATH 上的 `kill` 二进制——
-        // 精简/沙箱环境下 `kill` 可能不在 PATH，导致静默失败、进程残留。
-        unsafe {
-            libc::kill(pid as libc::pid_t, libc::SIGKILL);
-        }
-    }
 }
 
 /// 重启 Spring Boot 应用。
@@ -473,6 +701,20 @@ mod tests {
 
     // OPX_APP_ROOT 是全局环境变量；并行测试会互相覆盖导致污染，统一串行化。
     static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn test_app() -> crate::models::springboot::SpringBootApp {
+        serde_json::from_value(serde_json::json!({
+            "id": "lifecycle-test", "name": "lifecycle-test", "jar_path": "springboot/test/app.jar",
+            "version": "1.0", "spring_boot_version": "2.7.18", "jdk_installed_id": "jdk",
+            "jvm_opts": [], "program_args": [], "profile": "", "env_vars": [],
+            "status": "Stopped", "pid": null, "port": 8080,
+            "log_path": "springboot/test/logs/console.log", "start_time": null,
+            "last_error": null, "dependencies": [], "auto_start": false, "startup_order": 0,
+            "auto_restart": false, "group": null, "jdk_type": "jdk", "stop_timeout_secs": 30,
+            "local_ip": "", "actuator_url": "", "actuator_username": "", "actuator_password_set": false
+        })).expect("测试应用应可解析")
+    }
+
 
     /// 应用自行退出＝真正的优雅停止，不应带任何警告
     #[test]
@@ -529,6 +771,52 @@ mod tests {
         assert!(ok["message"].is_null());
     }
 
+    #[test]
+    fn graceful_shutdown_injection_respects_version_and_overrides() {
+        let manager = SpringBootManager::new();
+        let mut app = test_app();
+        app.spring_boot_version = Some("2.2.13.RELEASE".to_string());
+        assert!(!super::spring_boot_supports_graceful(app.spring_boot_version.as_deref()));
+        assert!(!super::should_inject_graceful_shutdown(&app, &manager));
+
+        app.spring_boot_version = Some("2.3.0.RELEASE".to_string());
+        assert!(super::should_inject_graceful_shutdown(&app, &manager));
+
+        app.program_args = vec!["--server.shutdown=immediate".to_string()];
+        assert!(!super::should_inject_graceful_shutdown(&app, &manager));
+        app.program_args.clear();
+        app.jvm_opts = vec!["-Dserver.shutdown=immediate".to_string()];
+        assert!(!super::should_inject_graceful_shutdown(&app, &manager));
+        app.jvm_opts.clear();
+        app.env_vars = vec![("SERVER_SHUTDOWN".to_string(), "immediate".to_string())];
+        assert!(!super::should_inject_graceful_shutdown(&app, &manager));
+    }
+
+    #[tokio::test]
+    async fn actuator_shutdown_uses_post_and_only_loopback() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("监听回环地址");
+        let address = listener.local_addr().expect("读取测试地址");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("接受 Actuator 请求");
+            let mut request = [0_u8; 2048];
+            let size = stream.read(&mut request).expect("读取请求");
+            let text = String::from_utf8_lossy(&request[..size]);
+            assert!(text.starts_with("POST /actuator/shutdown HTTP/1.1"), "请求: {text}");
+            stream
+                .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .expect("写响应");
+        });
+
+        let mut app = test_app();
+        app.actuator_url = format!("http://{address}/actuator/shutdown");
+        assert!(super::request_actuator_shutdown(&app).await);
+        server.join().expect("测试服务线程应正常结束");
+
+        app.actuator_url = "http://192.0.2.1:8080/actuator/shutdown".to_string();
+        assert!(!super::request_actuator_shutdown(&app).await);
+    }
+
     /// 真实进程验证：强杀确实让进程消失。
     ///
     /// 这是「强杀算停止成功、返回 Ok」的前提 —— 若进程没死却返回 Ok，调用方会带着
@@ -537,7 +825,10 @@ mod tests {
     async fn force_kill_ends_real_process() {
         #[cfg(windows)]
         let mut cmd = {
-            let mut c = super::hidden("ping");
+            let ping = std::path::Path::new(&std::env::var("WINDIR").unwrap())
+                .join("System32")
+                .join("PING.EXE");
+            let mut c = super::hidden(ping);
             c.args(["-n", "30", "127.0.0.1"]);
             c
         };
@@ -555,7 +846,7 @@ mod tests {
         let pid = child.id();
         assert!(super::is_pid_alive(pid), "测试进程应已启动");
 
-        super::force_kill(pid);
+        super::force_kill(pid).expect("强杀测试子进程");
 
         let mut dead = false;
         for _ in 0..50 {
@@ -623,6 +914,9 @@ mod tests {
             jdk_type: "jdk".to_string(),
             stop_timeout_secs: 30,
             local_ip: String::new(),
+            actuator_url: String::new(),
+            actuator_username: String::new(),
+            actuator_password: None,
         }).expect("创建测试应用");
 
         let result = super::start_app(&app.id, &sb, &sw, &sink).await;

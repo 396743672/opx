@@ -81,8 +81,6 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::system::system_info,
-            commands::system::system_history,
-            commands::system::process_metrics_history,
             commands::system::get_last_startup_report,
             commands::system::app_version,
             commands::system::list_local_addresses,
@@ -107,6 +105,8 @@ pub fn run() {
             commands::software::list_available_software,
             commands::software::refresh_catalog,
             commands::software::list_installed_software,
+            commands::software::scan_installation_repair,
+            commands::software::apply_installation_repair,
             commands::software::install_software,
             commands::software::upgrade_software,
             commands::software::rollback_software,
@@ -473,7 +473,7 @@ fn setup_app(app: &mut tauri::App, headless: bool) -> Result<(), Box<dyn std::er
     // 定时备份调度：后台循环按配置间隔自动对实例做Hot 快照
     tauri::async_runtime::spawn(async move {
         crate::services::software_manager::backup_scheduler::run_scheduler(
-            bs_manager, bs_sink,
+            bs_manager, website_mgr, bs_sink,
         )
         .await;
     });
@@ -523,7 +523,7 @@ fn setup_app(app: &mut tauri::App, headless: bool) -> Result<(), Box<dyn std::er
     });
 
     // 指标采样器：30s 采样整机与运行中实例，落盘 7 天，并做阈值告警
-    // （全部 tauri-free；Web 端 Dashboard 的 system_history / resource-alert
+    // （全部 tauri-free；Web 端 Dashboard 的 resource-alert
     // 依赖本任务产数，headless 同启）
     let rec_sink = ctx_sink.clone();
     let rec_sw = app

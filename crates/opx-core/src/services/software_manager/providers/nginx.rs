@@ -453,11 +453,9 @@ impl SoftwareProvider for NginxProvider {
     }
 
     /// 升级时需迁移到新版的用户目录：站点配置（conf/sites）+ 站点数据（sites-data）
-    fn data_dirs(&self, _ctx: &DataDirContext) -> Vec<PathBuf> {
-        vec![
-            PathBuf::from("sites-data"),
-            PathBuf::from("conf/sites"),
-        ]
+    fn data_dirs(&self, ctx: &DataDirContext) -> Vec<PathBuf> {
+        let install = Path::new(&ctx.install_path);
+        vec![install.join("sites-data"), install.join("conf/sites")]
     }
 
     /// P1-3：语义化优雅停止。`nginx -s quit` 让 master 等待 worker 处理完在途请求后退出，

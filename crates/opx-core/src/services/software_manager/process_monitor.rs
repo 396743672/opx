@@ -227,27 +227,40 @@ mod tests {
         let me = std::process::id();
 
         // 子进程：分配 ~256MB 并**实际写入**（零填充的数组映射到共享零页，不写入不占工作集），
-        // 用加密 RNG 一次性填满整个数组以触发全部缺页装入，随后保持数秒。
+        // 用加密 RNG 一次性填满整个数组以触发全部缺页装入，随后保持一段时间。
+        // 持有 40s 是为了在重负载（全量并行 cargo test）下给「PowerShell 启动 + 缺页装入」
+        // 留足余量：持有时间远大于下面 30s 的轮询预算，子进程不会在采样完成前退出。
         #[cfg(windows)]
         let mut child = std::process::Command::new("powershell")
             .args([
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                "$x = [byte[]]::new(268435456); [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($x); Start-Sleep -Seconds 12",
+                "$x = [byte[]]::new(268435456); [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($x); Start-Sleep -Seconds 40",
             ])
             .spawn()
             .expect("spawn memory-holding child");
         #[cfg(not(windows))]
         let mut child = std::process::Command::new("sh")
-            .args(["-c", "sleep 12"]) // 非 Windows：仅保证编译通过（该用例面向 Windows 进程树）
+            .args(["-c", "sleep 40"]) // 非 Windows：仅保证编译通过（该用例面向 Windows 进程树）
             .spawn()
             .expect("spawn memory-holding child");
 
         // 轮询等待子进程内存涨到 >100MB（powershell 启动 + 分配/写入需要时间）。
+        // 预算 150×200ms = 30s，仍小于子进程 40s 的持有时间；
+        // 非 Windows 不做内存断言（见下方 cfg），只跑一轮保持分支被编译到。
+        #[cfg(windows)]
+        let poll_budget = 150;
+        #[cfg(not(windows))]
+        let poll_budget = 1;
         let mut child_mem: u64 = 0;
-        for _ in 0..100 {
-            std::thread::sleep(std::time::Duration::from_millis(120));
+        for _ in 0..poll_budget {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            // 子进程提前退出（崩溃 / 被杀 / 持有时间不够）直接失败，给出明确原因，
+            // 而不是让下面的断言以「内存为 0」的形式难懂地挂掉。
+            if let Ok(Some(status)) = child.try_wait() {
+                panic!("memory-holding child exited early ({status}); cannot verify descendant aggregation");
+            }
             child_mem = sample_processes(&[child.id()])
                 .first()
                 .map(|s| s.mem_bytes)
@@ -257,11 +270,19 @@ mod tests {
             }
         }
 
-        // 子进程存活期间采样父进程：聚合值应包含该后代。
-        let parent_aggregate = sample_processes(&[me])
-            .first()
-            .map(|s| s.mem_bytes)
-            .unwrap_or(0);
+        // 子进程存活期间同步采样父进程与子进程：**必须来自同一次快照**（一次
+        // sample_processes 调用里同一次 refresh_processes）。子进程持有 256MB 时的
+        // 工作集不是单调的：填数组峰值可到 ~500MB，填完回落到 ~337MB；若拿循环里
+        // 的旧峰值去比后来的父聚合（自身 + 该子进程 ≈ 394MB），正确实现也会被判失败。
+        let both = sample_processes(&[me, child.id()]);
+        let mem_of = |pid: u32| {
+            both.iter()
+                .find(|s| s.pid == pid)
+                .map(|s| s.mem_bytes)
+                .unwrap_or(0)
+        };
+        let parent_aggregate = mem_of(me);
+        let child_now = mem_of(child.id());
 
         let _ = child.kill();
         let _ = child.wait();
@@ -272,15 +293,22 @@ mod tests {
             "子进程应持有 >100MB 常驻内存（实测 {}）",
             child_mem
         );
+        // 同快照子进程仍应持有大内存：否则下面的父子比较会因 child_now = 0 空过。
         #[cfg(windows)]
         assert!(
-            parent_aggregate >= child_mem,
-            "父聚合内存应包含后代子进程（父聚合 {} vs 子自身 {}）",
+            child_now > 100 * 1024 * 1024,
+            "同快照下子进程内存应仍 >100MB（实测 {}）",
+            child_now
+        );
+        #[cfg(windows)]
+        assert!(
+            parent_aggregate >= child_now,
+            "父聚合内存应包含后代子进程（同快照：父聚合 {} vs 子自身 {}）",
             parent_aggregate,
-            child_mem
+            child_now
         );
         // 非 Windows：该用例面向 Windows 进程树，仅消费变量避免 unused 告警。
         #[cfg(not(windows))]
-        let _ = (parent_aggregate, child_mem);
+        let _ = (parent_aggregate, child_mem, child_now);
     }
 }

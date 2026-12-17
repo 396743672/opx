@@ -1,40 +1,40 @@
+mod bundles;
+pub use bundles::stage_site_bundle;
 pub mod nginx_conf;
 pub mod regenerate;
+mod snapshot;
+
+#[cfg(test)]
+mod tests;
 
 use std::path::PathBuf;
 use std::sync::RwLock;
 
 use anyhow::Result;
 
+use crate::models::software::InstalledSoftware;
 use crate::models::website::{Site, WebsiteList};
 use crate::utils::paths;
 
 pub struct WebsiteManager {
     websites: RwLock<WebsiteList>,
+    store: PathBuf,
 }
 
 impl WebsiteManager {
     pub fn new() -> Self {
-        Self {
-            websites: RwLock::new(Self::load().unwrap_or_default()),
-        }
+        Self::with_store(Self::store_path())
     }
 
     pub fn store_path() -> PathBuf {
         paths::config_dir().join("websites.json")
     }
 
-    fn load() -> Result<WebsiteList> {
-        let p = Self::store_path();
-        if !p.exists() {
-            return Ok(WebsiteList::default());
-        }
-        Ok(serde_json::from_str(&std::fs::read_to_string(&p)?)?)
-    }
-
-    fn save_list(list: &WebsiteList) -> Result<()> {
-        std::fs::write(Self::store_path(), serde_json::to_string_pretty(list)?)?;
-        Ok(())
+    pub(crate) fn with_store(store: PathBuf) -> Self {
+        let websites = std::fs::read(&store).ok()
+            .and_then(|data| serde_json::from_slice(&data).ok())
+            .unwrap_or_default();
+        Self { websites: RwLock::new(websites), store }
     }
 
     pub fn list(&self) -> Vec<Site> {
@@ -45,42 +45,72 @@ impl WebsiteManager {
         self.websites.read().unwrap().websites.iter().find(|s| s.id == id).cloned()
     }
 
-    /// 仅更新内存，不持久化（用于先验证再保存的场景）
-    pub fn upsert_mem(&self, site: Site) -> Result<()> {
-        let mut l = self.websites.write().unwrap();
-        if let Some(existing) = l.websites.iter_mut().find(|s| s.id == site.id) {
-            *existing = site;
-        } else {
-            l.websites.push(site);
+    /// 所有站点写操作在同一个写锁中串行化。配置、校验及持久化成功前不发布候选列表。
+    fn apply(
+        &self,
+        nginx: &InstalledSoftware,
+        id: &str,
+        source: Option<&str>,
+        edit: impl FnOnce(&mut Vec<Site>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut current = self.websites.write().unwrap();
+        let mut next = current.clone();
+        edit(&mut next.websites)?;
+        let base = std::path::Path::new(&nginx.install_path);
+        regenerate::commit(nginx, &current, &next, &self.store, source.map(|text| (id, text)))?;
+        if let Some(old) = current.websites.iter().find(|s| s.id == id) {
+            bundles::cleanup(base, old, &next.websites);
         }
+        *current = next;
         Ok(())
     }
 
-    pub fn persist(&self) -> Result<()> {
-        Self::save_list(&self.websites.read().unwrap())
+    pub fn save_site(&self, nginx: &InstalledSoftware, mut site: Site) -> Result<Site, String> {
+        let base = std::path::Path::new(&nginx.install_path);
+        let uploads = bundles::Bundles::prepare(base, &mut site).map_err(|e| e.to_string())?;
+        self.apply(nginx, &site.id, None, |sites| {
+            let current = sites.iter_mut().find(|s| s.id == site.id);
+            uploads.validate_roots(base, current.as_deref(), &site)?;
+            if let Some(old) = current {
+                *old = site.clone();
+            } else {
+                sites.push(site.clone());
+            }
+            Ok(())
+        })?;
+        uploads.commit();
+        Ok(site)
     }
 
-    pub fn remove_mem(&self, id: &str) -> Result<()> {
-        let mut l = self.websites.write().unwrap();
-        l.websites.retain(|s| s.id != id);
-        Ok(())
+    pub fn delete_site(&self, nginx: &InstalledSoftware, id: &str) -> Result<(), String> {
+        self.apply(nginx, id, None, |sites| {
+            if sites.iter().any(|s| s.id == id && s.enabled) {
+                return Err("i18n:deleteRunningHint".into());
+            }
+            sites.retain(|s| s.id != id);
+            Ok(())
+        })
     }
 
-    pub fn set_enabled_mem(&self, id: &str, enabled: bool) -> Result<()> {
-        let mut l = self.websites.write().unwrap();
-        if let Some(s) = l.websites.iter_mut().find(|s| s.id == id) {
-            s.enabled = enabled;
-        }
-        Ok(())
+    pub fn update_site(
+        &self,
+        nginx: &InstalledSoftware,
+        id: &str,
+        update: impl FnOnce(&mut Site) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.apply(nginx, id, None, |sites| {
+            let site = sites.iter_mut().find(|s| s.id == id).ok_or("i18n:siteNotFound")?;
+            update(site)
+        })
     }
 
-    /// 设置站点的手写模式标记：true 时该站点 conf 由源码视图维护、不参与表单重建
-    pub fn set_custom_conf(&self, id: &str, custom: bool) -> Result<()> {
-        let mut l = self.websites.write().unwrap();
-        if let Some(s) = l.websites.iter_mut().find(|s| s.id == id) {
-            s.custom_conf = custom;
-        }
-        Self::save_list(&l)
+    /// 传入源码即锁定为手写模式；传入 None 从表单重新生成配置。
+    pub fn set_source(&self, nginx: &InstalledSoftware, id: &str, source: Option<&str>) -> Result<(), String> {
+        self.apply(nginx, id, source, |sites| {
+            let site = sites.iter_mut().find(|s| s.id == id).ok_or("i18n:siteNotFound")?;
+            site.custom_conf = source.is_some();
+            Ok(())
+        })
     }
 }
 

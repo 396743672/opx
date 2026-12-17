@@ -11,6 +11,11 @@ lerna-debug.log*
 node_modules
 dist
 dist-ssr
+# Build-output backups made when `vite build` must not empty dist/.
+# Must stay ignored: Tailwind v4 auto-scans the project and follows
+# .gitignore, so an un-ignored copy gets scanned as source and Vite then
+# holds a module-graph edge into it (ENOENT once the copy is removed).
+dist.bak-*
 *.local
 
 # Editor directories and files

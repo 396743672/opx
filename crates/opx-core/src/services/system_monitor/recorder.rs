@@ -1,4 +1,4 @@
-//! 指标采样器：每 30s 采样整机与运行中实例，落盘保留 7 天，并做阈值告警。
+//! 资源告警采样器：每 30s 采样整机与运行中实例并执行阈值告警。
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -6,10 +6,9 @@ use std::time::Duration;
 
 use crate::event::EventSink;
 
-use crate::models::system::HistoryPoint;
 use crate::services::software_manager::{process_monitor, SoftwareManager};
 use crate::services::springboot_manager::SpringBootManager;
-use crate::services::system_monitor::{alerts, history, info};
+use crate::services::system_monitor::{alerts, info};
 
 pub const SAMPLE_INTERVAL_SECS: u64 = 30;
 
@@ -39,7 +38,6 @@ async fn sample_once(
     // 走低频专用实例：增量窗口 = 真实 30s（与实时轮询的 ~1s 窗口隔离，
     // 历史曲线「30s 平均」语义才成立，也才能与任务管理器稳定对照）
     let sys = info::sample_system_slow();
-    let now_ms = chrono::Local::now().timestamp_millis();
 
     // 运行中实例：(显示名, pid)
     let mut targets: Vec<(String, u32)> = Vec::new();
@@ -59,7 +57,7 @@ async fn sample_once(
     }
 
     let pids: Vec<u32> = targets.iter().map(|(_, p)| *p).collect();
-    // 每进程只算一次：显示名、CPU%、内存占整机百分比（落盘与告警共用）
+    // 每进程只算一次：显示名、CPU%、内存占整机百分比（告警共用）
     let rows: Vec<(u32, String, f64, f64)> = process_monitor::sample_processes_slow(&pids)
         .into_iter()
         .map(|s| {
@@ -76,33 +74,6 @@ async fn sample_once(
             (s.pid, name, s.cpu_usage, mem_pct)
         })
         .collect();
-
-    // 读失败（如文件被短暂占用）就跳过本轮，避免用「只含当前点」的历史覆盖掉 7 天数据
-    let Ok(mut h) = history::load_metrics(&history::metrics_path()) else {
-        tracing::warn!("读取指标历史失败，跳过本轮采样落盘");
-        return;
-    };
-    h.system.push(HistoryPoint {
-        timestamp: now_ms as u64,
-        cpu_usage: sys.cpu_usage,
-        memory_usage: sys.memory_usage,
-    });
-    for (pid, _, cpu, mem_pct) in &rows {
-        h.processes
-            .entry(pid.to_string())
-            .or_default()
-            .push(HistoryPoint {
-                timestamp: now_ms as u64,
-                cpu_usage: *cpu,
-                memory_usage: *mem_pct,
-            });
-    }
-    // 对全部键裁剪（含已退出进程的残留键），并丢弃空键。
-    // 保留天数可配置（settings.metrics_retain_days），下限 1 防止 0 把历史清空
-    history::prune_all(&mut h, now_ms, thresholds.metrics_retain_days.max(1) as i64);
-    if let Err(e) = history::save_history(&history::metrics_path(), &h) {
-        tracing::warn!(error = %e, "写入指标历史失败");
-    }
 
     // ---- 告警判定 ----
     // 先释放已退出进程的告警态，否则 PID 复用时新进程永久失警

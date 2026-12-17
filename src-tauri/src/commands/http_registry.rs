@@ -72,15 +72,9 @@ pub fn build_registry<R: tauri::Runtime>(handle: &tauri::AppHandle<R>) -> Regist
         Box::pin(async move { val(config::get_autostart()) })
     });
 
-    // ===== system（4；app_version 为桌面专属不挂）=====
+    // ===== system（3；app_version 为桌面专属不挂）=====
     reg.register("system_info", |_ctx, _args| {
-        Box::pin(async move { val(system::system_info()) })
-    });
-    reg.register("system_history", |_ctx, _args| {
-        Box::pin(async move { ok(system::system_history()) })
-    });
-    reg.register("process_metrics_history", |_ctx, _args| {
-        Box::pin(async move { ok(system::process_metrics_history()) })
+        Box::pin(async move { ok(system::system_info().await) })
     });
     reg.register("get_last_startup_report", |_ctx, _args| {
         Box::pin(async move { val(system::get_last_startup_report()) })
@@ -184,6 +178,21 @@ pub fn build_registry<R: tauri::Runtime>(handle: &tauri::AppHandle<R>) -> Regist
         Box::pin(async move {
             let st = h.state::<Arc<SoftwareManager>>();
             ok(software::list_installed_software(st).await)
+        })
+    });
+    let h = handle.clone();
+    reg.register("scan_installation_repair", move |_ctx, _args| {
+        let h = h.clone();
+        Box::pin(async move {
+            ok(software::scan_installation_repair(h.state::<Arc<SoftwareManager>>()).await)
+        })
+    });
+    let h = handle.clone();
+    reg.register("apply_installation_repair", move |_ctx, args| {
+        let h = h.clone();
+        Box::pin(async move {
+            let item_ids: Vec<String> = arg(&args, "item_ids")?;
+            ok(software::apply_installation_repair(h.state::<Arc<SoftwareManager>>(), item_ids).await)
         })
     });
     let h = handle.clone();
@@ -763,7 +772,8 @@ pub fn build_registry<R: tauri::Runtime>(handle: &tauri::AppHandle<R>) -> Regist
             let snapshot_id: String = arg(&args, "snapshot_id")?;
             let force: bool = arg(&args, "force")?;
             let m = h.state::<Arc<SoftwareManager>>();
-            ok(software::restore_snapshot(m, installed_id, snapshot_id, force).await)
+            let c = h.state::<AppContext>();
+            ok(software::restore_snapshot(m, c, installed_id, snapshot_id, force).await)
         })
     });
     // 无 State：直调（与 4.2 无 State 只读命令同模式）

@@ -35,6 +35,12 @@ export interface SpringBootApp {
   stop_timeout_secs: number
   /** 本机 IP：留空则启动自动探测真实网卡（剔除虚拟网卡）；填写则强制该应用使用此 IP */
   local_ip?: string
+  /** Actuator shutdown endpoint; empty uses http://127.0.0.1:<port>/actuator/shutdown */
+  actuator_url: string
+  /** HTTP Basic username; password is kept in the OS credential store */
+  actuator_username: string
+  /** Whether an Actuator password is stored in the OS credential store */
+  actuator_password_set: boolean
 }
 
 export interface AppGroup {
@@ -139,6 +145,10 @@ export interface CreateAppParams {
   stop_timeout_secs?: number
   /** 本机 IP：留空则启动自动探测真实网卡（剔除虚拟网卡） */
   local_ip?: string
+  actuator_url?: string
+  actuator_username?: string
+  /** undefined keeps the existing password; empty string clears it */
+  actuator_password?: string
 }
 
 export interface UpdateAppParams {
@@ -159,6 +169,10 @@ export interface UpdateAppParams {
   stop_timeout_secs?: number
   /** 本机 IP：留空则启动自动探测真实网卡（剔除虚拟网卡） */
   local_ip?: string
+  actuator_url?: string
+  actuator_username?: string
+  /** New password; never persisted in apps.json or JVM arguments */
+  actuator_password?: string
 }
 
 export interface JvmOptsTemplate {

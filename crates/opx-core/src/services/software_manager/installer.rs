@@ -16,6 +16,7 @@ use crate::models::software::{
 };
 use crate::services::software_manager::providers::{all_providers, InstallContext};
 use crate::services::software_manager::start_stop::collect_configured_ports;
+use crate::services::software_manager::version_change::InstallTarget;
 use crate::services::software_manager::SoftwareManager;
 use crate::utils::{archive, download, paths};
 use chrono::Utc;
@@ -34,11 +35,39 @@ fn compute_sha256(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-fn cleanup_path(path: &Path) {
-    if path.exists() {
-        if let Err(e) = fs::remove_dir_all(path) {
-            eprintln!("清理 {} 失败: {}", path.display(), e);
+/// 重试时保留独占目录，避免删除后重建的间隙被其他任务占用。
+fn clear_install_contents(path: &Path) -> Result<()> {
+    for child in fs::read_dir(path)? {
+        let child = child?;
+        if child.file_type()?.is_dir() {
+            fs::remove_dir_all(child.path())?;
+        } else {
+            fs::remove_file(child.path())?;
         }
+    }
+    Ok(())
+}
+
+/// 镜像回退前清理上一个源留下的半成品，**尽力而为**。
+///
+/// 清理失败不得中断回退：残留文件被占用/只读（Windows 索引、杀软、仍开着句柄）恰恰
+/// 是「换源重试」的常见场景，这里若用 `?` 返回，整个多源容错就失效了。真正的问题会在
+/// 后续下载/解压步骤（或全部镜像失败后的最终错误）里如实上报。
+fn clear_before_fallback(path: &Path) {
+    clear_before_fallback_with(path, clear_install_contents);
+}
+
+/// 同 [`clear_before_fallback`]，但清理动作可注入（测试用注入失败验证「只 warn、不中断」）。
+fn clear_before_fallback_with<F>(path: &Path, clear: F)
+where
+    F: FnOnce(&Path) -> Result<()>,
+{
+    if let Err(e) = clear(path) {
+        tracing::warn!(
+            path = %path.display(),
+            error = %format!("{e:#}"),
+            "镜像回退前清理残留文件失败，继续尝试下一个镜像源"
+        );
     }
 }
 
@@ -182,8 +211,6 @@ pub async fn install_software(
     params: InstallParams,
     install_id: String,
 ) {
-    let install_path = paths::apps_dir().join(&params.key).join(&params.version);
-
     let catalog = manager.get_catalog();
     let entry = match catalog.entries.iter().find(|e| e.key == params.key) {
         Some(e) => e,
@@ -229,11 +256,28 @@ pub async fn install_software(
     }
     let selected_mirror = &version_info.mirrors[params.mirror_index];
 
+    // 在本地拷贝或下载之前占位，确保只有一个任务写入缓存和最终目录。
+    let target = match manager.reserve_install(&paths::apps_dir(), &params.key, &params.version, &install_id) {
+        Ok(target) => target,
+        Err(e) => {
+            emit_event(
+                &sink,
+                serde_json::json!({
+                    "install_id": install_id,
+                    "phase": "failed",
+                    "error": e.to_string(),
+                    "stage": if selected_mirror.builtin.is_some() { "extract" } else { "download" }
+                }),
+            );
+            return;
+        }
+    };
+
     // builtin 分流：若选中的镜像带 builtin 标记，走本地解压
     if selected_mirror.builtin.is_some() {
         install_from_builtin(
             sink.clone(),
-            manager,
+            target,
             params,
             install_id,
             entry,
@@ -244,58 +288,13 @@ pub async fn install_software(
         return;
     }
 
-    // 查重
-    if manager.is_installed(&params.key, &params.version) {
-        emit_event(
-            &sink,
-            serde_json::json!({
-                "install_id": install_id,
-                "phase": "failed",
-                "error": format!("{} {} 已安装", entry.name, params.version),
-                "stage": "download"
-            }),
-        );
-        return;
-    }
-    if manager.is_installing(&params.key, &params.version) {
-        emit_event(
-            &sink,
-            serde_json::json!({
-                "install_id": install_id,
-                "phase": "failed",
-                "error": format!("{} {} 正在安装中", entry.name, params.version),
-                "stage": "download"
-            }),
-        );
-        return;
-    }
-
-    if let Err(e) = fs::create_dir_all(&install_path) {
-        emit_event(
-            &sink,
-            serde_json::json!({
-                "install_id": install_id,
-                "phase": "failed",
-                "error": format!("创建安装目录失败: {}", e),
-                "stage": "download"
-            }),
-        );
-        return;
-    }
-
-    manager.add_install_task(
-        install_id.clone(),
-        params.key.clone(),
-        params.version.clone(),
-    );
-
     let result: Result<()> = async {
         // 下载到缓存→SHA 校验→解压到 install_path→provider.post_install（含进度事件）
         // 多源回退：选中源不可达时自动尝试其余可联网镜像（自持源 → 官方源），
         // 避免「只试一次就整体失败、排序在后的兜底源永远用不上」。
         let used_mirror = download_with_mirror_fallback(
             &params,
-            &install_path,
+            target.path(),
             sink.clone(),
             &install_id,
             version_info,
@@ -337,11 +336,7 @@ pub async fn install_software(
         };
         // 安装即放行端口（失败不影响安装，见 allow_ports_after_install 文档）
         allow_ports_after_install(&installed, &params.key);
-        manager.add_installed(installed)?;
-
-        if params.key == "jre" && params.set_as_default_jre {
-            manager.update_jre_default(Some(installed_id_for_event.clone()))?;
-        }
+        target.commit_install(installed, params.set_as_default_jre)?;
 
         emit_event(
             &sink,
@@ -370,10 +365,7 @@ pub async fn install_software(
                 "stage": "download"
             }),
         );
-        cleanup_path(&install_path);
     }
-
-    manager.remove_install_task(&install_id);
 }
 
 /// 安装用户上传的自定义压缩包
@@ -384,7 +376,6 @@ pub async fn install_custom(
     install_id: String,
 ) {
     let name_trimmed = params.name.trim();
-    let install_path = paths::apps_dir().join("custom").join(name_trimmed);
     let archive_path = Path::new(&params.archive_path);
 
     // 校验压缩包存在
@@ -433,38 +424,21 @@ pub async fn install_custom(
         return;
     }
 
-    // 查重：custom 用 key="custom" + version=name 查重
-    if manager.is_installed("custom", name_trimmed) {
-        emit_event(
-            &sink,
-            serde_json::json!({
-                "install_id": install_id,
-                "phase": "failed",
-                "error": format!("名称 {} 已存在", name_trimmed),
-                "stage": "extract"
-            }),
-        );
-        return;
-    }
-
-    if let Err(e) = fs::create_dir_all(&install_path) {
-        emit_event(
-            &sink,
-            serde_json::json!({
-                "install_id": install_id,
-                "phase": "failed",
-                "error": format!("创建安装目录失败: {}", e),
-                "stage": "extract"
-            }),
-        );
-        return;
-    }
-
-    manager.add_install_task(
-        install_id.clone(),
-        "custom".to_string(),
-        name_trimmed.to_string(),
-    );
+    let target = match manager.reserve_install(&paths::apps_dir(), "custom", name_trimmed, &install_id) {
+        Ok(target) => target,
+        Err(e) => {
+            emit_event(
+                &sink,
+                serde_json::json!({
+                    "install_id": install_id,
+                    "phase": "failed",
+                    "error": e.to_string(),
+                    "stage": "extract"
+                }),
+            );
+            return;
+        }
+    };
 
     let result: Result<()> = async {
         emit_event(
@@ -498,10 +472,10 @@ pub async fn install_custom(
         };
 
         if is_zip {
-            archive::extract_zip(archive_path, &install_path, on_progress)?;
+            archive::extract_zip(archive_path, target.path(), on_progress)?;
         } else {
-            archive::extract_tar_gz(archive_path, &install_path, on_progress)?;
-            archive::flatten_single_root(&install_path)?;
+            archive::extract_tar_gz(archive_path, target.path(), on_progress)?;
+            archive::flatten_single_root(target.path())?;
         }
 
         emit_event(
@@ -545,7 +519,7 @@ pub async fn install_custom(
             depends_on: vec![],
             auto_restart: false,
         };
-        manager.add_installed(installed)?;
+        target.commit_install(installed, false)?;
 
         emit_event(
             &sink,
@@ -574,10 +548,7 @@ pub async fn install_custom(
                 "stage": "extract"
             }),
         );
-        cleanup_path(&install_path);
     }
-
-    manager.remove_install_task(&install_id);
 }
 
 /// 下载到缓存→SHA 校验→解压到 install_path→provider.post_install（含进度事件）。
@@ -839,9 +810,7 @@ pub async fn download_with_mirror_fallback(
     for (attempt, mirror) in candidates.into_iter().enumerate() {
         if attempt > 0 {
             // 上一源若在解压阶段失败，install_path 会留下半成品；先清空再试，避免新旧内容叠加。
-            // Executable 格式需要目录存在才能 copy，故清空后补建。
-            cleanup_path(install_path);
-            let _ = fs::create_dir_all(install_path);
+            clear_before_fallback(install_path);
             eprintln!(
                 "[software] mirror fallback -> {} ({})",
                 mirror.name, mirror.url
@@ -880,7 +849,7 @@ pub async fn download_with_mirror_fallback(
 /// 从内置 zip 安装（离线安装）
 async fn install_from_builtin(
     sink: Arc<dyn EventSink>,
-    manager: Arc<SoftwareManager>,
+    target: InstallTarget<'_>,
     params: InstallParams,
     install_id: String,
     entry: &CatalogEntry,
@@ -891,7 +860,6 @@ async fn install_from_builtin(
         Some(b) => b,
         None => return,
     };
-    let install_path = paths::apps_dir().join(&params.key).join(&params.version);
 
     // 1. 解析本地 resource 路径（离线优先）
     // Windows 上 resource_dir() 返回 exe 目录，资源实际在 resources/ 子目录下；
@@ -1029,53 +997,7 @@ async fn install_from_builtin(
         }
     }
 
-    // 3. 查重
-    if manager.is_installed(&params.key, &params.version) {
-        emit_event(
-            &sink,
-            serde_json::json!({
-                "install_id": install_id,
-                "phase": "failed",
-                "error": format!("{} {} 已安装", entry.name, params.version),
-                "stage": "extract"
-            }),
-        );
-        return;
-    }
-    if manager.is_installing(&params.key, &params.version) {
-        emit_event(
-            &sink,
-            serde_json::json!({
-                "install_id": install_id,
-                "phase": "failed",
-                "error": format!("{} {} 正在安装中", entry.name, params.version),
-                "stage": "extract"
-            }),
-        );
-        return;
-    }
-
-    // 4. 创建 install_path
-    if let Err(e) = fs::create_dir_all(&install_path) {
-        emit_event(
-            &sink,
-            serde_json::json!({
-                "install_id": install_id,
-                "phase": "failed",
-                "error": format!("创建安装目录失败: {}", e),
-                "stage": "extract"
-            }),
-        );
-        return;
-    }
-
-    manager.add_install_task(
-        install_id.clone(),
-        params.key.clone(),
-        params.version.clone(),
-    );
-
-    // 5. 通知前端进入 extracting 阶段。
+    // 3. 通知前端进入 extracting 阶段。
     //    本地存在时跳过了 downloading；走回退下载时已先行 emit 过 downloading，
     //    此处切到 extracting 衔接解压，避免 createTask 默认 downloading 阶段滞留。
     emit_event(
@@ -1088,9 +1010,8 @@ async fn install_from_builtin(
     );
 
     let result: Result<()> = async {
-        // 6. temp_zip / cleanup_temp 已在上方准备：本地存在则已拷贝，本地缺失则已下载。
-
-        // 6a. sha256 校验（仅对「联网下载」的安装包校验，比对官网 sha256）
+        let install_path = target.path();
+        // 4. sha256 校验（仅对「联网下载」的安装包校验，比对官网 sha256）
         //     本地内置资源（builtin）可能经过人工修改（如重命名目录），其 sha256 与官网
         //     原版不一致，故本地来源跳过校验、信任本地文件；下载来源必须校验官方 sha256，
         //     防止文件损坏或被篡改。
@@ -1126,10 +1047,10 @@ async fn install_from_builtin(
         let extract_result = match version_info.archive.format {
             // 剥掉 zip 内单一顶层目录，避免 install_path 下多一层冗余目录
             ArchiveFormat::Zip => {
-                archive::extract_zip_flatten(&temp_zip, &install_path, on_progress)
+                archive::extract_zip_flatten(&temp_zip, install_path, on_progress)
             }
-            ArchiveFormat::TarGz => archive::extract_tar_gz(&temp_zip, &install_path, on_progress),
-            ArchiveFormat::TarXz => archive::extract_tar_xz(&temp_zip, &install_path, on_progress),
+            ArchiveFormat::TarGz => archive::extract_tar_gz(&temp_zip, install_path, on_progress),
+            ArchiveFormat::TarXz => archive::extract_tar_xz(&temp_zip, install_path, on_progress),
             ArchiveFormat::Executable => {
                 // 单个可执行文件：从临时副本复制到 install_path 下
                 // （文件名仍用原始 resource_zip 的文件名，保持语义一致）
@@ -1160,7 +1081,7 @@ async fn install_from_builtin(
             }),
         );
 
-        // 7. post_install
+        // 5. post_install
         let provider_opt = all_providers().into_iter().find(|p| p.key() == params.key);
         if let Some(provider) = &provider_opt {
             let ctx = InstallContext::new(
@@ -1185,7 +1106,7 @@ async fn install_from_builtin(
             }),
         );
 
-        // 8. 登记 InstalledSoftware（source = Builtin）
+        // 6. 登记 InstalledSoftware（source = Builtin）
         let installed_id = uuid::Uuid::new_v4().to_string();
         let installed_id_for_event = installed_id.clone();
         let now = Utc::now().naive_utc();
@@ -1217,11 +1138,7 @@ async fn install_from_builtin(
         };
         // 安装即放行端口（失败不影响安装，见 allow_ports_after_install 文档）
         allow_ports_after_install(&installed, &params.key);
-        manager.add_installed(installed)?;
-
-        if params.key == "jre" && params.set_as_default_jre {
-            manager.update_jre_default(Some(installed_id_for_event.clone()))?;
-        }
+        target.commit_install(installed, params.set_as_default_jre)?;
 
         emit_event(
             &sink,
@@ -1250,10 +1167,7 @@ async fn install_from_builtin(
                 "stage": "extract"
             }),
         );
-        cleanup_path(&install_path);
     }
-
-    manager.remove_install_task(&install_id);
 }
 
 #[cfg(test)]
@@ -1326,5 +1240,64 @@ mod tests {
     fn candidates_empty_when_no_downloadable_mirror() {
         let v = version(vec![mirror("builtin", true)]);
         assert!(mirror_candidates(&v, 0).is_empty());
+    }
+
+    /// 回归（H-2）：回退前的清空是「尽力而为」——失败只警告，不再用 `?` 中断镜像回退。
+    #[test]
+    fn fallback_cleanup_failure_does_not_block_retry() {
+        let base = tempfile::tempdir().unwrap();
+
+        // 1) 清理必然报错（目录不存在 → read_dir 直接失败）：调用方拿不到 Err，回退继续走
+        clear_before_fallback(&base.path().join("missing"));
+
+        // 2) 正常路径仍能把残留清干净
+        let path = base.path().join("install");
+        fs::create_dir_all(path.join("sub")).unwrap();
+        fs::write(path.join("busy.txt"), b"partial download").unwrap();
+        fs::write(path.join("sub/deep.txt"), b"x").unwrap();
+        clear_before_fallback(&path);
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+
+        // 3) Unix：删除被拒（只读目录）同样只是警告 —— 不返回错误、不中断回退
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = base.path().join("locked");
+            fs::create_dir_all(&locked).unwrap();
+            // 能力探测：只读目录**挡不住**删除时（root 会忽略目录写权限，Linux CI 与容器
+            // 常以 root 运行）本用例走不到失败分支，此时跳过断言，避免在 CI 上假红。
+            fs::write(locked.join("probe.txt"), b"x").unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+            let enforced = fs::remove_file(locked.join("probe.txt")).is_err();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+            if enforced {
+                fs::write(locked.join("busy.txt"), b"x").unwrap();
+                fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+                clear_before_fallback(&locked);
+                assert!(
+                    locked.join("busy.txt").exists(),
+                    "只读目录挡住了删除，这一步走的应是失败分支"
+                );
+                fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+    }
+
+    /// 回归（F-5）：注入清理失败（模拟文件被占用）——只 warn，不 panic、不返回错误，
+    /// 否则多源回退会在「上一源半成品删不掉」时整体失效。
+    #[test]
+    fn injected_cleanup_failure_only_warns() {
+        let base = tempfile::tempdir().unwrap();
+        let path = base.path().join("install");
+        let calls = std::cell::Cell::new(0u32);
+        clear_before_fallback_with(&path, |p| {
+            assert_eq!(p, path.as_path());
+            calls.set(calls.get() + 1);
+            Err(anyhow::anyhow!("模拟占用"))
+        });
+        assert_eq!(calls.get(), 1, "清理动作应被调用一次");
+
+        // 成功的清理同样不返回值（调用点保持 `clear_before_fallback(path);` 不变）
+        clear_before_fallback_with(&path, |_| Ok(()));
     }
 }

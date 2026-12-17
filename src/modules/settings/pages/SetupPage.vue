@@ -42,15 +42,8 @@
       <div v-show="showNet" class="mt-6">
         <div class="text-sm font-medium mb-2">{{ $t('setupPort') }}</div>
         <div class="flex items-center gap-2">
-          <input
-            v-model.number="portValue"
-            type="number"
-            min="1"
-            max="65535"
-            class="h-8 px-2 w-32 text-sm rounded-md bg-muted border border-border outline-none focus:border-primary font-mono"
-            :placeholder="String(settings?.web_port ?? 17580)"
-          />
-          <button class="btn" type="button" :disabled="checking" @click="checkPort">
+          <IntegerSettingInput v-model="portValue" field="web_port" :label="$t('setupPort')" />
+          <button class="btn" type="button" :disabled="checking || !portValid" @click="checkPort">
             <Icon :icon="checking ? 'mdi:loading' : 'mdi:magnify'" :class="{ spinning: checking }" />
             {{ checking ? $t('setupChecking') : $t('setupCheck') }}
           </button>
@@ -87,7 +80,7 @@
       <!-- 动作 -->
       <div class="flex items-center justify-between mt-8 pt-5 border-t border-border">
         <button class="btn ghost" type="button" @click="skip">{{ $t('setupSkip') }}</button>
-        <button class="btn primary" type="button" :disabled="finishing" @click="finish">
+        <button class="btn primary" type="button" :disabled="finishing || (showNet && !portValid)" @click="finish">
           <Icon :icon="finishing ? 'mdi:loading' : 'mdi:check'" :class="{ spinning: finishing }" />
           {{ $t('setupFinish') }}
         </button>
@@ -142,6 +135,8 @@ import { isDesktop, getStoredToken } from '@/utils/transport'
 import { toast } from '@/composables/useToast'
 import type { Language } from '@/models/settings'
 import type { FirewallOverview } from '@/models/firewall'
+import IntegerSettingInput from '../components/IntegerSettingInput.vue'
+import { validInteger } from '../integerSettings'
 
 const settingsStore = useSettingsStore()
 const router = useRouter()
@@ -156,7 +151,8 @@ const language = computed(() => settingsStore.language)
 const settings = computed(() => settingsStore.settings)
 
 // 初值取自后端（headless 种子已把 lan 置 true；桌面 web 默认关）
-const portValue = ref(17580)
+const portValue = ref<number | ''>(17580)
+const portValid = computed(() => validInteger('web_port', portValue.value))
 const lanValue = ref(false)
 const webEnabledValue = ref(false)
 const origPort = ref(17580)
@@ -178,7 +174,7 @@ const fwAvailable = ref<boolean | null>(null)
 const fwOk = ref(false)
 
 const fwHint = computed(() => {
-  if (fwAvailable.value === null) return ''
+  if (!portValid.value || fwAvailable.value === null) return ''
   const port = normPort()
   if (!fwAvailable.value) return t('setupFwNoBackend', { port })
   return fwOk.value ? t('setupFwAllowed', { port }) : t('setupFwNotAllowed', { port })
@@ -211,12 +207,12 @@ onMounted(() => {
 
 // 改端口要重新查：默认端口已放行、换成 8080 后状态就变了
 watch(portValue, () => {
-  void refreshFirewall()
+  portCheck.value = 'unknown'
+  if (portValid.value) void refreshFirewall()
 })
 
 function normPort(): number {
-  const p = Number(portValue.value)
-  return p >= 1 && p <= 65535 ? p : 17580
+  return validInteger('web_port', portValue.value) ? portValue.value : origPort.value
 }
 
 async function checkPort() {

@@ -39,8 +39,12 @@ export default defineConfig(async () => ({
         }
       : undefined,
     watch: {
-      // 3. tell Vite to ignore watching `src-tauri`
-      ignored: ["**/src-tauri/**"],
+      // 3. tell Vite to ignore watching `src-tauri` and build-output backups
+      //    (`dist.bak-*`). The backup is only a safety copy kept while
+      //    `vite build` cannot empty dist/; watching it lets Vite hold a
+      //    module-graph edge into a directory that is later deleted, which
+      //    surfaces as "ENOENT ... dist.bak-xxxx/tauri.svg" in main.css.
+      ignored: ["**/src-tauri/**", "**/dist.bak-*/**"],
     },
   },
 }));

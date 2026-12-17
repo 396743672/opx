@@ -110,18 +110,19 @@
         </div>
 
         <div class="body source-view" v-else>
+          <div v-if="nameError" class="text-xs text-destructive">{{ nameError }}</div>
           <div v-if="site.custom_conf" class="locked-tip between">
             <span><Icon icon="mdi:code-tags" /> {{ $t('customConfLocked') }}</span>
             <button class="btn sm" @click="unlock">{{ $t('restoreForm') }}</button>
           </div>
-          <textarea ref="sourceText" spellcheck="false" class="source-input" @input="sourceDirty = true"></textarea>
+          <textarea ref="sourceText" spellcheck="false" class="source-input" :readonly="!sourceReady" @input="sourceDirty = true"></textarea>
         </div>
 
         <div class="foot">
           <button class="btn" :disabled="saving" @click="$emit('close')">{{ $t('cancel') }}</button>
           <button
             class="btn primary"
-            :disabled="saving || (tab === 'form' && !!site.custom_conf)"
+            :disabled="saving || (tab === 'form' ? !!site.custom_conf : !sourceReady)"
             :title="tab === 'form' && site.custom_conf ? $t('customConfLocked') : ''"
             @click="save()"
           >
@@ -171,7 +172,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
+import { ref, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
 import { Icon } from '@iconify/vue'
 import { invoke } from '@/utils/ipc'
 import { listen } from '@/utils/transport'
@@ -242,7 +243,7 @@ const busyPct = computed(() => (busyKind.value === 'issue' ? acmePct.value : nul
 
 // 选了 ACME 但尚未签发（无证书路径）：保存时会自动申请证书
 const sslNeedIssue = computed(
-  () => certSource.value === 'acme' && !form.value.ssl.cert_path
+  () => form.value.ssl.enabled && certSource.value === 'acme' && !form.value.ssl.cert_path
 )
 
 /** 实际发起签发（不含前置校验），供「保存」与「申请证书」共用。返回是否成功。 */
@@ -338,6 +339,7 @@ const saveError = ref('')
 const tab = ref<'form' | 'source'>('form')
 const sourceText = ref<HTMLTextAreaElement | null>(null)
 const sourceDirty = ref(false)
+const sourceReady = ref(false)
 const nameError = ref('')
 const confirmUnlock = ref(false)
 
@@ -356,34 +358,51 @@ function validateName(): boolean {
 }
 
 async function save() {
-  if (tab.value === 'form' && !validateName()) return
+  // 新建站点即使从源码视图保存也要校验名称（空名落库 = 一个打不开、改不名的站点）；
+  // 已有站点在源码视图下不校验，保持原有行为。
+  if ((tab.value === 'form' || props.isNew) && !validateName()) return
   if (tab.value === 'form') {
-    form.value.ssl.acme = certSource.value === 'acme'
-    // 选了 ACME 但尚未签发：本次保存不启用 HTTPS（否则生成的配置缺 ssl_certificate，
-    // nginx -t 会失败）；签发成功后由后端写回 enabled=true + 证书路径。
-    if (form.value.ssl.acme && !form.value.ssl.cert_path) {
-      form.value.ssl.enabled = false
+    if (sslNeedIssue.value && !form.value.ssl.dns_account_id) {
+      saveError.value = t('acmeNeedAccount')
+      return
+    }
+    if (sslNeedIssue.value && !form.value.server_name?.trim()) {
+      saveError.value = t('sslDomainRequired')
+      return
+    }
+    // 启用了 HTTPS 却没有证书路径：后端会写出 `listen 443 ssl;` 但没有 ssl_certificate，
+    // nginx -t 直接失败。ACME 待签发（sslNeedIssue）时 enabled 会被归一化为 false，不在此拦。
+    if (!sslNeedIssue.value && form.value.ssl.enabled && !form.value.ssl.cert_path) {
+      saveError.value = t('sslCertRequired')
+      return
     }
   }
   saving.value = true
   busyKind.value = 'save'
   try {
     if (tab.value === 'source') {
-      await invoke('set_site_conf', {
-        id: props.site.id,
-        content: sourceText.value?.value ?? '',
-      })
-    } else {
-      // 保存即生效：nginx 运行中时后端自动校验并 reload
-      await invoke('save_website', { site: form.value })
-      // 选了 ACME 但尚无证书：保存时一并申请，一次操作完成
-      if (sslNeedIssue.value) {
-        if (!form.value.ssl.dns_account_id) {
-          saveError.value = t('acmeNeedAccount') // 站点已保存，留在对话框提示选择 DNS 账号
-          return
-        }
-        if (!(await doIssue())) return // 签发失败：留在对话框展示原因
+      if (!sourceReady.value || !sourceText.value) return
+      // 新建站点尚未落库：set_site_conf 按 id 找站点会直接失败（「未找到该站点」），
+      // 必须先走 save_website 建站，再把源码写进去。顺序不能反，也不能跳过。
+      let createdId = props.site.id
+      if (props.isNew) {
+        // 新站点刚建站：后续 set_site_conf 必须用后端返回的真实 id，
+        // 不能用 props.site.id（新建态该字段可能是临时值）。
+        const created = await invoke<Site>('save_website', { site: form.value })
+        createdId = created.id
       }
+      if (sourceDirty.value) {
+        await invoke('set_site_conf', { id: createdId, content: sourceText.value.value })
+      }
+    } else {
+      // 签发成功前只在提交副本中关闭 HTTPS，失败时用户仍能编辑账号并重试。
+      const issue = sslNeedIssue.value
+      const site = form.value
+      const ssl = { ...site.ssl, acme: certSource.value === 'acme', enabled: !issue && site.ssl.enabled }
+      const saved = await invoke<Site>('save_website', { site: { ...site, ssl } })
+      // 上传 ZIP 已被消费。保留编辑器对数组的引用，重试签发时提交已发布的目录。
+      site.locations.splice(0, site.locations.length, ...saved.locations)
+      if (issue && !(await doIssue())) return
     }
     emit('saved')
   } catch (e) {
@@ -482,23 +501,33 @@ function genLocForPreview(loc: SiteLocation, shortId: string): string {
 }
 
 // 切换到源码视图时拉取当前配置；切回表单时重置标记，下次切 source 重新加载
-watch(tab, async (t) => {
+watch(tab, async (t, _, onCleanup) => {
+  let cancelled = false
+  onCleanup(() => { cancelled = true })
+  sourceReady.value = false
+  // 切换页签即清空上次的名称校验报错：否则源码页会继续显示表单页留下的过期红字
+  nameError.value = ''
   if (t === 'source') {
     if (sourceDirty.value) return // 已有编辑不覆盖
     if (props.isNew) {
-      // 新建态：从表单数据生成预览
-      if (sourceText.value) {
-        sourceText.value.value = generateNginxPreview(form.value)
-      }
+      // 新建态：从表单数据生成预览。watch 默认 flush:'pre'，首次进入源码视图时
+      // 模板 ref 还可能没绑定（v-else 分支尚未渲染）→ 必须等一次 nextTick 再写 textarea。
+      await nextTick()
+      if (cancelled || !sourceText.value) return
+      sourceText.value.value = generateNginxPreview(form.value)
+      // 预览写好后同样要放行：readonly 与「保存」按钮都看 sourceReady，
+      // 漏了这一步新建站点的源码视图会永久只读 + 保存置灰。
+      sourceReady.value = true
     } else {
       // 已有站点：从后端读取配置
       try {
         const src = await invoke<string>('get_site_conf', { id: props.site.id })
-        if (sourceText.value) {
+        if (!cancelled && sourceText.value) {
           sourceText.value.value = src
+          sourceReady.value = true
         }
       } catch (e) {
-        console.error(e)
+        if (!cancelled) saveError.value = String(e)
       }
     }
   } else {

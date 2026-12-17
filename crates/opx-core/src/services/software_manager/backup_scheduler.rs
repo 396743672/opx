@@ -85,6 +85,7 @@ fn should_backup(installed_id: &str, minutes: u64) -> anyhow::Result<bool> {
 /// 后台调度主循环：每 `CHECK_INTERVAL_SECS` 检查一次所有已启用实例
 pub async fn run_scheduler(
     manager: std::sync::Arc<SoftwareManager>,
+    websites: std::sync::Arc<crate::services::website_manager::WebsiteManager>,
     sink: std::sync::Arc<dyn crate::event::EventSink>,
 ) {
     const CHECK_INTERVAL_SECS: u64 = 60;
@@ -118,7 +119,7 @@ pub async fn run_scheduler(
                 .unwrap_or_default()
                 .snapshot_keep
                 .max(1) as usize;
-            match backup::create_snapshot(&manager, &sink, &sw.id, BackupMode::Hot, None, None, max_keep) {
+            match backup::create_snapshot(&manager, &websites, &sink, &sw.id, BackupMode::Hot, None, None, max_keep) {
                 Ok(meta) => {
                     tracing::info!(installed_id = %sw.id, snapshot = %meta.id, "定时备份完成");
                 }

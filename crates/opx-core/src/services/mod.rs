@@ -34,6 +34,7 @@ pub mod firewall;
 pub mod lock_screen;
 pub mod node_app_manager;
 pub mod software_manager;
+pub mod springboot_credentials;
 pub mod springboot_manager;
 pub mod stack_manager;
 pub mod startup_bootstrap;

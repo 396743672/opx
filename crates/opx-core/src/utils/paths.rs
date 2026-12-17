@@ -322,6 +322,66 @@ pub fn write_file_restricted<C: AsRef<[u8]>>(path: &Path, content: C) -> std::io
     Ok(())
 }
 
+/// 放开**已打开文件句柄**的权限（Unix 0644 / Windows 清只读）。
+///
+/// 与 [`relax_file_permissions`] 语义一致，但作用在句柄上而不是路径上：Windows 下
+/// `tempfile::NamedTempFile` 持有独占句柄（`share_mode(0)`），按**路径**再设置属性会被
+/// 共享冲突拒绝（`relax_file_permissions` 是静默失败，等于没放开），换包覆盖时仍继承只读位。
+pub fn relax_handle_permissions(file: &std::fs::File) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o644));
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(meta) = file.metadata() {
+            let mut perms = meta.permissions();
+            perms.set_readonly(false);
+            let _ = file.set_permissions(perms);
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = file;
+}
+
+/// 原子替换**敏感文件**：清只读位（Windows）→ `persist` 改名覆盖 → 落盘即收紧。
+///
+/// 与 [`write_file_restricted`] 同一套权限约定（Unix 0600 / Windows 只读位），区别是
+/// 用「同目录临时文件 + rename」保证原子性，因此写入方必须先把内容写进 `candidate`。
+///
+/// 顺序保证：**任何退出路径都会收紧**。`persist` 失败时目标仍是旧内容，权限被原样
+/// 恢复，不会留下「已放开却未收紧」的权限窗口。
+pub fn persist_file_restricted(
+    candidate: tempfile::NamedTempFile,
+    dest: &Path,
+) -> std::io::Result<()> {
+    clear_readonly_if_windows(dest);
+    let result = candidate.persist(dest).map(|_| ());
+    restrict_file_permissions(dest);
+    result.map_err(|e| e.error)
+}
+
+/// 原子替换配置类文件，**保留目标原有的只读保护状态**（仅 Windows 有该属性）。
+///
+/// 顺序：记录目标只读位 → 清除（NTFS 只读属性会让 rename 覆盖被拒）→ `persist`
+/// → 原来只读就恢复只读。Unix 下覆盖只受目录写权限约束，本函数**不改动任何权限位**，
+/// 调用方（如 nginx 配置）自己设的模式原样保留。
+pub fn persist_keeping_readonly(
+    candidate: tempfile::NamedTempFile,
+    dest: &Path,
+) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let was_readonly = fs::metadata(dest).is_ok_and(|m| m.permissions().readonly());
+    clear_readonly_if_windows(dest);
+    let result = candidate.persist(dest).map(|_| ());
+    #[cfg(windows)]
+    if was_readonly {
+        restrict_file_permissions(dest);
+    }
+    result.map_err(|e| e.error)
+}
+
 #[cfg(windows)]
 fn clear_readonly_if_windows(path: &Path) {
     use std::os::windows::ffi::OsStrExt;

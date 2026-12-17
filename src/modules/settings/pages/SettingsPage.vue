@@ -129,6 +129,66 @@
 
       <!-- ===== 监控与告警 ===== -->
       <div v-show="activeTab === 'monitor'">
+        <div class="px-5 pt-4 pb-1">
+          <h3 class="text-sm font-semibold tracking-tight">{{ $t('monitorPerformance') }}</h3>
+          <p class="mt-1 max-w-2xl text-xs leading-relaxed text-muted-foreground">
+            {{ $t('monitorFpsHint') }} {{ $t('monitorAlertHint') }}
+          </p>
+        </div>
+        <div class="px-5 pb-4 divide-y divide-border">
+          <label for="monitor-collect-interval" class="flex items-center justify-between gap-4 py-3">
+            <span class="text-sm">{{ $t('monitorCollectInterval') }}</span>
+            <select id="monitor-collect-interval" v-model.number="monitorCollectIntervalValue" class="h-8 max-w-36 px-2 text-sm rounded-md bg-muted border border-border outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-ring/40 cursor-pointer">
+              <option :value="250">{{ $t('monitorInterval250ms') }}</option>
+              <option :value="500">{{ $t('monitorInterval500ms') }}</option>
+              <option :value="1000">{{ $t('monitorInterval1s') }}</option>
+              <option :value="2000">{{ $t('monitorInterval2s') }}</option>
+              <option :value="5000">{{ $t('monitorInterval5s') }}</option>
+            </select>
+          </label>
+          <label for="monitor-animation-mode" class="flex items-center justify-between gap-4 py-3">
+            <span class="text-sm">{{ $t('monitorAnimationMode') }}</span>
+            <select id="monitor-animation-mode" v-model="monitorAnimationModeValue" class="h-8 max-w-40 px-2 text-sm rounded-md bg-muted border border-border outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-ring/40 cursor-pointer">
+              <option value="smooth">{{ $t('monitorAnimationSmooth') }}</option>
+              <option value="balanced">{{ $t('monitorAnimationBalanced') }}</option>
+              <option value="power_saver">{{ $t('monitorAnimationPowerSaver') }}</option>
+              <option value="off">{{ $t('monitorAnimationOff') }}</option>
+            </select>
+          </label>
+          <label for="monitor-chart-fps" class="flex items-center justify-between gap-4 py-3">
+            <span class="text-sm">{{ $t('monitorChartFps') }}</span>
+            <select id="monitor-chart-fps" v-model="monitorChartFpsValue" class="h-8 max-w-40 px-2 text-sm rounded-md bg-muted border border-border outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-ring/40 cursor-pointer">
+              <option value="15">{{ $t('monitorFps15') }}</option>
+              <option value="30">{{ $t('monitorFps30') }}</option>
+              <option value="60">{{ $t('monitorFps60') }}</option>
+              <option value="display">{{ $t('monitorFpsDisplay') }}</option>
+            </select>
+          </label>
+          <label for="monitor-history-window" class="flex items-center justify-between gap-4 py-3">
+            <span class="text-sm">{{ $t('monitorHistoryWindow') }}</span>
+            <select id="monitor-history-window" v-model.number="monitorHistoryWindowValue" class="h-8 max-w-40 px-2 text-sm rounded-md bg-muted border border-border outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-ring/40 cursor-pointer">
+              <option :value="60">{{ $t('monitorWindow60s') }}</option>
+              <option :value="300">{{ $t('monitorWindow5m') }}</option>
+              <option :value="900">{{ $t('monitorWindow15m') }}</option>
+              <option :value="3600">{{ $t('monitorWindow1h') }}</option>
+            </select>
+          </label>
+          <div class="flex items-center justify-between gap-4 py-3">
+            <span class="text-sm">{{ $t('monitorReduceWhenHidden') }}</span>
+            <SwitchBtn v-model="monitorReduceWhenHiddenValue" :aria-label="$t('monitorReduceWhenHidden')" />
+          </div>
+          <label for="monitor-background-interval" class="flex items-center justify-between gap-4 py-3">
+            <span class="text-sm">{{ $t('monitorBackgroundInterval') }}</span>
+            <select id="monitor-background-interval" v-model.number="monitorBackgroundIntervalValue" :disabled="!monitorReduceWhenHiddenValue" class="h-8 max-w-40 px-2 text-sm rounded-md bg-muted border border-border outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-ring/40 enabled:cursor-pointer disabled:opacity-50">
+              <option :value="1000">{{ $t('monitorInterval1s') }}</option>
+              <option :value="2000">{{ $t('monitorInterval2s') }}</option>
+              <option :value="5000">{{ $t('monitorInterval5s') }}</option>
+              <option :value="10000">{{ $t('monitorInterval10s') }}</option>
+              <option :value="30000">{{ $t('monitorInterval30s') }}</option>
+            </select>
+          </label>
+        </div>
+
         <!-- 告警阈值 -->
         <div class="px-5 pt-4 pb-1">
           <h3 class="text-sm font-semibold tracking-tight">{{ $t('alertThresholds') }}</h3>
@@ -136,68 +196,43 @@
         <div class="px-5 pb-4 divide-y divide-border">
           <div class="flex items-center justify-between gap-4 py-3">
             <span class="text-sm">{{ $t('alertSystemCpu') }}</span>
-            <input
-              v-model.number="alertSystemCpuValue"
-              type="number"
-              min="1"
-              max="100"
-              class="h-8 px-2 w-20 text-sm rounded-md bg-muted border border-border outline-none focus:border-primary"
+            <IntegerSettingInput
+              v-model="integerInputs.alert_system_cpu"
+              field="alert_system_cpu"
+              :label="$t('alertSystemCpu')"
             />
           </div>
           <div class="flex items-center justify-between gap-4 py-3">
             <span class="text-sm">{{ $t('alertSystemMem') }}</span>
-            <input
-              v-model.number="alertSystemMemValue"
-              type="number"
-              min="1"
-              max="100"
-              class="h-8 px-2 w-20 text-sm rounded-md bg-muted border border-border outline-none focus:border-primary"
+            <IntegerSettingInput
+              v-model="integerInputs.alert_system_mem"
+              field="alert_system_mem"
+              :label="$t('alertSystemMem')"
             />
           </div>
           <div class="flex items-center justify-between gap-4 py-3">
             <span class="text-sm">{{ $t('alertProcessCpu') }}</span>
-            <input
-              v-model.number="alertProcessCpuValue"
-              type="number"
-              min="1"
-              max="100"
-              class="h-8 px-2 w-20 text-sm rounded-md bg-muted border border-border outline-none focus:border-primary"
+            <IntegerSettingInput
+              v-model="integerInputs.alert_process_cpu"
+              field="alert_process_cpu"
+              :label="$t('alertProcessCpu')"
             />
           </div>
           <div class="flex items-center justify-between gap-4 py-3">
             <span class="text-sm">{{ $t('alertProcessMem') }}</span>
-            <input
-              v-model.number="alertProcessMemValue"
-              type="number"
-              min="1"
-              max="100"
-              class="h-8 px-2 w-20 text-sm rounded-md bg-muted border border-border outline-none focus:border-primary"
+            <IntegerSettingInput
+              v-model="integerInputs.alert_process_mem"
+              field="alert_process_mem"
+              :label="$t('alertProcessMem')"
             />
           </div>
           <div class="flex items-center justify-between gap-4 py-3">
-            <span class="text-sm">{{ $t('metricsRetainDays') }}</span>
-            <div class="flex items-center gap-2">
-              <input
-                v-model.number="metricsRetainDaysValue"
-                type="number"
-                min="1"
-                max="90"
-                class="h-8 px-2 w-20 text-sm rounded-md bg-muted border border-border outline-none focus:border-primary"
-              />
-              <span class="text-xs text-muted-foreground">{{ $t('daysUnit') }}</span>
-            </div>
-          </div>
-          <div class="flex items-center justify-between gap-4 py-3">
             <span class="text-sm">{{ $t('snapshotKeep') }}</span>
-            <div class="flex items-center gap-2">
-              <input
-                v-model.number="snapshotKeepValue"
-                type="number"
-                min="1"
-                max="50"
-                class="h-8 px-2 w-20 text-sm rounded-md bg-muted border border-border outline-none focus:border-primary"
-              />
-            </div>
+            <IntegerSettingInput
+              v-model="integerInputs.snapshot_keep"
+              field="snapshot_keep"
+              :label="$t('snapshotKeep')"
+            />
           </div>
         </div>
 
@@ -248,12 +283,10 @@
           </div>
           <div class="flex items-center justify-between gap-4 py-3">
             <span class="text-sm">{{ $t('smtpPort') }}</span>
-            <input
-              v-model.number="smtpPortValue"
-              type="number"
-              min="1"
-              max="65535"
-              class="h-8 px-2 w-20 text-sm rounded-md bg-muted border border-border outline-none focus:border-primary"
+            <IntegerSettingInput
+              v-model="integerInputs.smtp_port"
+              field="smtp_port"
+              :label="$t('smtpPort')"
             />
           </div>
           <div class="flex items-center justify-between gap-4 py-3">
@@ -285,7 +318,7 @@
           <div class="flex items-center justify-between gap-4 py-3">
             <span class="text-sm">{{ $t('sendTestNotify') }}</span>
             <div class="flex flex-col gap-1 items-end min-w-0">
-              <button class="btn text-xs h-7 px-2" :disabled="notifyTesting" @click="testNotify">
+              <button class="btn text-xs h-7 px-2" :disabled="notifyTesting || (smtpEnabledValue && !validInteger('smtp_port', integerInputs.smtp_port))" @click="testNotify">
                 {{ notifyTesting ? $t('testNotifySending') : $t('sendTestNotify') }}
               </button>
               <span
@@ -473,13 +506,11 @@
           </div>
           <div class="flex items-center justify-between gap-4 py-3">
             <span class="text-sm">{{ $t('webPort') }}</span>
-            <input
-              v-model.number="webPortValue"
-              type="number"
-              min="1"
-              max="65535"
-              class="h-8 px-2 w-24 text-sm rounded-md bg-muted border border-border outline-none focus:border-primary font-mono"
-              @input="webPortTouched = true"
+            <IntegerSettingInput
+              v-model="integerInputs.web_port"
+              field="web_port"
+              :label="$t('webPort')"
+              @update:model-value="webPortTouched = true"
             />
           </div>
           <div class="flex items-center justify-between gap-4 py-3">
@@ -500,6 +531,9 @@
             <div class="flex flex-col gap-1 min-w-0">
               <span class="text-sm">{{ $t('webTokenLabel') }}</span>
               <div class="text-xs text-muted-foreground font-mono break-all">{{ webToken || '—' }}</div>
+              <span v-if="isLegacyWebToken" class="text-xs text-muted-foreground">
+                {{ $t('webLegacyTokenHint') }}
+              </span>
             </div>
             <div class="flex items-center gap-2 flex-shrink-0">
               <button class="btn text-xs h-7 px-2" :disabled="!webToken" @click="openWebUi">
@@ -589,20 +623,23 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { Icon } from '@iconify/vue'
 import QRCode from 'qrcode'
+import { openUrl } from '@tauri-apps/plugin-opener'
 import { invoke } from '@/utils/ipc'
 import { listen, isDesktop, getTransport, type UnlistenFn } from '@/utils/transport'
 import { toast } from '@/composables/useToast'
 import { useSettingsStore } from '@/stores/settings'
 import { useLockStore } from '@/stores/lock'
-import { CloseWindowAction, type ThemeMode, type Language } from '@/models/settings'
+import { CloseWindowAction, type ThemeMode, type Language, type MonitorAnimationMode, type MonitorChartFps } from '@/models/settings'
 import PageHeader from '@/components/PageHeader.vue'
 import SwitchBtn from '@/components/SwitchBtn.vue'
 import CategoryTabs, { type CategoryTab } from '@/modules/software-manager/components/CategoryTabs.vue'
+import IntegerSettingInput from '../components/IntegerSettingInput.vue'
+import { validInteger, validIntegerChanges, webPortFor, type IntegerInputs } from '../integerSettings'
 
 const { t } = useI18n()
 const settingsStore = useSettingsStore()
@@ -638,18 +675,26 @@ const proxyValue = ref('')
 const autoCheckUpdateValue = ref(false)
 const autostartValue = ref(false)
 const acmeStagingValue = ref(false)
-const alertSystemCpuValue = ref(90)
-const alertSystemMemValue = ref(90)
-const alertProcessCpuValue = ref(90)
-const alertProcessMemValue = ref(90)
-const metricsRetainDaysValue = ref(7)
-const snapshotKeepValue = ref(5)
+const integerInputs = reactive<IntegerInputs>({
+  alert_system_cpu: 90,
+  alert_system_mem: 90,
+  alert_process_cpu: 90,
+  alert_process_mem: 90,
+  snapshot_keep: 5,
+  smtp_port: 465,
+  web_port: 17580,
+})
+const monitorCollectIntervalValue = ref(1000)
+const monitorAnimationModeValue = ref<MonitorAnimationMode>('balanced')
+const monitorChartFpsValue = ref<MonitorChartFps>('60')
+const monitorHistoryWindowValue = ref(60)
+const monitorBackgroundIntervalValue = ref(5000)
+const monitorReduceWhenHiddenValue = ref(true)
 const webhookUrlValue = ref('')
 const webhookFormatValue = ref('json')
 const webhookSecretValue = ref('')
 const smtpEnabledValue = ref(false)
 const smtpHostValue = ref('')
-const smtpPortValue = ref(465)
 const smtpUserValue = ref('')
 const smtpPassValue = ref('')
 const smtpToValue = ref('')
@@ -672,7 +717,6 @@ const ddnsSyncResult = ref('')
 const ddnsSyncOk = ref(false)
 // Web 管理入口（批次 4.2：仅存储字段；批次 4.5：token/打开浏览器/错误横幅）
 const webEnabledValue = ref(false)
-const webPortValue = ref(17580)
 const webLanAccessValue = ref(false)
 // 用户手动改过端口 → 保存时清除 web_port_auto（端口从此视为显式配置，
 // 被占时后端 D6 报错而非继续降级。安装引导设计 §4 契约）
@@ -684,6 +728,7 @@ const localAddresses = ref<
   { address: string; interface: string; loopback: boolean; ipv6: boolean }[]
 >([])
 const webToken = ref('')
+const isLegacyWebToken = computed(() => /^[0-9a-fA-F]{64}$/.test(webToken.value))
 const webServerErrorMsg = ref('')
 const webResetConfirming = ref(false)
 const webResetting = ref(false)
@@ -708,12 +753,29 @@ async function loadLocalAddresses() {
 
 async function openWebUi() {
   if (!webToken.value) return
-  const port = webPortValue.value || 17580
-  // fragment 传 token：不随请求上送、不入访问日志（设计 D3 / ADR §3.4）。
-  // router 兼容形态 `#/?token=`：裸 `#token=` 会被 hash 路由当路径改写销毁
-  const url = `http://127.0.0.1:${port}/#/?token=${webToken.value}`
-  // Web 模式无 Tauri opener 插件，window.open 两端通用（桌面 WebView 走系统浏览器）
-  window.open(url, '_blank', 'noopener')
+  try {
+    // 以输入框里的有效端口为准：保存有 400ms 防抖，刚改完端口立刻点「打开」时
+    // settingsStore 里还是旧端口，会打开一个已经不再监听的 URL。
+    const port = webPortFor(integerInputs.web_port, settingsStore.settings?.web_port)
+    // fragment 传 token：不随请求上送、不入访问日志（设计 D3 / ADR §3.4）。
+    // router 兼容形态 `#/?token=`：裸 `#token=` 会被 hash 路由当路径改写销毁
+    // 桌面端仅在明确开启 LAN 访问时使用当前网卡地址；否则服务只监听 loopback。
+    let desktopBase = `http://127.0.0.1:${port}/`
+    if (isDesktop && webLanAccessValue.value) {
+      const urls = await invoke<string[]>('get_web_access_urls')
+      desktopBase = urls.find((url) => !url.includes('//127.0.0.1')) ?? desktopBase
+    }
+    const target = new URL(isDesktop ? desktopBase : '/', window.location.origin)
+    target.hash = `/?${new URLSearchParams({ token: webToken.value }).toString()}`
+    if (isDesktop) {
+      await openUrl(target.toString())
+    } else {
+      window.open(target.toString(), '_blank', 'noopener')
+    }
+  } catch (e) {
+    console.error('open web UI failed:', e)
+    toast(t('webOpenBrowserFailed'), 'err')
+  }
 }
 
 async function resetWebToken() {
@@ -860,18 +922,19 @@ watch(
       proxyValue.value = s.proxy_url || ''
       autoCheckUpdateValue.value = s.auto_check_update
       acmeStagingValue.value = s.acme_use_staging
-      alertSystemCpuValue.value = s.alert_system_cpu ?? 90
-      alertSystemMemValue.value = s.alert_system_mem ?? 90
-      alertProcessCpuValue.value = s.alert_process_cpu ?? 90
-      alertProcessMemValue.value = s.alert_process_mem ?? 90
-      metricsRetainDaysValue.value = s.metrics_retain_days ?? 7
-      snapshotKeepValue.value = s.snapshot_keep ?? 5
+      Object.assign(integerInputs, validIntegerChanges(s))
+      webPortTouched.value = false
+      monitorCollectIntervalValue.value = s.monitor_collect_interval_ms ?? 1000
+      monitorAnimationModeValue.value = s.monitor_animation_mode ?? 'balanced'
+      monitorChartFpsValue.value = s.monitor_chart_fps ?? '60'
+      monitorHistoryWindowValue.value = s.monitor_history_window_secs ?? 60
+      monitorBackgroundIntervalValue.value = s.monitor_background_interval_ms ?? 5000
+      monitorReduceWhenHiddenValue.value = s.monitor_reduce_when_hidden ?? true
       webhookUrlValue.value = s.alert_webhook_url || ''
       webhookFormatValue.value = s.alert_webhook_format || 'json'
       webhookSecretValue.value = s.alert_webhook_secret || ''
       smtpEnabledValue.value = s.smtp_enabled
       smtpHostValue.value = s.smtp_host || ''
-      smtpPortValue.value = s.smtp_port ?? 465
       smtpUserValue.value = s.smtp_user || ''
       smtpPassValue.value = s.smtp_pass || ''
       smtpToValue.value = s.smtp_to || ''
@@ -887,7 +950,6 @@ watch(
       ddnsDomainsText.value = (s.ddns_domains || []).join('\n')
       ddnsIpv6Value.value = s.ddns_enable_ipv6
       webEnabledValue.value = s.web_enabled ?? false
-      webPortValue.value = s.web_port ?? 17580
       webLanAccessValue.value = s.web_lan_access ?? false
       serviceBindValue.value = s.service_bind_address ?? ''
     }
@@ -906,7 +968,7 @@ watch(themeValue, (mode) => {
 let saveTimer: ReturnType<typeof setTimeout> | undefined
 
 watch(
-  [closeActionValue, askOnCloseValue, githubProxyValue, proxyValue, autoCheckUpdateValue, acmeStagingValue, alertSystemCpuValue, alertSystemMemValue, alertProcessCpuValue, alertProcessMemValue, metricsRetainDaysValue, snapshotKeepValue, webhookUrlValue, webhookFormatValue, webhookSecretValue, smtpEnabledValue, smtpHostValue, smtpPortValue, smtpUserValue, smtpPassValue, smtpToValue, ddnsEnabledValue, ddnsProviderValue, ddnsCloudflareTokenValue, ddnsAliyunKeyValue, ddnsAliyunSecretValue, ddnsDnspodIdValue, ddnsDnspodKeyValue, ddnsHuaweiKeyValue, ddnsHuaweiSecretValue, ddnsDomainsText, ddnsIpv6Value, webEnabledValue, webPortValue, webLanAccessValue, serviceBindValue],
+  [closeActionValue, askOnCloseValue, githubProxyValue, proxyValue, autoCheckUpdateValue, acmeStagingValue, integerInputs, monitorCollectIntervalValue, monitorAnimationModeValue, monitorChartFpsValue, monitorHistoryWindowValue, monitorBackgroundIntervalValue, monitorReduceWhenHiddenValue, webhookUrlValue, webhookFormatValue, webhookSecretValue, smtpEnabledValue, smtpHostValue, smtpUserValue, smtpPassValue, smtpToValue, ddnsEnabledValue, ddnsProviderValue, ddnsCloudflareTokenValue, ddnsAliyunKeyValue, ddnsAliyunSecretValue, ddnsDnspodIdValue, ddnsDnspodKeyValue, ddnsHuaweiKeyValue, ddnsHuaweiSecretValue, ddnsDomainsText, ddnsIpv6Value, webEnabledValue, webLanAccessValue, serviceBindValue],
   () => {
     clearTimeout(saveTimer)
     saveTimer = setTimeout(save, 400)
@@ -921,37 +983,20 @@ async function save() {
   settingsStore.settings.proxy_url = proxyValue.value
   settingsStore.settings.auto_check_update = autoCheckUpdateValue.value
   settingsStore.settings.acme_use_staging = acmeStagingValue.value
-  // 数值输入被清空时 v-model.number 会给出 ''，直接写进 store 会让 save_settings 反序列化失败
-  // 并污染后续所有保存 —— 这里归一到 [1,100]，非法值回落默认 90
-  const pct = (v: number) => (Number(v) >= 1 && Number(v) <= 100 ? Number(v) : 90)
-  alertSystemCpuValue.value = pct(alertSystemCpuValue.value)
-  alertSystemMemValue.value = pct(alertSystemMemValue.value)
-  alertProcessCpuValue.value = pct(alertProcessCpuValue.value)
-  alertProcessMemValue.value = pct(alertProcessMemValue.value)
-  settingsStore.settings.alert_system_cpu = alertSystemCpuValue.value
-  settingsStore.settings.alert_system_mem = alertSystemMemValue.value
-  settingsStore.settings.alert_process_cpu = alertProcessCpuValue.value
-  settingsStore.settings.alert_process_mem = alertProcessMemValue.value
-  // 指标保留天数归一 [1,90]，非法值回落 7（清空输入同理，防止 '' 写坏 settings.json）
-  metricsRetainDaysValue.value =
-    Number(metricsRetainDaysValue.value) >= 1 && Number(metricsRetainDaysValue.value) <= 90
-      ? Number(metricsRetainDaysValue.value)
-      : 7
-  settingsStore.settings.metrics_retain_days = metricsRetainDaysValue.value
-  // 快照保留数量归一 [1,50]，非法值回落 5（防止 '' 写坏 settings.json）
-  snapshotKeepValue.value =
-    Number(snapshotKeepValue.value) >= 1 && Number(snapshotKeepValue.value) <= 50
-      ? Number(snapshotKeepValue.value)
-      : 5
-  settingsStore.settings.snapshot_keep = snapshotKeepValue.value
-  // 端口输入清空时 v-model.number 给 ''，归一回落 465（同告警阈值的 pct 兜底逻辑）
-  smtpPortValue.value = Number(smtpPortValue.value) >= 1 && Number(smtpPortValue.value) <= 65535 ? Number(smtpPortValue.value) : 465
+  const changes = validIntegerChanges(integerInputs)
+  Object.assign(settingsStore.settings, changes)
+  if (webPortTouched.value && changes.web_port !== undefined) settingsStore.settings.web_port_auto = false
+  settingsStore.settings.monitor_collect_interval_ms = monitorCollectIntervalValue.value
+  settingsStore.settings.monitor_animation_mode = monitorAnimationModeValue.value
+  settingsStore.settings.monitor_chart_fps = monitorChartFpsValue.value
+  settingsStore.settings.monitor_history_window_secs = monitorHistoryWindowValue.value
+  settingsStore.settings.monitor_background_interval_ms = monitorBackgroundIntervalValue.value
+  settingsStore.settings.monitor_reduce_when_hidden = monitorReduceWhenHiddenValue.value
   settingsStore.settings.alert_webhook_url = webhookUrlValue.value
   settingsStore.settings.alert_webhook_format = webhookFormatValue.value
   settingsStore.settings.alert_webhook_secret = webhookSecretValue.value
   settingsStore.settings.smtp_enabled = smtpEnabledValue.value
   settingsStore.settings.smtp_host = smtpHostValue.value
-  settingsStore.settings.smtp_port = smtpPortValue.value
   settingsStore.settings.smtp_user = smtpUserValue.value
   settingsStore.settings.smtp_pass = smtpPassValue.value
   settingsStore.settings.smtp_to = smtpToValue.value
@@ -967,17 +1012,14 @@ async function save() {
   settingsStore.settings.ddns_domains = ddnsDomainsText.value.split('\n')
     .map((x) => x.trim()).filter(Boolean)
   settingsStore.settings.ddns_enable_ipv6 = ddnsIpv6Value.value
-  // Web 端口输入清空时 v-model.number 给 ''，归一回落 17580（同 smtp_port 兜底逻辑）
-  webPortValue.value = Number(webPortValue.value) >= 1 && Number(webPortValue.value) <= 65535 ? Number(webPortValue.value) : 17580
   settingsStore.settings.web_enabled = webEnabledValue.value
-  settingsStore.settings.web_port = webPortValue.value
-  if (webPortTouched.value) settingsStore.settings.web_port_auto = false
   settingsStore.settings.web_lan_access = webLanAccessValue.value
   settingsStore.settings.service_bind_address = serviceBindValue.value
   await settingsStore.saveSettings()
 }
 
 async function testNotify() {
+  if (smtpEnabledValue.value && !validInteger('smtp_port', integerInputs.smtp_port)) return
   if (!webhookUrlValue.value.trim() && !smtpEnabledValue.value) {
     notifyTestOk.value = false
     notifyTestResult.value = t('testNotifyNoChannel')

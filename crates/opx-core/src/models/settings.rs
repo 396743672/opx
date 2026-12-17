@@ -45,9 +45,24 @@ pub struct AppSettings {
     pub alert_process_cpu: u32,
     #[serde(default = "default_ninety")]
     pub alert_process_mem: u32,
-    /// 指标历史保留天数（监控趋势曲线）。默认 7。
-    #[serde(default = "default_metrics_retain_days")]
-    pub metrics_retain_days: u32,
+    /// 前台实时监控采样间隔（毫秒），允许值：250/500/1000/2000/5000。
+    #[serde(default = "default_monitor_collect_interval_ms")]
+    pub monitor_collect_interval_ms: u32,
+    /// 实时曲线动画模式：smooth/balanced/power_saver/off。
+    #[serde(default = "default_monitor_animation_mode")]
+    pub monitor_animation_mode: String,
+    /// 实时曲线帧率上限：15/30/60/display。
+    #[serde(default = "default_monitor_chart_fps")]
+    pub monitor_chart_fps: String,
+    /// 实时图表可视窗口长度（秒）：60/300/900/3600。
+    #[serde(default = "default_monitor_history_window_secs")]
+    pub monitor_history_window_secs: u32,
+    /// 页面隐藏时采样间隔（毫秒）。
+    #[serde(default = "default_monitor_background_interval_ms")]
+    pub monitor_background_interval_ms: u32,
+    /// 页面隐藏时是否降低采样频率。
+    #[serde(default = "default_monitor_reduce_when_hidden")]
+    pub monitor_reduce_when_hidden: bool,
     /// 每实例快照滚动保留数量（备份）。默认 5。
     #[serde(default = "default_snapshot_keep")]
     pub snapshot_keep: u32,
@@ -154,8 +169,29 @@ fn default_ninety() -> u32 {
     90
 }
 
-fn default_metrics_retain_days() -> u32 {
-    7
+
+pub fn default_monitor_collect_interval_ms() -> u32 {
+    1000
+}
+
+fn default_monitor_animation_mode() -> String {
+    "balanced".to_string()
+}
+
+fn default_monitor_chart_fps() -> String {
+    "60".to_string()
+}
+
+fn default_monitor_history_window_secs() -> u32 {
+    60
+}
+
+fn default_monitor_background_interval_ms() -> u32 {
+    5000
+}
+
+fn default_monitor_reduce_when_hidden() -> bool {
+    true
 }
 
 fn default_snapshot_keep() -> u32 {
@@ -180,6 +216,30 @@ pub fn default_web_port() -> u16 {
     17580
 }
 
+impl AppSettings {
+    /// 归一化用户可编辑配置中的监控选项。
+    /// 每个字段独立回退，避免单个脏值导致其它设置丢失。
+    pub fn normalize_monitor_settings(&mut self) {
+        if ![250, 500, 1000, 2000, 5000].contains(&self.monitor_collect_interval_ms) {
+            self.monitor_collect_interval_ms = default_monitor_collect_interval_ms();
+        }
+        if !["smooth", "balanced", "power_saver", "off"]
+            .contains(&self.monitor_animation_mode.as_str())
+        {
+            self.monitor_animation_mode = default_monitor_animation_mode();
+        }
+        if !["15", "30", "60", "display"].contains(&self.monitor_chart_fps.as_str()) {
+            self.monitor_chart_fps = default_monitor_chart_fps();
+        }
+        if ![60, 300, 900, 3600].contains(&self.monitor_history_window_secs) {
+            self.monitor_history_window_secs = default_monitor_history_window_secs();
+        }
+        if ![1000, 2000, 5000, 10000, 30000].contains(&self.monitor_background_interval_ms) {
+            self.monitor_background_interval_ms = default_monitor_background_interval_ms();
+        }
+    }
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -200,7 +260,12 @@ impl Default for AppSettings {
             alert_system_mem: default_ninety(),
             alert_process_cpu: default_ninety(),
             alert_process_mem: default_ninety(),
-            metrics_retain_days: default_metrics_retain_days(),
+            monitor_collect_interval_ms: default_monitor_collect_interval_ms(),
+            monitor_animation_mode: default_monitor_animation_mode(),
+            monitor_chart_fps: default_monitor_chart_fps(),
+            monitor_history_window_secs: default_monitor_history_window_secs(),
+            monitor_background_interval_ms: default_monitor_background_interval_ms(),
+            monitor_reduce_when_hidden: default_monitor_reduce_when_hidden(),
             snapshot_keep: default_snapshot_keep(),
             alert_webhook_url: String::new(),
             alert_webhook_format: default_webhook_format(),
@@ -263,10 +328,6 @@ mod tests {
         assert_eq!(s.alert_system_mem, 90);
         assert_eq!(s.alert_process_cpu, 90);
         assert_eq!(s.alert_process_mem, 90);
-        assert_eq!(
-            s.metrics_retain_days, 7,
-            "旧 settings.json 缺字段时回落默认 7 天"
-        );
     }
 
     #[test]
@@ -350,4 +411,62 @@ mod tests {
         assert_eq!(back.web_port, 18000);
         assert!(back.web_lan_access);
     }
+
+    #[test]
+    fn monitor_settings_default_for_legacy_json() {
+        let json = r#"{
+            "theme":"auto","language":"zh-CN","sidebar_collapsed":false,
+            "software_root":"apps","config_root":"config","mirror_url":"",
+            "auto_check_update":true,"close_window_action":"CloseToTray","ask_on_close":true,
+            "jre_default_id":null,"github_proxy_url":"","proxy_url":""
+        }"#;
+        let settings: AppSettings = serde_json::from_str(json).expect("legacy settings must load");
+        assert_eq!(settings.monitor_collect_interval_ms, 1000);
+        assert_eq!(settings.monitor_animation_mode, "balanced");
+        assert_eq!(settings.monitor_chart_fps, "60");
+        assert_eq!(settings.monitor_history_window_secs, 60);
+        assert_eq!(settings.monitor_background_interval_ms, 5000);
+        assert!(settings.monitor_reduce_when_hidden);
+    }
+
+    #[test]
+    fn invalid_monitor_settings_fall_back_individually() {
+        let mut settings = AppSettings::default();
+        settings.theme = "warm".into();
+        settings.monitor_collect_interval_ms = 750;
+        settings.monitor_animation_mode = "fastest".into();
+        settings.monitor_chart_fps = "120".into();
+        settings.monitor_history_window_secs = 120;
+        settings.monitor_background_interval_ms = 900;
+        settings.monitor_reduce_when_hidden = false;
+
+        settings.normalize_monitor_settings();
+
+        assert_eq!(settings.monitor_collect_interval_ms, 1000);
+        assert_eq!(settings.monitor_animation_mode, "balanced");
+        assert_eq!(settings.monitor_chart_fps, "60");
+        assert_eq!(settings.monitor_history_window_secs, 60);
+        assert_eq!(settings.monitor_background_interval_ms, 5000);
+        assert!(!settings.monitor_reduce_when_hidden);
+        assert_eq!(settings.theme, "warm");
+    }
+
+    #[test]
+    fn valid_monitor_settings_are_preserved() {
+        let mut settings = AppSettings::default();
+        settings.monitor_collect_interval_ms = 250;
+        settings.monitor_animation_mode = "smooth".into();
+        settings.monitor_chart_fps = "display".into();
+        settings.monitor_history_window_secs = 3600;
+        settings.monitor_background_interval_ms = 30000;
+
+        settings.normalize_monitor_settings();
+
+        assert_eq!(settings.monitor_collect_interval_ms, 250);
+        assert_eq!(settings.monitor_animation_mode, "smooth");
+        assert_eq!(settings.monitor_chart_fps, "display");
+        assert_eq!(settings.monitor_history_window_secs, 3600);
+        assert_eq!(settings.monitor_background_interval_ms, 30000);
+    }
+
 }

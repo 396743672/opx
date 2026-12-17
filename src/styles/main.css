@@ -473,3 +473,26 @@ main:hover {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* 桌面应用观感：界面文字默认不可选中，避免误拖选中一整片。
+   需要复制的内容（输入框、日志行、代码块）显式放开，保证仍可选中复制。 */
+body,
+button,
+label,
+span,
+div,
+p,
+h1, h2, h3, h4, h5, h6 {
+  user-select: none;
+  -webkit-user-select: none;
+}
+input,
+textarea,
+[contenteditable="true"],
+code,
+pre,
+.log-line,
+.log-box {
+  user-select: text;
+  -webkit-user-select: text;
+}

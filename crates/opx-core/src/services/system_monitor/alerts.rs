@@ -5,9 +5,15 @@ pub fn should_alert(value: f64, threshold: u32, already_alerting: bool) -> bool 
     value >= threshold as f64 && !already_alerting
 }
 
-/// 是否已恢复：回落到「阈值 - 2 个百分点」以下（迟滞，避免临界抖动反复告警）。
+/// 常规阈值保留 2 个百分点的迟滞。1% 和 2% 用阈值的一半，确保恢复线高于零。
 pub fn is_recovered(value: f64, threshold: u32) -> bool {
-    value < threshold as f64 - 2.0
+    let limit = f64::from(threshold);
+    let recovery = if threshold <= 2 {
+        limit / 2.0
+    } else {
+        limit - 2.0
+    };
+    value < recovery
 }
 
 /// 进程告警键。存活键集合与 `eval` 必须用同一构键函数，否则「释放已退出进程」的判定会失效。
@@ -44,9 +50,33 @@ mod tests {
     #[test]
     fn is_recovered_requires_hysteresis() {
         assert!(!is_recovered(95.0, 90));
-        assert!(!is_recovered(88.5, 90), "阈值下 1.5 个百分点仍在迟滞区，未恢复");
+        assert!(
+            !is_recovered(88.5, 90),
+            "阈值下 1.5 个百分点仍在迟滞区，未恢复"
+        );
+        assert!(!is_recovered(88.0, 90));
         assert!(is_recovered(87.9, 90), "低于 阈值的 2 个百分点才判恢复");
         assert!(is_recovered(10.0, 90));
+    }
+
+    #[test]
+    fn low_threshold_recovers_and_can_alert_again() {
+        for threshold in [1, 2] {
+            let high = f64::from(threshold);
+            assert!(!is_recovered(high / 2.0, threshold));
+            assert!(is_recovered(high / 2.0 - 0.01, threshold));
+            let mut alerting = false;
+            let mut count = 0;
+            for value in [high, high - 0.1, high, 0.0, high] {
+                if should_alert(value, threshold, alerting) {
+                    count += 1;
+                    alerting = true;
+                } else if is_recovered(value, threshold) {
+                    alerting = false;
+                }
+            }
+            assert_eq!(count, 2);
+        }
     }
 
     #[test]
@@ -56,7 +86,9 @@ mod tests {
         assert_eq!(keys, [proc_key(7, "cpu"), proc_key(7, "mem")]);
         let live: std::collections::HashSet<String> = keys.into_iter().collect();
         let mut alerting: std::collections::HashSet<String> =
-            [proc_key(7, "cpu"), proc_key(7, "mem")].into_iter().collect();
+            [proc_key(7, "cpu"), proc_key(7, "mem")]
+                .into_iter()
+                .collect();
         release_stale(&mut alerting, &live);
         assert_eq!(alerting.len(), 2, "存活进程的告警键不应被释放");
     }
@@ -64,12 +96,17 @@ mod tests {
     #[test]
     fn stale_pid_key_does_not_suppress_new_alert() {
         let mut alerting: std::collections::HashSet<String> =
-            ["proc:123:cpu".to_string(), "system:cpu".to_string()].into_iter().collect();
+            ["proc:123:cpu".to_string(), "system:cpu".to_string()]
+                .into_iter()
+                .collect();
         // 本轮存活进程里没有 123（已退出）
         let live: std::collections::HashSet<String> =
             ["proc:456:cpu".to_string()].into_iter().collect();
         release_stale(&mut alerting, &live);
-        assert!(!alerting.contains("proc:123:cpu"), "退出进程的告警键应被释放");
+        assert!(
+            !alerting.contains("proc:123:cpu"),
+            "退出进程的告警键应被释放"
+        );
         assert!(alerting.contains("system:cpu"), "非 proc 键不受影响");
         // 释放后同 PID 的新进程可重新告警
         assert!(should_alert(95.0, 90, alerting.contains("proc:123:cpu")));
