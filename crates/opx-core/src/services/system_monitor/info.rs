@@ -6,6 +6,9 @@ use sysinfo::{CpuRefreshKind, Disks, MemoryRefreshKind, Networks, RefreshKind, S
 use crate::models::system::{
     Availability, DiskInfo, NetworkInfo, NetworkInterfaceInfo, SystemInfo,
 };
+// 仅非 Windows 分支的「GPU 不可用」占位用到（Windows 走 windows_gpu::sample_gpus）。
+#[cfg(not(windows))]
+use crate::models::system::GpuInfo;
 
 /// Keep the OS handles alive between samples. sysinfo computes some values from
 /// deltas and its list refresh methods also let us notice hot-plugged devices.
