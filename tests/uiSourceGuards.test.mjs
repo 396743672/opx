@@ -147,3 +147,27 @@ test('PerformancePage line() compacts long series before smoothing', () => {
   )
   assert.ok(line.includes('chartWidth.value'), 'compaction threshold comes from the chart width')
 })
+
+test('SoftwareInstanceRow routes every action button through the shared operation guard', () => {
+  const src = code(read('../src/modules/software-manager/components/SoftwareInstanceRow.vue'))
+  assert.match(src, /import\s*\{[^}]*operationAllowed[^}]*\}\s*from\s*'@\/utils\/softwareOpsGuard'/)
+  // 八个独立操作按钮的 disabled 依据必须走 operationAllowed
+  // （startup/deps 复用 canStartupSettings = canConfig 的 'config' 守卫，权限相同）
+  for (const op of ['start', 'stop', 'upgrade', 'config', 'log', 'backup', 'reset', 'uninstall']) {
+    assert.ok(
+      src.includes(`operationAllowed(props.software.status, '${op}'`),
+      `按钮 ${op} 未走 operationAllowed 守卫`,
+    )
+  }
+  assert.match(src, /canStartupSettings\s*=\s*computed\(\(\)\s*=>\s*canConfig\.value\)/, 'startup/deps must inherit the config guard')
+  // 日志/备份/重置必须各自独立判定，不得再共用一个 canOps（共用会放行运行中备份/重置）
+  assert.equal(/\bcanOps\b/.test(src), false, 'canOps must not be reused — operations now have distinct guards')
+})
+
+test('global styles disable text selection but keep log/code/inputs selectable', () => {
+  const src = read('../src/styles/main.css')
+  assert.match(src, /body[\s\S]*?user-select:\s*none/)
+  for (const sel of ['input', 'textarea', 'code', 'pre', '.log-line']) {
+    assert.ok(src.includes(sel), `selection exemption for ${sel} missing`)
+  }
+})
