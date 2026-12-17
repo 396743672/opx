@@ -12,12 +12,16 @@
         <button class="btn" @click="loadInstalled" :disabled="loading">
           <Icon icon="mdi:refresh" /> {{ $t('refresh') }}
         </button>
+        <button class="btn" @click="showRepair = true">
+          <Icon icon="mdi:hammer-wrench" /> {{ $t('installationRepair') }}
+        </button>
         <button class="btn" @click="showLogSearch = true">
           <Icon icon="mdi:magnify" /> {{ $t('globalLogSearch') }}
         </button>
       </template>
     </PageHeader>
 
+    <InstallationRepairDialog v-if="showRepair" @close="showRepair = false" @repaired="loadInstalled" />
     <GlobalLogSearchDialog v-if="showLogSearch" @close="showLogSearch = false" />
 
     <div v-if="loading && installed.length === 0">
@@ -141,6 +145,7 @@ import { Icon } from '@iconify/vue'
 import { invoke } from '@/utils/ipc'
 import { listen, type UnlistenFn } from '@/utils/transport'
 import { useI18n } from 'vue-i18n'
+import { useToast } from '@/composables/useToast'
 import PageHeader from '@/components/PageHeader.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import SoftwareInstanceRow from '../components/SoftwareInstanceRow.vue'
@@ -153,6 +158,7 @@ import CustomStartCommandDialog from '../components/CustomStartCommandDialog.vue
 import UninstallBlockedDialog from '../components/UninstallBlockedDialog.vue'
 import LogViewerDialog from '../components/LogViewerDialog.vue'
 import GlobalLogSearchDialog from '../components/GlobalLogSearchDialog.vue'
+import InstallationRepairDialog from '../components/InstallationRepairDialog.vue'
 import BackupRestoreDialog from '../components/BackupRestoreDialog.vue'
 import InstallProgressDialog from '../components/InstallProgressDialog.vue'
 import { useLifecycleStore } from '../stores/lifecycle'
@@ -162,9 +168,11 @@ import type { UpgradeInfo } from '@/models/software'
 
 const lifecycleStore = useLifecycleStore()
 const { t } = useI18n()
+const { toast } = useToast()
 
 const installed = ref<InstalledSoftware[]>([])
 const showLogSearch = ref(false)
+const showRepair = ref(false)
 const loading = ref(false)
 const configTarget = ref<InstalledSoftware | null>(null)
 const startupTarget = ref<InstalledSoftware | null>(null)
@@ -485,6 +493,11 @@ onMounted(async () => {
     if (payload.phase === 'completed') {
       loadInstalled()
       loadUpgrades()
+      // 旧版本目录删不掉（仍被占用）：后端在事件里带了路径，必须告诉用户去手动清理，
+      // 否则磁盘上悄悄留着一份孤儿目录用户无从得知。给 8s 让用户来得及读。
+      if (payload.leftover_path) {
+        toast(t('upgradeLeftoverLeft', { path: payload.leftover_path }), 'err', 8000)
+      }
     }
   })
 })

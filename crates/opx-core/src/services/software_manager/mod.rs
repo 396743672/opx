@@ -25,8 +25,11 @@ pub mod log_viewer;
 pub mod netutils;
 pub mod process_monitor;
 pub mod providers;
+pub mod repair;
 pub mod start_stop;
 pub mod uninstall_guard;
+mod version_change;
+pub use version_change::VersionChange;
 
 use std::collections::HashMap;
 use std::sync::{Mutex, RwLock};
@@ -171,30 +174,6 @@ impl SoftwareManager {
         tasks.values().any(|t| t.key == key && t.version == version)
     }
 
-    pub fn add_install_task(&self, install_id: String, key: String, version: String) {
-        let mut tasks = self.install_tasks.lock().unwrap_or_else(|e| e.into_inner());
-        tasks.insert(
-            install_id,
-            InstallTaskState {
-                key,
-                version,
-                created_at: Local::now(),
-            },
-        );
-    }
-
-    pub fn remove_install_task(&self, install_id: &str) {
-        let mut tasks = self.install_tasks.lock().unwrap_or_else(|e| e.into_inner());
-        tasks.remove(install_id);
-    }
-
-    pub fn add_installed(&self, software: InstalledSoftware) -> Result<()> {
-        let mut installed = self.installed.write().unwrap();
-        installed.software.push(software);
-        Self::save_installed_list(&installed)?;
-        Ok(())
-    }
-
     /// 卸载已安装软件：删除安装目录 + 从 installed.json 移除记录 + 若是默认 JRE 则清除
     /// 返回被移除的 InstalledSoftware（供命令层用），找不到返回 Err
     pub fn remove_installed(&self, installed_id: &str) -> Result<InstalledSoftware> {
@@ -206,6 +185,10 @@ impl SoftwareManager {
                 .iter()
                 .position(|s| s.id == installed_id)
                 .ok_or_else(|| anyhow::anyhow!("未找到安装记录: {}", installed_id))?;
+            let source = &installed.software[pos];
+            if self.is_installing(&source.key, &source.version) {
+                anyhow::bail!("版本切换中，暂时无法卸载");
+            }
             removed = installed.software.remove(pos);
             Self::save_installed_list(&installed)?;
         } // 写锁在此释放
@@ -366,6 +349,11 @@ impl SoftwareManager {
     /// 并发双启动（P1-2 启动竞态：双进程/端口冲突）。失败时不产生任何变更。
     pub fn try_reserve_start(&self, installed_id: &str) -> Result<()> {
         let mut installed = self.installed.write().unwrap();
+        if let Some(sw) = installed.software.iter().find(|s| s.id == installed_id) {
+            if self.is_installing(&sw.key, &sw.version) {
+                anyhow::bail!("版本切换中，暂时无法启动");
+            }
+        }
         lifecycle::reserve_start_in_list(&mut installed, installed_id)?;
         Self::save_installed_list(&installed)?;
         Ok(())
@@ -509,6 +497,122 @@ mod tests {
 
     fn list(items: Vec<InstalledSoftware>) -> InstalledSoftwareList {
         InstalledSoftwareList { software: items }
+    }
+
+    fn test_manager(items: Vec<InstalledSoftware>) -> SoftwareManager {
+        SoftwareManager {
+            installed: RwLock::new(list(items)),
+            catalog: RwLock::new(Catalog { updated_at: None, entries: vec![] }),
+            install_tasks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    #[test]
+    fn install_and_version_change_cannot_share_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let apps = tmp.path();
+        let old = apps.join("mysql/1.0");
+        let new = apps.join("mysql/2.0");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("original"), b"live").unwrap();
+        let mut sw = entry("Stopped", None);
+        sw.install_path = old.to_string_lossy().into_owned();
+        let manager = test_manager(vec![sw.clone()]);
+
+        // 同时起跑，两个线程都返回后再释放胜出者的目录，避免依赖 sleep 时序。
+        let barrier = std::sync::Barrier::new(2);
+        let (install, change) = std::thread::scope(|scope| {
+            let install = scope.spawn(|| {
+                barrier.wait();
+                manager.reserve_install(apps, "mysql", "2.0", "install")
+            });
+            let change = scope.spawn(|| {
+                barrier.wait();
+                manager.reserve_version_change(&sw, "2.0")
+            });
+            (install.join().unwrap(), change.join().unwrap())
+        });
+        assert_ne!(install.is_ok(), change.is_ok());
+        assert!(manager.is_installing("mysql", "2.0"));
+        std::fs::write(new.join("partial"), b"owned").unwrap();
+        assert!(manager.reserve_install(apps, "mysql", "2.0", "retry").is_err());
+        assert!(manager.reserve_version_change(&sw, "2.0").is_err());
+        assert_eq!(std::fs::read(new.join("partial")).unwrap(), b"owned");
+        drop((install, change));
+        assert!(!new.exists());
+        assert!(!manager.is_installing("mysql", "2.0"));
+        assert!(!manager.is_installing("mysql", "1.0"));
+        assert_eq!(std::fs::read(old.join("original")).unwrap(), b"live");
+        assert!(manager.reserve_install(apps, "mysql", "2.0", "retry").is_ok());
+    }
+
+    #[test]
+    fn install_preserves_existing_directories_and_allows_distinct_versions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let apps = tmp.path();
+        let manager = test_manager(vec![]);
+        let occupied = apps.join("custom/old");
+        std::fs::create_dir_all(&occupied).unwrap();
+        std::fs::write(occupied.join("keep"), b"live").unwrap();
+        assert!(manager.reserve_install(apps, "custom", "old", "a").is_err());
+        assert!(!manager.is_installing("custom", "old"));
+        assert_eq!(std::fs::read(occupied.join("keep")).unwrap(), b"live");
+
+        let first = manager.reserve_install(apps, "custom", "first", "a").unwrap();
+        assert!(manager.reserve_install(apps, "custom", "first", "b").is_err());
+        let second = manager.reserve_install(apps, "custom", "second", "b").unwrap();
+        drop(first);
+        assert!(second.path().is_dir());
+        assert!(manager.is_installing("custom", "second"));
+    }
+
+    #[test]
+    fn version_change_preserves_identity_and_only_cleans_its_own_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = tmp.path().join("1.0");
+        let new = tmp.path().join("2.0");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("original"), b"ok").unwrap();
+        let mut sw = entry("Stopped", None);
+        sw.install_path = old.to_string_lossy().into_owned();
+        sw.depends_on = vec!["db".into()];
+        sw.config = serde_json::json!({"setting": 3});
+        sw.custom_start_command = Some(serde_json::from_value(serde_json::json!({
+            "executable":"run", "args":[], "health_check":{"kind":"None"}
+        })).unwrap());
+        let manager = test_manager(vec![sw.clone()]);
+        assert!(manager.reserve_version_change(&sw, "1.0").is_err());
+        std::fs::create_dir(&new).unwrap();
+        std::fs::write(new.join("other"), b"keep").unwrap();
+        assert!(manager.reserve_version_change(&sw, "2.0").is_err());
+        assert_eq!(std::fs::read(new.join("other")).unwrap(), b"keep");
+        std::fs::remove_file(new.join("other")).unwrap();
+        std::fs::remove_dir(&new).unwrap();
+
+        let change = manager.reserve_version_change(&sw, "2.0").unwrap();
+        assert!(manager.reserve_version_change(&sw, "3.0").is_err());
+        assert!(manager.try_reserve_start(&sw.id).is_err());
+        assert!(manager.remove_installed(&sw.id).is_err());
+        assert!(change.commit_with("T 2.0", |_| anyhow::bail!("disk full")).is_err());
+        assert_eq!(manager.get_installed()[0].version, "1.0");
+        assert!(old.join("original").is_file());
+        assert!(!new.exists());
+
+        let change = manager.reserve_version_change(&sw, "2.0").unwrap();
+        std::fs::write(change.path().join("new"), b"ok").unwrap();
+        change.commit_with("T 2.0", |l| {
+            assert!(old.join("original").is_file());
+            assert_eq!(l.software.len(), 1);
+            Ok(())
+        }).unwrap();
+        assert!(!old.exists());
+        assert!(new.join("new").is_file());
+        let result = &manager.get_installed()[0];
+        assert_eq!(result.id, sw.id);
+        assert_eq!(result.depends_on, sw.depends_on);
+        assert_eq!(result.config, sw.config);
+        assert_eq!(result.custom_start_command.as_ref().unwrap().executable, "run");
+        assert_eq!(result.version, "2.0");
     }
 
     #[test]

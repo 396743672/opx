@@ -25,8 +25,11 @@ pub fn read_settings() -> Result<AppSettings, String> {
     let Ok(s) = std::fs::read_to_string(&path) else {
         return Ok(Default::default());
     };
-    match serde_json::from_str(&s) {
-        Ok(v) => Ok(v),
+    match serde_json::from_str::<AppSettings>(&s) {
+        Ok(mut v) => {
+            v.normalize_monitor_settings();
+            Ok(v)
+        }
         Err(e) => {
             tracing::warn!(error = %e, path = %path.display(), "settings.json 解析失败，使用默认设置");
             Ok(Default::default())

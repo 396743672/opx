@@ -10,6 +10,17 @@ use crate::services::website_manager::WebsiteManager;
 
 const CHECK_INTERVAL_SECS: u64 = 3600;
 const RENEW_BEFORE_DAYS: i64 = 30;
+/// 续期期间用户改了证书配置：本次签发结果作废，但不算续期失败。
+const RENEW_CONFLICT: &str = "续期期间站点证书配置已变更";
+
+/// 写回续期结果失败的两类原因：
+///
+/// - **冲突类**（站点已删除，或证书配置在续期期间被改）：不是故障，下一轮会自然重试，
+///   只记 warn、不计入 `acme_renew_failed`；
+/// - **其余**（nginx 校验/reload、清单写入失败）：真失败，必须上报。
+fn is_renew_conflict(error: &str, site_exists: bool) -> bool {
+    !site_exists || error == RENEW_CONFLICT
+}
 
 /// 是否需要续期：缺失/不可解析 → true；已过期或距到期 < days → true。
 pub fn needs_renewal(expires: Option<&str>, now: chrono::DateTime<chrono::Local>, days: i64) -> bool {
@@ -77,24 +88,26 @@ pub async fn run_scheduler(
             };
             match crate::services::acme::issue_certificate(&domain, &acme, &cert_dir, |_, _| {}).await {
                 Ok(_) => {
-                    if let Some(mut s) = wm.get(&site.id) {
-                        // 与自签/手动签发一致存相对路径（绝对路径在 nginx 重装后会失效）
+                    // 只合并证书字段，保留签发过程中用户对其他字段的编辑。
+                    let result = wm.update_site(&nginx, &site.id, |s| {
+                        if !s.ssl.acme || s.server_name != site.server_name || s.ssl.dns_account_id != site.ssl.dns_account_id {
+                            return Err(RENEW_CONFLICT.into());
+                        }
                         let base = format!("sites-data/certs/{}", domain);
                         s.ssl.cert_path = Some(format!("{base}.crt"));
                         s.ssl.key_path = Some(format!("{base}.key"));
                         s.ssl.cert_expires_at =
                             Some((chrono::Local::now() + chrono::Duration::days(90)).to_rfc3339());
-                        if let Err(e) = wm.upsert_mem(s) {
-                            tracing::warn!(site = %site.id, error = %e, "更新站点 SSL 配置失败");
-                        }
-                    }
-                    if let Err(e) = wm.persist() {
-                        tracing::warn!(site = %site.id, error = %e, "持久化站点配置失败");
-                    }
-                    // 审计要与实际一致：配置重载失败就不记为续期成功
-                    match crate::services::website_manager::regenerate::regenerate(&sm.get_installed(), &wm, true) {
+                        Ok(())
+                    });
+                    match result {
                         Ok(_) => {
                             crate::oplog!("acme_renew", &format!("{} ({})", site.name, domain));
+                        }
+                        Err(e) if is_renew_conflict(&e, wm.get(&site.id).is_some()) => {
+                            // 证书已签出但配置被改动/站点被删：不能算续期失败（否则每轮都报错），
+                            // 下轮调度会按最新配置重新判断（新证书已在磁盘上，可被下次写入引用）。
+                            tracing::warn!(site = %site.id, error = %e, "续期结果未写回：站点配置已变更，下轮重试");
                         }
                         Err(e) => {
                             tracing::warn!(site = %site.id, error = %e, "续期后 nginx 配置重建/reload 失败");
@@ -116,6 +129,16 @@ mod tests {
 
     fn now() -> chrono::DateTime<chrono::Local> {
         chrono::Local.with_ymd_and_hms(2026, 9, 11, 0, 0, 0).unwrap()
+    }
+
+    #[test]
+    fn renewal_writeback_conflict_is_not_a_failure() {
+        // 站点被删 / 配置在续期期间被改 → 冲突，下轮自然重试，不记 acme_renew_failed
+        assert!(is_renew_conflict(RENEW_CONFLICT, true));
+        assert!(is_renew_conflict("i18n:siteNotFound", false));
+        // nginx 校验/reload、清单写入失败 → 真失败，必须上报
+        assert!(!is_renew_conflict("i18n:nginxReloadFailed", true));
+        assert!(!is_renew_conflict("保存站点列表失败", true));
     }
 
     #[test]

@@ -67,7 +67,7 @@
         <button
           v-if="upgradeTo"
           class="btn primary"
-          :disabled="actingStates?.[software.id] != null"
+          :disabled="!canUpgrade"
           :title="t('upgradeHint')"
           @click="$emit('upgrade')"
         >
@@ -76,7 +76,7 @@
         <button
           v-if="rollbackTo"
           class="btn"
-          :disabled="actingStates?.[software.id] != null"
+          :disabled="!canUpgrade"
           :title="t('rollbackTo', { v: rollbackTo })"
           @click="$emit('rollback')"
         >
@@ -91,13 +91,13 @@
         <button class="btn" :disabled="!canConfig" @click="$emit('config')">
           <Icon icon="mdi:cog-outline" /> {{ $t('config') }}
         </button>
-        <button class="btn" :disabled="!canOps" :title="$t('logs')" @click="$emit('log')">
+        <button class="btn" :disabled="!canLog" :title="$t('logs')" @click="$emit('log')">
           <Icon icon="mdi:file-document-outline" /> {{ $t('logs') }}
         </button>
-        <button class="btn" :disabled="!canOps" :title="$t('backup')" @click="$emit('backup')">
+        <button class="btn" :disabled="!canBackup" :title="$t('backup')" @click="$emit('backup')">
           <Icon icon="mdi:backup-restore" /> {{ $t('backup') }}
         </button>
-        <button class="btn danger" :disabled="!canOps" :title="$t('resetInstance')" @click="$emit('reset')">
+        <button class="btn danger" :disabled="!canReset" :title="$t('resetInstance')" @click="$emit('reset')">
           <Icon icon="mdi:rotate-left" /> {{ $t('resetInstance') }}
         </button>
         <button class="btn" :disabled="!canStartupSettings" :title="$t('startupSettings')" @click="$emit('startup-settings')">
@@ -123,6 +123,7 @@ import StatusBadge from './StatusBadge.vue'
 import { InstalledSoftware, SoftwareCategory, SoftwareStatus, type PortReport } from '@/models/software'
 import { translateError } from '@/utils/i18nError'
 import { webAccessHost } from '@/utils/accessHost'
+import { operationAllowed } from '@/utils/softwareOpsGuard'
 
 const { t, te } = useI18n()
 
@@ -273,47 +274,52 @@ const depsNames = computed(() =>
   (props.software.depends_on ?? []).map((id) => props.depsNameMap?.[id] || id),
 )
 
+// 各按钮统一走操作守卫（TDD 覆盖于 tests/softwareOpsGuard.test.mjs）：
+// 过渡态（启动/停止中）禁用一切；运行中仅可停止/看日志；升级/备份/重置须先停止。
+const guardOpts = computed(() => ({
+  hasPid: props.software.pid != null,
+  acting: props.actingStates?.[props.software.id] ?? null,
+}))
+
 const canStart = computed(
   () =>
     !isRuntime.value &&
-    (props.software.status === SoftwareStatus.Stopped ||
-      props.software.status === SoftwareStatus.Error ||
-      props.software.status === SoftwareStatus.Unknown) &&
-    props.actingStates?.[props.software.id] !== 'start',
+    operationAllowed(props.software.status, 'start', guardOpts.value),
 )
 
 const canStop = computed(
   () =>
     !isRuntime.value &&
-    (props.software.status === SoftwareStatus.Running ||
-      props.software.status === SoftwareStatus.Starting ||
-      props.software.status === SoftwareStatus.Initializing ||
-      // Error 仅在仍有存活进程时可停止（如健康检查超时）；启动失败/崩溃无 PID，不显示停止
-      (props.software.status === SoftwareStatus.Error && props.software.pid != null)) &&
-    props.actingStates?.[props.software.id] !== 'stop',
+    operationAllowed(props.software.status, 'stop', guardOpts.value),
 )
 
-// Bug 3 修复：运行中的软件不允许修改配置（Running 状态下配置按钮置灰）
+const canUpgrade = computed(
+  () =>
+    !isRuntime.value &&
+    operationAllowed(props.software.status, 'upgrade', guardOpts.value),
+)
+
+// 运行中的软件不允许修改配置（Running 状态下配置按钮置灰）
 const canConfig = computed(
   () =>
     !isRuntime.value &&
-    props.software.status !== SoftwareStatus.Running &&
-    props.software.status !== SoftwareStatus.Starting &&
-    props.software.status !== SoftwareStatus.Stopping &&
-    props.software.status !== SoftwareStatus.Initializing,
+    operationAllowed(props.software.status, 'config', guardOpts.value),
 )
 
 const canStartupSettings = computed(() => canConfig.value)
 
-// JRE/JDK 是运行时依赖，不支持日志/备份入口（与 isRuntime 一致）
-const canOps = computed(() => !isRuntime.value)
+const canLog = computed(
+  () => !isRuntime.value && operationAllowed(props.software.status, 'log', guardOpts.value),
+)
+const canBackup = computed(
+  () => !isRuntime.value && operationAllowed(props.software.status, 'backup', guardOpts.value),
+)
+const canReset = computed(
+  () => !isRuntime.value && operationAllowed(props.software.status, 'reset', guardOpts.value),
+)
 
 const canUninstall = computed(
-  () =>
-    props.software.status === SoftwareStatus.Stopped ||
-    props.software.status === SoftwareStatus.Error ||
-    props.software.status === SoftwareStatus.Unknown ||
-    props.software.status === SoftwareStatus.Initializing,
+  () => operationAllowed(props.software.status, 'uninstall', guardOpts.value),
 )
 
 const uninstallHint = computed(() => (canUninstall.value ? '' : '请先停止后再卸载'))

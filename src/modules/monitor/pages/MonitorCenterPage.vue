@@ -1,15 +1,12 @@
 <template>
   <div class="animate-fade-in">
-    <PageHeader icon="mdi:chart-timeline-variant" :title="$t('monitorCenter')">
+    <PageHeader icon="mdi:monitor-dashboard" :title="$t('monitorCenter')">
       <template #actions>
         <input
           v-model="searchKeyword"
           class="h-8 px-2 w-48 text-sm rounded-md bg-muted border border-border outline-none focus:border-primary"
           :placeholder="$t('searchProcessPlaceholder')"
         />
-        <button class="btn" @click="loadMetricsHistory">
-          <Icon icon="mdi:refresh" /> {{ $t('refresh') }}
-        </button>
       </template>
     </PageHeader>
 
@@ -51,7 +48,12 @@
       </div>
       <div v-else class="space-y-1">
         <div v-for="row in filteredRows" :key="row.pid" class="border border-border rounded-md">
-          <div class="flex items-center justify-between px-3 py-2 text-sm">
+          <button
+            type="button"
+            class="flex w-full items-center justify-between px-3 py-2 text-sm text-left"
+            :aria-expanded="expandedPids.has(row.pid)"
+            @click="toggleProcess(row.pid)"
+          >
             <span class="flex items-center gap-2 min-w-0">
               <Icon
                 :icon="row.type === 'springboot' ? 'mdi:leaf' : 'mdi:server'"
@@ -75,29 +77,31 @@
                 <Icon v-if="row.memPct >= thresholds.mem" icon="mdi:alert" />
                 {{ $t('memory') }} {{ formatBytes(row.memBytes) }}
               </span>
-              <button class="btn btn-sm" @click="toggleProcess(row.pid)">
-                {{ expandedPids.has(row.pid) ? $t('collapse') : $t('view') }}
-              </button>
+              <Icon
+                :icon="expandedPids.has(row.pid) ? 'mdi:chevron-up' : 'mdi:chevron-down'"
+                class="text-muted-foreground"
+              />
             </span>
-          </div>
+          </button>
+          <!-- 曲线取自当前运行期环形缓存，窗口与整机趋势一致；无落盘历史 -->
           <div
             v-if="expandedPids.has(row.pid)"
             class="border-t border-border p-3 grid grid-cols-1 lg:grid-cols-2 gap-4"
           >
             <div>
               <div class="text-xs text-muted-foreground mb-1">{{ $t('cpuUsage') }}</div>
-              <TrendChart
+              <LiveMetricChart
                 metric="cpu"
-                :points="procHistory[String(row.pid)] ?? []"
+                :points="systemStore.processHistory[String(row.pid)] ?? []"
                 color-var="--color-chart-1"
                 :height="120"
               />
             </div>
             <div>
               <div class="text-xs text-muted-foreground mb-1">{{ $t('memoryUsageOfTotal') }}</div>
-              <TrendChart
+              <LiveMetricChart
                 metric="memory"
-                :points="procHistory[String(row.pid)] ?? []"
+                :points="systemStore.processHistory[String(row.pid)] ?? []"
                 color-var="--color-chart-2"
                 :height="120"
                 :max="100"
@@ -107,21 +111,19 @@
         </div>
       </div>
     </div>
+
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from 'vue'
-import { invoke } from '@/utils/ipc'
+import { ref, computed, onUnmounted, watch } from 'vue'
 import { useSettingsStore } from '@/stores/settings'
 import { useSystemStore } from '@/stores/system'
 import { useRunningSoftware } from '@/composables/useRunningSoftware'
-import type { ProcessSample } from '@/models/process'
-import type { HistoryPoint } from '@/models/system'
 import PageHeader from '@/components/PageHeader.vue'
 import StatCard from '@/components/StatCard.vue'
 import CardHeader from '@/components/CardHeader.vue'
-import TrendChart from '@/components/TrendChart.vue'
+import LiveMetricChart from '@/components/LiveMetricChart.vue'
 import { Icon } from '@iconify/vue'
 import { formatBytes } from '@/utils/format'
 
@@ -129,10 +131,15 @@ const systemStore = useSystemStore()
 const settingsStore = useSettingsStore()
 const { runningSoftware, runningApps } = useRunningSoftware()
 
-/** 最近一次采样结果（pid -> sample），用于表格实时值回填 */
-const latestSamples = ref<Map<number, ProcessSample>>(new Map())
-const expandedPids = ref<Set<number>>(new Set())
 const searchKeyword = ref('')
+const expandedPids = ref<Set<number>>(new Set())
+
+function toggleProcess(pid: number) {
+  const next = new Set(expandedPids.value)
+  if (next.has(pid)) next.delete(pid)
+  else next.add(pid)
+  expandedPids.value = next
+}
 
 interface ProcRow {
   name: string
@@ -147,13 +154,13 @@ const processRows = computed<ProcRow[]>(() => {
   const rows: ProcRow[] = []
   for (const s of runningSoftware.value) {
     if (s.pid == null) continue
-    const smp = latestSamples.value.get(s.pid)
+    const smp = systemStore.processSamples[String(s.pid)]
     const memPct = systemStore.memTotal > 0 ? ((smp?.mem_bytes ?? 0) / systemStore.memTotal) * 100 : 0
     rows.push({ name: s.name, type: 'software', pid: s.pid, cpu: smp?.cpu_usage ?? 0, memBytes: smp?.mem_bytes ?? 0, memPct })
   }
   for (const a of runningApps.value) {
     if (a.pid == null) continue
-    const smp = latestSamples.value.get(a.pid)
+    const smp = systemStore.processSamples[String(a.pid)]
     const memPct = systemStore.memTotal > 0 ? ((smp?.mem_bytes ?? 0) / systemStore.memTotal) * 100 : 0
     rows.push({ name: a.name, type: 'springboot', pid: a.pid, cpu: smp?.cpu_usage ?? 0, memBytes: smp?.mem_bytes ?? 0, memPct })
   }
@@ -188,42 +195,15 @@ const alertHintParams = computed(() => {
 const alertingCpu = computed(() => processRows.value.filter((r) => r.cpu >= thresholds.value.cpu).length)
 const alertingMem = computed(() => processRows.value.filter((r) => r.memPct >= thresholds.value.mem).length)
 
-function toggleProcess(pid: number) {
-  const next = new Set(expandedPids.value)
-  next.has(pid) ? next.delete(pid) : next.add(pid)
-  expandedPids.value = next
-}
 
-// 趋势曲线读后端持久化序列（30s 粒度），前端不做累积
-const procHistory = ref<Record<string, HistoryPoint[]>>({})
-
-async function loadMetricsHistory() {
-  try {
-    procHistory.value = await invoke<Record<string, HistoryPoint[]>>('process_metrics_history')
-  } catch {
-    // 首次尚无历史文件：保持空对象即可
-  }
-}
-
-let procTimer: number | null = null
-let metricsTimer: number | null = null
-
-onMounted(() => {
-  // 进程采样：与整机轮询同频（1s），只刷新实时数值（告警由后端常驻循环负责）
-  procTimer = window.setInterval(async () => {
-    const pids = processRows.value.map((r) => r.pid).filter((p) => p != null)
-    if (pids.length === 0) return
-    const samples = await systemStore.sampleProcesses(pids)
-    for (const s of samples) {
-      latestSamples.value.set(s.pid, s)
-    }
-  }, 1000)
-  loadMetricsHistory()
-  metricsTimer = window.setInterval(loadMetricsHistory, 30_000)
-})
+// 进程实时采样由全局系统协调器统一调度，页面只登记当前需要的 PID。
+watch(
+  processRows,
+  (rows) => systemStore.setProcessPids(rows.map((row) => row.pid)),
+  { immediate: true },
+)
 
 onUnmounted(() => {
-  if (procTimer) clearInterval(procTimer)
-  if (metricsTimer) clearInterval(metricsTimer)
+  systemStore.setProcessPids([])
 })
 </script>
