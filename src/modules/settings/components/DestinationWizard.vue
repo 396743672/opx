@@ -186,7 +186,16 @@
               <div v-if="baiduDevice" class="warn-banner baidu-device">
                 <Icon icon="mdi:cellphone-key" />
                 <div class="baidu-device-body">
-                  <span>{{ $t('backupTransferBaiduDeviceHint', { url: baiduDevice.verification_url }) }}</span>
+                  <span>{{ $t('backupTransferBaiduDeviceHint') }}</span>
+                  <div class="baidu-device-url">
+                    <code>{{ baiduDevice.verification_url }}</code>
+                    <button class="btn btn-sm" type="button" @click="openBaiduUrl">
+                      <Icon icon="mdi:open-in-new" /> {{ $t('backupTransferBaiduOpenUrl') }}
+                    </button>
+                    <button class="btn btn-sm" type="button" @click="copyBaiduUrl">
+                      <Icon icon="mdi:content-copy" /> {{ $t('backupTransferBaiduCopyUrl') }}
+                    </button>
+                  </div>
                   <div class="baidu-device-code">
                     <code>{{ baiduDevice.user_code }}</code>
                     <button class="btn btn-sm" type="button" @click="copyBaiduCode">
@@ -272,8 +281,11 @@
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { Icon } from '@iconify/vue'
 import { useI18n } from 'vue-i18n'
+import { openUrl } from '@tauri-apps/plugin-opener'
 import { newId } from '@/utils/id'
 import { copyText } from '@/utils/clipboard'
+import { isDesktop } from '@/utils/transport'
+import { toast } from '@/composables/useToast'
 import { translateError } from '@/utils/i18nError'
 import { i18n } from '@/utils/i18n'
 import {
@@ -484,10 +496,21 @@ async function pollBaiduAuth() {
 }
 async function copyBaiduCode() {
   if (!baiduDevice.value) return
-  try {
-    await copyText(baiduDevice.value.user_code)
-  } catch {
-    // 复制失败不阻断授权流程
+  const ok = await copyText(baiduDevice.value.user_code)
+  toast(t(ok ? 'webCopyDone' : 'backupTransferCopyFailed'), ok ? 'ok' : 'err')
+}
+async function copyBaiduUrl() {
+  if (!baiduDevice.value) return
+  const ok = await copyText(baiduDevice.value.verification_url)
+  toast(t(ok ? 'webCopyDone' : 'backupTransferCopyFailed'), ok ? 'ok' : 'err')
+}
+async function openBaiduUrl() {
+  const url = baiduDevice.value?.verification_url
+  if (!url) return
+  if (isDesktop) {
+    await openUrl(url).catch(() => {})
+  } else {
+    window.open(url, '_blank', 'noopener')
   }
 }
 function onPathModeChange(e: Event) {
@@ -651,7 +674,8 @@ onUnmounted(() => stopBaiduPoll())
 .test-result.bad { color: var(--color-destructive); }
 .baidu-device { color: var(--color-foreground); background: color-mix(in oklch, var(--color-primary) 10%, transparent); }
 .baidu-device-body { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
-.baidu-device-code { display: flex; align-items: center; gap: 8px; }
+.baidu-device-url, .baidu-device-code { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.baidu-device-url code { font-family: var(--font-mono); font-size: 12px; overflow-wrap: anywhere; }
 .baidu-device-code code { font-family: var(--font-mono); font-size: 15px; letter-spacing: 1px; font-weight: 600; }
 .wizard-footer { display: flex; align-items: center; gap: 8px; flex: none; padding-top: 12px; border-top: 1px solid var(--color-border); }
 .spacer { flex: 1; }

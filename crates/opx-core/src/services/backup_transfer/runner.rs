@@ -87,6 +87,7 @@ pub(crate) async fn run_job(
                 JobStatus::Failed
             };
             let code = e.to_i18n_key();
+            tracing::warn!(job_id = %job_id, dest_id = %dest.id, error = %e.detail(), "传输失败");
             mark_finished(svc, job_id, status, Some(code.clone()));
             emit_done(svc, job_id, &dest.id, status, Some(code));
         }

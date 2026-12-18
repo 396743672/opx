@@ -1407,9 +1407,15 @@ export default {
   backupTransferBaiduAuthorized: '已授权',
   backupTransferBaiduAuthWaiting: '等待授权…',
   backupTransferBaiduAuthExpired: '授权已过期，请重新发起',
-  backupTransferBaiduDeviceHint: '请在浏览器打开 {url} 并输入下面的用户码（或用百度网盘 App 扫码）：',
+  backupTransferBaiduDeviceHint: '请在浏览器打开以下验证地址并输入用户码（或用百度网盘 App 扫码）：',
   backupTransferBaiduCredentialHint: '已授权；更换 AppKey/SecretKey 需重新授权',
   backupTransferBaiduCopyCode: '复制',
+  backupTransferBaiduOpenUrl: '打开浏览器',
+  backupTransferBaiduCopyUrl: '复制链接',
+  backupTransferDestination: '目的地',
+  backupTransferFinishedAt: '完成时间',
+  backupTransferPhase: '阶段',
+  backupTransferSnapshotId: '快照 ID',
 
   // 实现补充（设计稿未列 key，逐屏渲染需要）
   backupTransferComingSoon: '即将支持',

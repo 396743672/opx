@@ -391,7 +391,6 @@ async fn mkdir(http: &reqwest::Client, token: &str, path: &str) -> Result<(), Ap
         ("path", path.to_string()),
         ("size", "0".to_string()),
         ("isdir", "1".to_string()),
-        ("rtype", "1".to_string()),
     ];
     match api_post_form(http, &params, &form).await {
         Ok(_) => Ok(()),
@@ -676,6 +675,18 @@ impl BaiduBackend {
         let need_new = offset == 0 || !self.sessions.lock().unwrap().contains_key(job_id);
         if need_new {
             let block_md5s = compute_block_md5s(local)?;
+            // 目录必须先建：precreate 要求父目录已存在（/apps/<app>/... 逐级 mkdir；已存在忽略）
+            // /apps 是系统目录（errno 102 无权限），从 /apps/<应用名> 起建。
+            let dir = remote_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+            let mut acc = String::new();
+            for seg in dir.split('/').filter(|s| !s.is_empty()) {
+                acc.push('/');
+                acc.push_str(seg);
+                if acc == "/apps" {
+                    continue;
+                }
+                mkdir(&self.http, &token, &acc).await.map_err(api_err_to_transfer)?;
+            }
             let pre = precreate(&self.http, &token, remote_path, total, &block_md5s)
                 .await
                 .map_err(api_err_to_transfer)?;
@@ -690,16 +701,6 @@ impl BaiduBackend {
                         .to_string(),
                 )
             };
-            if !rapid {
-                // 目录需在上传前存在（/apps/<app>/... 逐级 mkdir；已存在忽略）
-                let dir = remote_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-                let mut acc = String::new();
-                for seg in dir.split('/').filter(|s| !s.is_empty()) {
-                    acc.push('/');
-                    acc.push_str(seg);
-                    mkdir(&self.http, &token, &acc).await.map_err(api_err_to_transfer)?;
-                }
-            }
             let mut sessions = self.sessions.lock().unwrap();
             sessions.insert(
                 job_id.to_string(),

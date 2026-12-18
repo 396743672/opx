@@ -1416,9 +1416,15 @@ export default {
   backupTransferBaiduAuthorized: 'Authorized',
   backupTransferBaiduAuthWaiting: 'Waiting for authorization…',
   backupTransferBaiduAuthExpired: 'Authorization expired — please start again',
-  backupTransferBaiduDeviceHint: 'Open {url} in your browser and enter the user code below (or scan the QR code in the Baidu Netdisk app):',
+  backupTransferBaiduDeviceHint: 'Open the verification URL below in your browser and enter the user code (or scan the QR code in the Baidu Netdisk app):',
   backupTransferBaiduCredentialHint: 'Authorized — re-authorize to change AppKey/SecretKey',
   backupTransferBaiduCopyCode: 'Copy',
+  backupTransferBaiduOpenUrl: 'Open in browser',
+  backupTransferBaiduCopyUrl: 'Copy link',
+  backupTransferDestination: 'Destination',
+  backupTransferFinishedAt: 'Finished at',
+  backupTransferPhase: 'Phase',
+  backupTransferSnapshotId: 'Snapshot ID',
 
   // Implementation additions (keys not listed in the design doc, needed by the screens)
   backupTransferComingSoon: 'Coming soon',
