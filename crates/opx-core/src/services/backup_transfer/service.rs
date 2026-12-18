@@ -79,6 +79,9 @@ impl TransferService {
             tracing::error!(error = %e.detail(), "传输 state 损坏，重建为空");
             TransferState::default()
         });
+        if let Err(e) = state.backfill_history_if_empty() {
+            tracing::warn!(error = %e.detail(), "回填传输历史失败（已跳过）");
+        }
         let config = load_config().unwrap_or_else(|e| {
             tracing::error!(error = %e.detail(), "destinations.json 损坏，重建为空");
             DestinationsConfig::empty()

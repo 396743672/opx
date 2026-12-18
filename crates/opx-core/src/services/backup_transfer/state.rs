@@ -4,14 +4,12 @@
 //! （清只读 → 写 → 收紧）；原子替换走 `persist_file_restricted`。
 
 use std::collections::HashMap;
-use std::io::Write;
-use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use super::config::transfer_dir;
+use super::config::{new_id, transfer_dir};
 use super::error::TransferError;
-use super::model::{Page, TransferJob, TransferRecord};
+use super::model::{JobStatus, Page, TransferJob, TransferRecord};
 
 const STATE_VERSION: u32 = 1;
 
@@ -121,16 +119,78 @@ impl TransferState {
     }
 
     /// 追加一条历史记录（history.jsonl 只追加，受限写）。
+    ///
+    /// 不能「先 write_file_restricted 建档再 append 打开」：Windows 下建档即只读，
+    /// append 打开直接 ACCESS_DENIED，且调用方吞掉了错误 → 历史永远 0 字节。
+    /// 改为读旧内容 + 追加一行后整体走 write_file_restricted（内部先清只读再收紧）。
     pub fn append_history(&self, record: &TransferRecord) -> Result<(), TransferError> {
         let dir = transfer_dir();
         std::fs::create_dir_all(&dir).map_err(|e| TransferError::Io(format!("mkdir: {e}")))?;
         let p = history_path();
-        let mut line = serde_json::to_vec(record)
+        let mut content = if p.exists() {
+            std::fs::read_to_string(&p)
+                .map_err(|e| TransferError::Io(format!("read history: {e}")))?
+        } else {
+            String::new()
+        };
+        let line = serde_json::to_string(record)
             .map_err(|e| TransferError::Io(format!("serialize record: {e}")))?;
-        line.push(b'\n');
-        let mut file = open_append_restricted(&p)?;
-        file.write_all(&line)
-            .map_err(|e| TransferError::Io(format!("append history: {e}")))
+        if !content.is_empty() && !content.ends_with('\n') {
+            content.push('\n');
+        }
+        content.push_str(&line);
+        content.push('\n');
+        super::super::super::utils::paths::write_file_restricted(&p, content.as_bytes())
+            .map_err(|e| TransferError::Io(format!("write history: {e}")))
+    }
+
+    /// 一次性自愈：history.jsonl 缺失或为空时，用 state.json 里的终态 job 回填历史。
+    ///
+    /// 背景：历史写入曾因 Windows 只读位打开失败而被吞掉，升级前已完成的 job 只留在
+    /// state.json。只在历史为空时执行（幂等，不重复追加）。
+    pub fn backfill_history_if_empty(&self) -> Result<(), TransferError> {
+        let p = history_path();
+        if p.exists() && std::fs::metadata(&p).map(|m| m.len() > 0).unwrap_or(false) {
+            return Ok(());
+        }
+        let mut terminal: Vec<&TransferJob> = self
+            .jobs
+            .values()
+            .filter(|j| {
+                matches!(
+                    j.status,
+                    JobStatus::Succeeded
+                        | JobStatus::Failed
+                        | JobStatus::Cancelled
+                        | JobStatus::Skipped
+                )
+            })
+            .collect();
+        if terminal.is_empty() {
+            return Ok(());
+        }
+        terminal.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        let mut content = String::new();
+        for job in terminal {
+            let rec = TransferRecord {
+                id: new_id(),
+                job_id: job.id.clone(),
+                snapshot_id: job.snapshot_id.clone(),
+                installed_id: job.installed_id.clone(),
+                destination_id: job.destination_id.clone(),
+                status: job.status,
+                bytes_sent: job.bytes_sent,
+                error_code: job.error_code.clone(),
+                created_at: job.created_at.clone(),
+                finished_at: job.finished_at.clone(),
+            };
+            let line = serde_json::to_string(&rec)
+                .map_err(|e| TransferError::Io(format!("serialize record: {e}")))?;
+            content.push_str(&line);
+            content.push('\n');
+        }
+        super::super::super::utils::paths::write_file_restricted(&p, content.as_bytes())
+            .map_err(|e| TransferError::Io(format!("backfill history: {e}")))
     }
 
     /// 分页读取历史（倒序），过滤 installed_id。
@@ -168,18 +228,6 @@ impl TransferState {
             limit,
         })
     }
-}
-
-/// 追加模式打开受限文件：新建时用 write_file_restricted 建档并收紧权限，再以 append 打开。
-fn open_append_restricted(path: &Path) -> Result<std::fs::File, TransferError> {
-    if !path.exists() {
-        super::super::super::utils::paths::write_file_restricted(path, b"")
-            .map_err(|e| TransferError::Io(format!("create history: {e}")))?;
-    }
-    std::fs::OpenOptions::new()
-        .append(true)
-        .open(path)
-        .map_err(|e| TransferError::Io(format!("open history: {e}")))
 }
 
 #[cfg(test)]

@@ -227,7 +227,11 @@ fn mark_finished(
 ) {
     let mut st = match svc.inner.state.try_lock() {
         Ok(s) => s,
-        Err(_) => return, // 正被 run_job 内部持有，终态下次状态变更补写
+        Err(_) => {
+            // 正被其他状态变更持有：终态与历史会丢，至少留下可排查日志
+            tracing::warn!(job_id = %job_id, "终态写入跳过：state 正被占用");
+            return;
+        }
     };
     if let Some(job) = st.get_mut(job_id) {
         job.status = status;
@@ -245,7 +249,9 @@ fn mark_finished(
             created_at: job.created_at.clone(),
             finished_at: job.finished_at.clone(),
         };
-        let _ = st.append_history(&rec);
+        if let Err(e) = st.append_history(&rec) {
+            tracing::warn!(job_id = %job_id, error = %e.detail(), "写入传输历史失败");
+        }
     }
     let _ = st.persist();
     let handles = svc.inner.handles.try_lock();
