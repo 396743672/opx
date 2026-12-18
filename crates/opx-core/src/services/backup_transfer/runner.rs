@@ -189,6 +189,11 @@ async fn attempt_upload(
             percent,
             "uploading",
         );
+        // 后端可能一次交付整文件（如百度网盘按 block 上传后返回整文件字节数）：
+        // 已到达总字节即结束循环，不再读后续缓冲。
+        if total > 0 && offset >= total {
+            break;
+        }
     }
 
     // 4. verifying：finalize（.part → .zip + sidecar）

@@ -7,7 +7,8 @@ use std::sync::Arc;
 use tauri::State;
 
 use opx_core::services::backup_transfer::model::{
-    CredentialStatus, Destination, Page, TestResult, TransferJob, TransferPolicy, TransferRecord,
+    BaiduAuthPoll, BaiduDeviceCode, CredentialStatus, Destination, Page, TestResult, TransferJob,
+    TransferPolicy, TransferRecord,
 };
 use opx_core::services::backup_transfer::{TransferError, TransferService};
 
@@ -138,4 +139,24 @@ pub async fn set_transfer_policy(
     svc: State<'_, Arc<TransferService>>,
 ) -> Result<TransferPolicy, String> {
     err(svc.set_policy(policy))
+}
+
+/// 百度网盘设备码授权：发起（存 AppKey/SecretKey，返回 user_code/验证链接）。
+#[tauri::command]
+pub async fn baidu_auth_start(
+    dest_id: String,
+    app_key: String,
+    secret_key: String,
+    svc: State<'_, Arc<TransferService>>,
+) -> Result<BaiduDeviceCode, String> {
+    err(svc.baidu_auth_start(&dest_id, &app_key, &secret_key).await)
+}
+
+/// 百度网盘设备码授权：轮询一次（成功时写回 token）。
+#[tauri::command]
+pub async fn baidu_auth_poll(
+    dest_id: String,
+    svc: State<'_, Arc<TransferService>>,
+) -> Result<BaiduAuthPoll, String> {
+    err(svc.baidu_auth_poll(&dest_id).await)
 }

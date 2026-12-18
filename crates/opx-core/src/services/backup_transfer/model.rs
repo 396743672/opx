@@ -187,6 +187,25 @@ pub struct CredentialStatus {
     pub has_secret: bool,
 }
 
+/// 百度网盘设备码授权信息（`baidu_auth_start` 返回；device_code 不离开后端）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BaiduDeviceCode {
+    pub user_code: String,
+    pub verification_url: String,
+    #[serde(default)]
+    pub qrcode_url: String,
+    pub expires_in: u64,
+    pub interval: u64,
+}
+
+/// 百度网盘设备码轮询结果。`status`: pending / slow_down / ok / expired / error。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BaiduAuthPoll {
+    pub status: String,
+    #[serde(default)]
+    pub error_code: Option<String>,
+}
+
 /// 分页信封（列表接口默认分页，禁止全量返回）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Page<T> {

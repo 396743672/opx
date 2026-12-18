@@ -73,6 +73,19 @@ export interface CredentialStatus {
   backend: BackendKind | null // 后端恒返回 BackendKind；前端查询失败时记 null（未知），不显示 secret
   has_secret: boolean
 }
+
+/** 百度网盘设备码授权（baidu_auth_start 返回；device_code 不下发前端） */
+export interface BaiduDeviceCode {
+  user_code: string
+  verification_url: string
+  qrcode_url: string
+  expires_in: number
+  interval: number
+}
+export interface BaiduAuthPoll {
+  status: 'pending' | 'slow_down' | 'ok' | 'expired' | 'error'
+  error_code?: string | null
+}
 export interface TransferHistoryPage {
   items: TransferRecord[]
   total: number

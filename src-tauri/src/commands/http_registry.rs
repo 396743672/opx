@@ -1338,6 +1338,13 @@ pub fn build_registry<R: tauri::Runtime>(handle: &tauri::AppHandle<R>) -> Regist
     reg.register("get_destination_credential_status", |_ctx, _args| {
         Box::pin(async move { Err(ApiError::desktop_only("get_destination_credential_status")) })
     });
+    // 百度设备码授权写凭据库：同属桌面独占
+    reg.register("baidu_auth_start", |_ctx, _args| {
+        Box::pin(async move { Err(ApiError::desktop_only("baidu_auth_start")) })
+    });
+    reg.register("baidu_auth_poll", |_ctx, _args| {
+        Box::pin(async move { Err(ApiError::desktop_only("baidu_auth_poll")) })
+    });
 
     reg
 }

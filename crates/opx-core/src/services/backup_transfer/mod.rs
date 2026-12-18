@@ -42,6 +42,21 @@ pub fn validate_remote_base(dest: &Destination) -> Result<(), TransferError> {
                 return Err(TransferError::InvalidPath("webdav scheme".into()));
             }
         }
+        model::DestinationKind::CloudApi => {
+            // Phase 3 仅百度网盘：个人开发者应用只能操作 /apps/<应用名>/ 下
+            if dest.cloud_provider.as_deref() != Some(backends::baidu::BAIDU_PROVIDER) {
+                return Err(TransferError::UnknownKind(
+                    format!("cloud_api provider {:?}", dest.cloud_provider),
+                ));
+            }
+            let base = dest.remote_base.trim().trim_end_matches('/');
+            let app = base.strip_prefix("/apps/").unwrap_or("");
+            if app.is_empty() || base.contains("..") || base.contains('\\') {
+                return Err(TransferError::InvalidPath(
+                    "baidu remote_base must be under /apps/<app_name>".into(),
+                ));
+            }
+        }
         _ => {}
     }
     Ok(())

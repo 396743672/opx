@@ -47,6 +47,10 @@ pub enum TransferError {
     RetentionFailed(String),
     /// 全局灰度开关关闭（destinations.json 顶层 backup_transfer_enabled=false）
     FeatureDisabled,
+    /// 尚未授权（OAuth 网盘：未完成设备码授权 / 无 token）
+    AuthRequired,
+    /// 授权失败（设备码/刷新 token 被拒、凭据损坏等）
+    AuthFailed(String),
 }
 
 impl TransferError {
@@ -77,6 +81,8 @@ impl TransferError {
             TransferError::Cancelled => "backupTransferCancelled",
             TransferError::RetentionFailed(_) => "backupTransferRetentionFailed",
             TransferError::FeatureDisabled => "backupTransferDisabled",
+            TransferError::AuthRequired => "backupTransferAuthRequired",
+            TransferError::AuthFailed(_) => "backupTransferAuthFailed",
         }
     }
 
@@ -115,6 +121,8 @@ impl TransferError {
             TransferError::Cancelled => "cancelled".into(),
             TransferError::RetentionFailed(s) => format!("retention failed: {s}"),
             TransferError::FeatureDisabled => "backup transfer disabled".into(),
+            TransferError::AuthRequired => "auth required".into(),
+            TransferError::AuthFailed(s) => format!("auth failed: {s}"),
         }
     }
 }

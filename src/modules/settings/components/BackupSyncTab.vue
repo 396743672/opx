@@ -42,7 +42,7 @@
           <div class="dest-title">
             <span class="dest-name">{{ d.name }}</span>
             <span class="kind-chip">{{ $t(kindLabelKey(d.kind)) }}</span>
-            <span v-if="d.cloud_provider" class="kind-chip">{{ d.cloud_provider }}</span>
+            <span v-if="d.cloud_provider" class="kind-chip">{{ d.cloud_provider === 'baidu' ? $t('backupTransferKindBaidu') : d.cloud_provider }}</span>
           </div>
           <div class="dest-meta">
             <span class="mono address" :title="addressOf(d)">{{ addressOf(d) }}</span>

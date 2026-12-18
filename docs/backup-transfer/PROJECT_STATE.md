@@ -54,6 +54,12 @@
 - [完成] 验证门槛：`cargo test --lib` 并行连跑 3 次全绿（opx-core 544 + opx 35 + opx-http 14 passed）+ `cargo build` + `npx vue-tsc --noEmit` 零错误 + `node scripts/gen-icons.mjs` + 双语 README 同步
 - 已提交：`fix(开发环境)`（dev 监听地址）+ `feat(备份传输)`（功能代码与设计文档）+ `docs(备份传输)`（双语文档与状态）
 
+## Phase 2 / Phase 3 追加（2026-12-18，用户「现在实现 ftps 百度网盘」）
+- FTPS：`FtpsBackend`（suppaftp 13.1.0，tokio + native-tls）；显式 TLS（21）/ 隐式 TLS（990）；明文 FTP 拒绝；STOR/APPE 续传；`.part→.zip` + `.sha256`。
+- 百度网盘：`BaiduBackend`（CloudApi / cloud_provider=baidu）；设备码 OAuth（`baidu_auth_start` / `baidu_auth_poll` 两条新命令）；token 自动刷新并写回凭据库；precreate → 4 MiB 分片 → create（秒传 return_type=2）；`remote_base` 固定 `/apps/<应用名>`；远端递归保留策略。
+- 前端：向导放开 FTPS 与百度网盘（应用名映射 `/apps/<应用名>`、AppKey/SecretKey + 授权按钮 + 用户码展示与轮询、TLS 模式去掉 none）；中英词条同步。
+- 说明：原设计「网盘先不接」被本次用户指令覆盖；百度 token 按官方要求放 query（错误经 without_url 脱敏）。
+
 ## 下一步（≤3 条）
 1. 用户在自己终端 `npm run tauri dev` 实机验证（真实 SFTP / WebDAV 靶机、Windows 凭据管理器、headless 降级）
 2. 验证通过后用户说「合并到 dev」→ merge 并即删分支（本地+双远程）

@@ -53,7 +53,13 @@
 
           <!-- 步骤 2：连接信息 + 路径组织方式 + 只读预览 -->
           <div v-show="step === 2" class="step-pane">
-            <label class="field">
+            <label v-if="draft.kind === 'cloud_api'" class="field">
+              <span class="field-label">{{ $t('backupTransferBaiduAppName') }}</span>
+              <input v-model="baiduApp" class="input mono" placeholder="opx-backup" @blur="remoteTouched = true" />
+              <span class="hint">{{ $t('backupTransferBaiduPathHint') }} <code>/apps/{{ baiduApp || '&lt;应用名&gt;' }}</code></span>
+              <span v-if="remoteError" class="field-error">{{ remoteError }}</span>
+            </label>
+            <label v-else class="field">
               <span class="field-label">{{ $t('backupTransferRemoteBase') }}</span>
               <input v-model="draft.remote_base" class="input mono" @blur="remoteTouched = true" />
               <span v-if="remoteError" class="field-error">{{ remoteError }}</span>
@@ -76,16 +82,15 @@
 
             <label v-if="draft.kind === 'ftps'" class="field">
               <span class="field-label">{{ $t('backupTransferTlsMode') }}</span>
-              <select v-model="draft.tls_mode" class="select">
+              <select :value="draft.tls_mode ?? 'explicit'" class="select" @change="onTlsModeChange">
                 <option value="explicit">{{ $t('backupTransferTlsExplicit') }}</option>
                 <option value="implicit">{{ $t('backupTransferTlsImplicit') }}</option>
-                <option value="none">{{ $t('backupTransferTlsNone') }}</option>
               </select>
             </label>
 
             <label v-if="draft.kind === 'cloud_api'" class="field">
               <span class="field-label">{{ $t('backupTransferCloudProvider') }}</span>
-              <input v-model="draft.cloud_provider" class="input" />
+              <input :value="$t('backupTransferKindBaidu')" class="input" disabled />
             </label>
 
             <label class="field">
@@ -149,7 +154,49 @@
 
           <!-- 步骤 3：凭证与证书 -->
           <div v-show="step === 3" class="step-pane">
-            <label class="field">
+            <!-- 百度网盘：AppKey/SecretKey + 设备码授权（OAuth token 由后端写入凭据库） -->
+            <template v-if="draft.kind === 'cloud_api'">
+              <label class="field">
+                <span class="field-label">{{ $t('backupTransferBaiduAppKey') }}</span>
+                <input v-model="baiduAppKey" class="input mono" autocomplete="off" spellcheck="false" />
+              </label>
+              <label class="field">
+                <span class="field-label">{{ $t('backupTransferBaiduSecretKey') }}</span>
+                <input v-model="baiduSecretKey" type="password" class="input" autocomplete="new-password" />
+              </label>
+              <span v-if="editing && hasCredential" class="hint">{{ $t('backupTransferBaiduCredentialHint') }}</span>
+              <div class="test-row">
+                <button
+                  class="btn"
+                  :disabled="baiduAuthorizing || !baiduAppKey.trim() || !baiduSecretKey.trim()"
+                  @click="startBaiduAuth"
+                >
+                  <Icon v-if="!baiduAuthorizing" icon="mdi:account-key-outline" />
+                  <Icon v-else icon="mdi:refresh" class="spinning" />
+                  {{ $t('backupTransferBaiduAuthorize') }}
+                </button>
+                <span
+                  v-if="baiduAuthText"
+                  class="test-result"
+                  :class="baiduAuthState === 'ok' ? 'ok' : baiduAuthState === 'error' || baiduAuthState === 'expired' ? 'bad' : ''"
+                >
+                  {{ baiduAuthText }}
+                </span>
+              </div>
+              <div v-if="baiduDevice" class="warn-banner baidu-device">
+                <Icon icon="mdi:cellphone-key" />
+                <div class="baidu-device-body">
+                  <span>{{ $t('backupTransferBaiduDeviceHint', { url: baiduDevice.verification_url }) }}</span>
+                  <div class="baidu-device-code">
+                    <code>{{ baiduDevice.user_code }}</code>
+                    <button class="btn btn-sm" type="button" @click="copyBaiduCode">
+                      <Icon icon="mdi:content-copy" /> {{ $t('backupTransferBaiduCopyCode') }}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </template>
+            <label v-else class="field">
               <span class="field-label">{{ $t('backupTransferSecret') }}</span>
               <input v-model="secret" type="password" class="input" autocomplete="new-password" />
               <span class="hint">{{ $t('backupTransferUseOsKeyring') }}</span>
@@ -222,20 +269,29 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { Icon } from '@iconify/vue'
 import { useI18n } from 'vue-i18n'
 import { newId } from '@/utils/id'
+import { copyText } from '@/utils/clipboard'
 import { translateError } from '@/utils/i18nError'
 import { i18n } from '@/utils/i18n'
 import {
+  baiduAuthPoll,
+  baiduAuthStart,
   saveDestination,
   setDestinationCredential,
   setAutoUpload,
   testDestination,
 } from '@/api/backupTransfer'
 import type { InstalledSoftware } from '@/models/software'
-import type { BackendKind, Destination, DestinationKind, TestResult } from '@/models/backupTransfer'
+import type {
+  BackendKind,
+  BaiduDeviceCode,
+  Destination,
+  DestinationKind,
+  TestResult,
+} from '@/models/backupTransfer'
 import {
   PATH_TEMPLATE_PRESETS,
   PATH_TEMPLATE_VARS,
@@ -264,8 +320,8 @@ const KIND_OPTIONS: { value: DestinationKind; labelKey: string; enabled: boolean
   { value: 'local_dir', labelKey: 'backupTransferKindLocalDir', enabled: true },
   { value: 'sftp', labelKey: 'backupTransferKindSftp', enabled: true },
   { value: 'webdav', labelKey: 'backupTransferKindWebdav', enabled: true },
-  { value: 'ftps', labelKey: 'backupTransferKindFtps', enabled: false },
-  { value: 'cloud_api', labelKey: 'backupTransferKindCloudApi', enabled: false },
+  { value: 'ftps', labelKey: 'backupTransferKindFtps', enabled: true },
+  { value: 'cloud_api', labelKey: 'backupTransferKindBaidu', enabled: true },
   { value: 'smb', labelKey: 'backupTransferKindSmb', enabled: false },
 ]
 
@@ -294,6 +350,32 @@ const testResult = ref<TestResult | null>(null)
 const testing = ref(false)
 const saving = ref(false)
 const error = ref('')
+
+// 百度网盘设备码授权状态（仅 cloud_api 使用）
+const baiduAppKey = ref('')
+const baiduSecretKey = ref('')
+const baiduDevice = ref<BaiduDeviceCode | null>(null)
+const baiduAuthorizing = ref(false)
+const baiduAuthState = ref<'idle' | 'waiting' | 'ok' | 'expired' | 'error'>('idle')
+const baiduAuthError = ref('')
+let baiduTimer: number | null = null
+const baiduAuthText = computed(() => {
+  switch (baiduAuthState.value) {
+    case 'ok': return t('backupTransferBaiduAuthorized')
+    case 'expired': return t('backupTransferBaiduAuthExpired')
+    case 'error': return baiduAuthError.value || t('backupTransferAuthFailed')
+    case 'waiting': return t('backupTransferBaiduAuthWaiting')
+    default: return ''
+  }
+})
+/** 百度网盘只允许 /apps/<应用名>/ 下：向导里只填应用名，映射到 remote_base */
+const baiduApp = computed({
+  get: () => draft.remote_base.replace(/^\/apps\//, '').replace(/\/+$/, ''),
+  set: (v: string) => {
+    const name = v.trim().replace(/^\/+|\/+$/g, '')
+    draft.remote_base = name ? `/apps/${name}` : ''
+  },
+})
 
 const pathModeDescKey = computed(() => `backupTransferPath${pathMode.value === 'byDate' ? 'ByDate' : pathMode.value === 'custom' ? 'Custom' : 'Default'}Desc`)
 const effectiveTemplate = computed<string | null>(() => {
@@ -339,9 +421,74 @@ function translate(code: string | null | undefined): string {
 function onKindChange(kind: DestinationKind) {
   if (!KIND_OPTIONS.find((k) => k.value === kind)?.enabled || editing.value) return
   draft.kind = kind
-  draft.port = kind === 'sftp' || kind === 'ftps' ? 22 : null
+  draft.port = kind === 'ftps' ? 21 : kind === 'sftp' ? 22 : null
   draft.tls_mode = kind === 'ftps' ? 'explicit' : null
+  draft.cloud_provider = kind === 'cloud_api' ? 'baidu' : null
   testResult.value = null
+}
+function onTlsModeChange(e: Event) {
+  const mode = (e.target as HTMLSelectElement).value
+  draft.tls_mode = mode === 'implicit' ? 'implicit' : 'explicit'
+  // 仅在端口为空/默认值时跟随切换，避免覆盖用户手填端口
+  if (draft.port == null || draft.port === 21 || draft.port === 990) {
+    draft.port = draft.tls_mode === 'implicit' ? 990 : 21
+  }
+  testResult.value = null
+}
+function stopBaiduPoll() {
+  if (baiduTimer !== null) {
+    window.clearInterval(baiduTimer)
+    baiduTimer = null
+  }
+}
+async function startBaiduAuth() {
+  if (baiduAuthorizing.value) return
+  stopBaiduPoll()
+  baiduAuthError.value = ''
+  baiduDevice.value = null
+  baiduAuthState.value = 'idle'
+  baiduAuthorizing.value = true
+  try {
+    baiduDevice.value = await baiduAuthStart(draft.id, baiduAppKey.value.trim(), baiduSecretKey.value.trim())
+    baiduAuthState.value = 'waiting'
+    const interval = Math.max(5, baiduDevice.value.interval || 5) * 1000
+    baiduTimer = window.setInterval(() => void pollBaiduAuth(), interval)
+    void pollBaiduAuth()
+  } catch (e) {
+    baiduAuthState.value = 'error'
+    baiduAuthError.value = translate(String(e))
+  } finally {
+    baiduAuthorizing.value = false
+  }
+}
+async function pollBaiduAuth() {
+  try {
+    const r = await baiduAuthPoll(draft.id)
+    if (r.status === 'ok') {
+      baiduAuthState.value = 'ok'
+      baiduDevice.value = null
+      stopBaiduPoll()
+    } else if (r.status === 'expired') {
+      baiduAuthState.value = 'expired'
+      stopBaiduPoll()
+    } else if (r.status === 'error') {
+      baiduAuthState.value = 'error'
+      baiduAuthError.value = translate(r.error_code)
+      stopBaiduPoll()
+    }
+  } catch (e) {
+    baiduAuthState.value = 'error'
+    baiduAuthError.value = translate(String(e))
+    stopBaiduPoll()
+  }
+}
+async function copyBaiduCode() {
+  if (!baiduDevice.value) return
+  try {
+    await copyText(baiduDevice.value.user_code)
+  } catch {
+    // 复制失败不阻断授权流程
+  }
 }
 function onPathModeChange(e: Event) {
   const mode = (e.target as HTMLSelectElement).value as PathPresetMode
@@ -430,7 +577,14 @@ async function save() {
   }
 }
 
-onMounted(() => nameInput.value?.focus())
+onMounted(() => {
+  nameInput.value?.focus()
+  if (draft.kind === 'cloud_api') {
+    draft.cloud_provider = draft.cloud_provider || 'baidu'
+    if (props.hasCredential) baiduAuthState.value = 'ok'
+  }
+})
+onUnmounted(() => stopBaiduPoll())
 </script>
 
 <style scoped>
@@ -495,6 +649,10 @@ onMounted(() => nameInput.value?.focus())
 .test-result { font-size: 12px; overflow-wrap: anywhere; }
 .test-result.ok { color: var(--color-success); }
 .test-result.bad { color: var(--color-destructive); }
+.baidu-device { color: var(--color-foreground); background: color-mix(in oklch, var(--color-primary) 10%, transparent); }
+.baidu-device-body { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.baidu-device-code { display: flex; align-items: center; gap: 8px; }
+.baidu-device-code code { font-family: var(--font-mono); font-size: 15px; letter-spacing: 1px; font-weight: 600; }
 .wizard-footer { display: flex; align-items: center; gap: 8px; flex: none; padding-top: 12px; border-top: 1px solid var(--color-border); }
 .spacer { flex: 1; }
 </style>

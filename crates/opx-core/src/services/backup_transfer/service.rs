@@ -23,8 +23,8 @@ use super::config::{load_config, new_id, now_rfc3339};
 use super::credential::{cred_error, CredentialStore, ResolvingCredentialStore};
 use super::error::TransferError;
 use super::model::{
-    BackendKind, CredentialStatus, Destination, DestinationsConfig, JobStatus, Page,
-    PathRenderContext, TransferJob, TransferPolicy, TransferRecord,
+    BaiduAuthPoll, BaiduDeviceCode, BackendKind, CredentialStatus, Destination, DestinationsConfig,
+    JobStatus, Page, PathRenderContext, Secret, TransferJob, TransferPolicy, TransferRecord,
 };
 use super::path_template::render_remote_path;
 use super::state::TransferState;
@@ -51,6 +51,8 @@ pub(crate) struct ServiceInner {
     pub(crate) semaphore: Arc<Semaphore>,
     pub(crate) handles: Arc<tokio::sync::Mutex<HashMap<String, JobHandle>>>,
     pub(crate) policy: Arc<RwLock<TransferPolicy>>,
+    /// 百度设备码授权：dest_id → device_code（仅内存，轮询期间有效）
+    pub(crate) pending_device: Arc<tokio::sync::Mutex<HashMap<String, String>>>,
 }
 
 /// 传输服务（Clone = 共享同一份 ServiceInner；供每个后台 job clone 持有）。
@@ -63,17 +65,21 @@ impl TransferService {
     /// 构造服务。桌面应用不容忍启动崩溃：config/state 损坏时大声记录日志并重建为空，
     /// 但命令层对新输入仍严格校验（未知 kind / 非法模板 / 越界策略返回 i18n 错误）。
     pub fn new(sink: Arc<dyn EventSink>, manager: Arc<SoftwareManager>) -> Self {
+        let credentials = Arc::new(ResolvingCredentialStore::new(sink.clone()));
         let mut backends = BackendRegistry::new();
         backends.register(Arc::new(super::backends::local_dir::LocalDirBackend));
         backends.register(Arc::new(super::backends::webdav::WebdavBackend));
         backends.register(Arc::new(super::backends::sftp::SftpBackend));
+        backends.register(Arc::new(super::backends::ftps::FtpsBackend::new()));
+        // 百度网盘后端直接持有凭据库句柄（OAuth token 刷新后写回）
+        let cred_store: Arc<dyn CredentialStore> = credentials.clone();
+        backends.register(Arc::new(super::backends::baidu::BaiduBackend::new(cred_store)));
 
         let policy = super::policy::resolve_policy().unwrap_or_else(|e| {
             tracing::error!(error = %e.detail(), "传输策略非法，回退默认值");
             TransferPolicy::default()
         });
         let semaphore = Arc::new(Semaphore::new(policy.concurrency));
-        let credentials = Arc::new(ResolvingCredentialStore::new(sink.clone()));
 
         let state = TransferState::load().unwrap_or_else(|e| {
             tracing::error!(error = %e.detail(), "传输 state 损坏，重建为空");
@@ -98,6 +104,7 @@ impl TransferService {
                 semaphore,
                 handles: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 policy: Arc::new(RwLock::new(policy)),
+                pending_device: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             }),
         }
     }
@@ -234,6 +241,109 @@ impl TransferService {
             .map_err(|e| cred_error(dest_id, e))?
             .is_some();
         Ok(CredentialStatus { backend, has_secret: has })
+    }
+
+    // ---------------- 百度网盘 OAuth 设备码授权 ----------------
+
+    /// 发起设备码授权：保存 AppKey/SecretKey 到凭据库，返回用户码/验证链接（device_code 仅留内存）。
+    pub async fn baidu_auth_start(
+        &self,
+        dest_id: &str,
+        app_key: &str,
+        secret_key: &str,
+    ) -> Result<BaiduDeviceCode, TransferError> {
+        let app_key = app_key.trim();
+        let secret_key = secret_key.trim();
+        if app_key.is_empty() || secret_key.is_empty() {
+            return Err(TransferError::AuthFailed("app_key/secret_key empty".into()));
+        }
+        let http = super::backends::baidu::http_client();
+        let raw = super::backends::baidu::device_code_start(&http, app_key).await?;
+        // 先落 AppKey/SecretKey（token 留空，轮询成功后回填）
+        let cred = super::backends::baidu::BaiduCred {
+            app_key: app_key.to_string(),
+            secret_key: secret_key.to_string(),
+            ..Default::default()
+        };
+        let backend = self.baidu_store_cred(dest_id, &cred)?;
+        {
+            let mut cfg = self.inner.config.lock().await;
+            if let Some(d) = cfg.items.iter_mut().find(|d| d.id == dest_id) {
+                d.credential_backend_hint = Some(backend);
+                let _ = super::config::save_config(&cfg);
+            }
+        }
+        self.inner
+            .pending_device
+            .lock()
+            .await
+            .insert(dest_id.to_string(), raw.device_code);
+        Ok(raw.info)
+    }
+
+    /// 轮询设备码授权状态；成功时写回 access_token / refresh_token 并清 pending。
+    pub async fn baidu_auth_poll(&self, dest_id: &str) -> Result<BaiduAuthPoll, TransferError> {
+        let device_code = self
+            .inner
+            .pending_device
+            .lock()
+            .await
+            .get(dest_id)
+            .cloned()
+            .ok_or_else(|| TransferError::AuthFailed("no pending device code".into()))?;
+        let mut cred = self.baidu_load_cred(dest_id)?;
+        let http = super::backends::baidu::http_client();
+        match super::backends::baidu::device_token_poll(
+            &http,
+            &cred.app_key,
+            &cred.secret_key,
+            &device_code,
+        )
+        .await?
+        {
+            super::backends::baidu::DevicePoll::Pending => {
+                Ok(BaiduAuthPoll { status: "pending".into(), error_code: None })
+            }
+            super::backends::baidu::DevicePoll::SlowDown => {
+                Ok(BaiduAuthPoll { status: "slow_down".into(), error_code: None })
+            }
+            super::backends::baidu::DevicePoll::Expired => {
+                self.inner.pending_device.lock().await.remove(dest_id);
+                Ok(BaiduAuthPoll { status: "expired".into(), error_code: None })
+            }
+            super::backends::baidu::DevicePoll::Token { access_token, refresh_token, expires_in } => {
+                cred.access_token = access_token;
+                cred.refresh_token = refresh_token;
+                cred.expires_at = chrono::Utc::now().timestamp() + expires_in;
+                self.baidu_store_cred(dest_id, &cred)?;
+                self.inner.pending_device.lock().await.remove(dest_id);
+                Ok(BaiduAuthPoll { status: "ok".into(), error_code: None })
+            }
+        }
+    }
+
+    fn baidu_load_cred(&self, dest_id: &str) -> Result<super::backends::baidu::BaiduCred, TransferError> {
+        let secret = self
+            .inner
+            .credentials
+            .get(dest_id)
+            .map_err(|e| cred_error(dest_id, e))?
+            .ok_or(TransferError::AuthRequired)?;
+        serde_json::from_str::<super::backends::baidu::BaiduCred>(secret.as_str())
+            .map_err(|_| TransferError::AuthFailed("credential blob corrupt".into()))
+    }
+
+    fn baidu_store_cred(
+        &self,
+        dest_id: &str,
+        cred: &super::backends::baidu::BaiduCred,
+    ) -> Result<BackendKind, TransferError> {
+        let json = serde_json::to_string(cred)
+            .map_err(|e| TransferError::Io(format!("serialize baidu cred: {e}")))?;
+        let mut secret = Secret::new(json);
+        let res = self.inner.credentials.set(dest_id, &secret);
+        secret.zeroize();
+        res.map_err(|e| cred_error(dest_id, e))
     }
 
     // ---------------- 触发入口（手动 / 自动汇流） ----------------

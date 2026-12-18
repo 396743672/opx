@@ -22,7 +22,7 @@ tempfile = "3"
 tracing = "0.1"
 futures = "0.3"
 uuid = { version = "1.0", features = ["v4"] }
-reqwest = { version = "0.13", features = ["blocking", "json", "stream"] }
+reqwest = { version = "0.13", features = ["blocking", "json", "stream", "multipart", "query", "form"] }
 zip = { version = "0.6", default-features = false, features = ["deflate", "bzip2", "time"] }
 tar = "0.4"
 flate2 = "1.0"
@@ -100,6 +100,8 @@ argon2 = "0.5"
 # rand_core 已随 Nacos 认证声明于上方，lock_screen 的 OsRng 复用，不重复声明。
 # lettre —— system_monitor/notify.rs 的 SMTP 邮件告警（aws-lc-rs + rustls，无 OpenSSL 依赖）
 lettre = { version = "0.11.23", features = ["aws-lc-rs", "builder", "hostname", "pool", "smtp-transport", "tokio1", "tokio1-rustls", "webpki-roots"], default-features = false }
+suppaftp = { version = "13.1.0", default-features = false, features = ["tokio-async-native-tls", "deprecated"] }
+md-5 = "0.10"
 
 # —— 仅 Windows 依赖（P3：Windows-only 必须放 target 段，无条件声明会让
 #     deb/rpm 构建直接编译失败）——

@@ -1384,7 +1384,7 @@ export default {
   phaseDone: 'Done',
   staleHistory: 'Couldn\'t refresh — showing the last known state',
 
-  // §6.2 backend error codes (18, mirrored in both locales)
+  // §6.2 backend error codes (20, mirrored in both locales)
   backupTransferUnreachable: 'Couldn\'t reach the remote after 3 retries',
   backupTransferCredentialMissing: 'No credential configured',
   backupTransferCredentialCorrupt: 'Local credential is corrupt — please re-enter it',
@@ -1403,6 +1403,22 @@ export default {
   backupTransferInvalidState: 'This action isn\'t allowed in the current state',
   backupTransferCancelled: 'Upload cancelled',
   backupTransferDisabled: 'Backup transfer is disabled: set backup_transfer_enabled to true in backup_transfer/destinations.json under the data directory and restart opx',
+  backupTransferAuthRequired: 'Not authorized yet — complete the Baidu Netdisk authorization first',
+  backupTransferAuthFailed: 'Authorization failed — check AppKey/SecretKey and try again',
+
+  // Baidu Netdisk (Phase 3) and FTPS (Phase 2)
+  backupTransferKindBaidu: 'Baidu Netdisk',
+  backupTransferBaiduAppName: 'App name',
+  backupTransferBaiduPathHint: 'Files are stored under',
+  backupTransferBaiduAppKey: 'AppKey',
+  backupTransferBaiduSecretKey: 'SecretKey',
+  backupTransferBaiduAuthorize: 'Authorize Baidu Netdisk',
+  backupTransferBaiduAuthorized: 'Authorized',
+  backupTransferBaiduAuthWaiting: 'Waiting for authorization…',
+  backupTransferBaiduAuthExpired: 'Authorization expired — please start again',
+  backupTransferBaiduDeviceHint: 'Open {url} in your browser and enter the user code below (or scan the QR code in the Baidu Netdisk app):',
+  backupTransferBaiduCredentialHint: 'Authorized — re-authorize to change AppKey/SecretKey',
+  backupTransferBaiduCopyCode: 'Copy',
 
   // Implementation additions (keys not listed in the design doc, needed by the screens)
   backupTransferComingSoon: 'Coming soon',

@@ -4,6 +4,8 @@
 import { invoke } from '@/utils/ipc'
 import type {
   BackendKind,
+  BaiduAuthPoll,
+  BaiduDeviceCode,
   CredentialStatus,
   Destination,
   TestResult,
@@ -71,6 +73,16 @@ export function getTransferPolicy(): Promise<TransferPolicy> {
 
 export function setTransferPolicy(policy: TransferPolicy): Promise<TransferPolicy> {
   return invoke<TransferPolicy>('set_transfer_policy', { policy })
+}
+
+/** 百度网盘设备码授权：发起（保存 AppKey/SecretKey，返回用户码/验证链接） */
+export function baiduAuthStart(destId: string, appKey: string, secretKey: string): Promise<BaiduDeviceCode> {
+  return invoke<BaiduDeviceCode>('baidu_auth_start', { destId, appKey, secretKey })
+}
+
+/** 百度网盘设备码授权：轮询一次（ok 时 token 已写回后端凭据库） */
+export function baiduAuthPoll(destId: string): Promise<BaiduAuthPoll> {
+  return invoke<BaiduAuthPoll>('baidu_auth_poll', { destId })
 }
 
 /**
