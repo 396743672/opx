@@ -125,7 +125,7 @@ npm run tauri:build
   - 按年/月/日 + 软件：`{yyyy}/{MM}/{dd}/{name_version}/`，如 `2026/12/17/PostgreSQL-16.2/`——日期取快照**生成时间**（重传/重试不漂移），软件名+版本取已装实例显示名（人可读，空格折叠为 `-`）；
   - 自定义：用 8 个变量自由拼目录——`{source_key}` `{installed_id}` `{name}` `{version}` `{name_version}` `{yyyy}` `{MM}` `{dd}`；模板只决定目录，文件名恒为 `<snapshot_id>.zip`。
 - **可靠性**：8 MiB 分片断点续传（状态原子写）、SHA-256 校验 + `.sha256` sidecar、有界退避重试、`.part → .zip` 原子改名、远端滚动保留（上传成功后清理超出份数的旧文件；本地快照永不动）。
-- **灰度开关**：`<数据目录>/backup_transfer/destinations.json` 顶层 `backup_transfer_enabled` 默认 `false`，为 `false` 时手动与自动上传都会被跳过；改为 `true` 后生效。
+- **灰度开关**：`<数据目录>/backup_transfer/destinations.json` 顶层 `backup_transfer_enabled` 默认 `false`，为 `false` 时自动上传被跳过、手动上传返回「未启用」错误；该开关在启动时读取——需在 opx 关闭时把字段改为 `true` 再启动（运行中改文件会被内存里的旧配置覆盖）。
 
 ### 网站管理
 - 基于 nginx 的静态站点和反向代理站点管理

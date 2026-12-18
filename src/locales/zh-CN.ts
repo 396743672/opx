@@ -1375,7 +1375,7 @@ export default {
   phaseDone: '完成',
   staleHistory: '更新失败，显示的是上次内容',
 
-  // §6.2 后端错误码（17 个，双份，产生端 + 词条表同改）
+  // §6.2 后端错误码（18 个，双份，产生端 + 词条表同改）
   backupTransferUnreachable: '无法连接远端，已重试 3 次',
   backupTransferCredentialMissing: '未配置凭证',
   backupTransferCredentialCorrupt: '本地凭证已损坏，请重新录入',
@@ -1393,6 +1393,7 @@ export default {
   backupTransferNoDestination: '没有可用的备份目的地',
   backupTransferInvalidState: '当前状态不允许该操作',
   backupTransferCancelled: '上传已取消',
+  backupTransferDisabled: '备份传输未启用：请在数据目录 backup_transfer/destinations.json 中将 backup_transfer_enabled 设为 true 并重启 opx',
 
   // 实现补充（设计稿未列 key，逐屏渲染需要）
   backupTransferComingSoon: '即将支持',

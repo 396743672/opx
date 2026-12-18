@@ -128,7 +128,7 @@ npm run tauri:build
   - *By year/month/day + software*: `{yyyy}/{MM}/{dd}/{name_version}/` — e.g. `2026/12/17/PostgreSQL-16.2/`. The date is the snapshot's **creation time** (re-uploads and retries never drift); software name and version come from the installed instance (readable, spaces folded to `-`).
   - *Custom*: any template built from 8 variables — `{source_key}`, `{installed_id}`, `{name}`, `{version}`, `{name_version}`, `{yyyy}`, `{MM}`, `{dd}`. The template only decides the directory; the file name is always `<snapshot_id>.zip`.
 - **Reliability**: 8 MiB chunked resumable upload with atomic state writes, SHA-256 verification with a `.sha256` sidecar, bounded retry with backoff, `.part → .zip` atomic rename, and remote rolling retention (old uploads beyond the keep count are cleaned up after a successful upload; local snapshots are never touched).
-- **Gray-release switch**: `destinations.json` under `<data dir>/backup_transfer/` carries a top-level `backup_transfer_enabled` flag (default `false`). While it is `false`, manual and automatic uploads are skipped; set it to `true` to enable transfers.
+- **Gray-release switch**: `destinations.json` under `<data dir>/backup_transfer/` carries a top-level `backup_transfer_enabled` flag (default `false`). While it is `false`, automatic uploads are skipped and manual upload returns a "not enabled" error. The flag is read at startup: edit the file while opx is closed, set it to `true`, then start opx again (editing it while running is overwritten by the in-memory config).
 
 ### Website Management
 - Static and reverse-proxy site management based on nginx.

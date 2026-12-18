@@ -1384,7 +1384,7 @@ export default {
   phaseDone: 'Done',
   staleHistory: 'Couldn\'t refresh — showing the last known state',
 
-  // §6.2 backend error codes (17, mirrored in both locales)
+  // §6.2 backend error codes (18, mirrored in both locales)
   backupTransferUnreachable: 'Couldn\'t reach the remote after 3 retries',
   backupTransferCredentialMissing: 'No credential configured',
   backupTransferCredentialCorrupt: 'Local credential is corrupt — please re-enter it',
@@ -1402,6 +1402,7 @@ export default {
   backupTransferNoDestination: 'No backup destination available',
   backupTransferInvalidState: 'This action isn\'t allowed in the current state',
   backupTransferCancelled: 'Upload cancelled',
+  backupTransferDisabled: 'Backup transfer is disabled: set backup_transfer_enabled to true in backup_transfer/destinations.json under the data directory and restart opx',
 
   // Implementation additions (keys not listed in the design doc, needed by the screens)
   backupTransferComingSoon: 'Coming soon',

@@ -45,6 +45,8 @@ pub enum TransferError {
     Cancelled,
     /// 远端保留策略删除失败（上传已成功，告警不回滚）
     RetentionFailed(String),
+    /// 全局灰度开关关闭（destinations.json 顶层 backup_transfer_enabled=false）
+    FeatureDisabled,
 }
 
 impl TransferError {
@@ -74,6 +76,7 @@ impl TransferError {
             TransferError::Io(_) => "backupTransferUnreachable",
             TransferError::Cancelled => "backupTransferCancelled",
             TransferError::RetentionFailed(_) => "backupTransferRetentionFailed",
+            TransferError::FeatureDisabled => "backupTransferDisabled",
         }
     }
 
@@ -111,6 +114,7 @@ impl TransferError {
             TransferError::Io(s) => format!("io: {s}"),
             TransferError::Cancelled => "cancelled".into(),
             TransferError::RetentionFailed(s) => format!("retention failed: {s}"),
+            TransferError::FeatureDisabled => "backup transfer disabled".into(),
         }
     }
 }

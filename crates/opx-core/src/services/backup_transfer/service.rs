@@ -243,7 +243,7 @@ impl TransferService {
         dest_ids: &[String],
     ) -> Result<Vec<TransferJob>, TransferError> {
         if !self.is_feature_enabled().await {
-            return Ok(vec![]);
+            return Err(TransferError::FeatureDisabled);
         }
         let meta = crate::services::software_manager::backup::list_snapshots(installed_id)?
             .into_iter()
@@ -440,6 +440,9 @@ impl TransferService {
 
     /// 显式重试：仅 Failed/Cancelled 可重试；复用 job 里冻结的渲染输入，不重查 manager/now。
     pub async fn retry_job(&self, job_id: &str) -> Result<TransferJob, TransferError> {
+        if !self.is_feature_enabled().await {
+            return Err(TransferError::FeatureDisabled);
+        }
         let old = self.get_job(job_id).await?;
         if !matches!(old.status, JobStatus::Failed | JobStatus::Cancelled) {
             return Err(TransferError::InvalidState("retry".into()));
