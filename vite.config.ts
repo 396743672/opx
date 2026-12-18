@@ -30,7 +30,9 @@ export default defineConfig(async () => ({
   server: {
     port: 1420,
     strictPort: true,
-    host: host || false,
+    // 显式绑定 IPv4 127.0.0.1：host:false 时 Vite 按 localhost 解析结果只监听 [::1]，
+    // 而 WebView2 访问 localhost 时先走 127.0.0.1 被拒，导致 dev 模式白屏。
+    host: host || "127.0.0.1",
     hmr: host
       ? {
           protocol: "ws",
