@@ -1375,7 +1375,7 @@ export default {
   phaseDone: '完成',
   staleHistory: '更新失败，显示的是上次内容',
 
-  // §6.2 后端错误码（12 个，双份，产生端 + 词条表同改）
+  // §6.2 后端错误码（17 个，双份，产生端 + 词条表同改）
   backupTransferUnreachable: '无法连接远端，已重试 3 次',
   backupTransferCredentialMissing: '未配置凭证',
   backupTransferCredentialCorrupt: '本地凭证已损坏，请重新录入',
@@ -1388,6 +1388,11 @@ export default {
   backupTransferInvalidPolicy: '传输参数超出允许范围',
   backupTransferInvalidTemplate: '路径模板不合法：含未知变量、非法字符或超长',
   backupTransferSoftwareNotFound: '找不到该快照对应的已装实例，无法确定软件名称/版本',
+  backupTransferSnapshotNotFound: '找不到该快照，可能已被删除',
+  backupTransferJobNotFound: '传输任务不存在或已清理',
+  backupTransferNoDestination: '没有可用的备份目的地',
+  backupTransferInvalidState: '当前状态不允许该操作',
+  backupTransferCancelled: '上传已取消',
 
   // 实现补充（设计稿未列 key，逐屏渲染需要）
   backupTransferComingSoon: '即将支持',

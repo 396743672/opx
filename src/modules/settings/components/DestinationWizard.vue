@@ -254,6 +254,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   close: []
   saved: [dest: Destination, backend: BackendKind | null]
+  persisted: [dest: Destination]
   degraded: [backend: BackendKind]
 }>()
 const { t } = useI18n()
@@ -365,14 +366,23 @@ function prev() {
 async function runTest() {
   if (!canTest.value) return
   testing.value = true
+  testResult.value = null
   try {
-    let id = draft.id
-    if (!id) {
-      draft.path_template = effectiveTemplate.value
-      id = (await saveDestination({ ...draft })).id
-      draft.id = id
+    // test_backup_destination 只认已保存配置（按 id 查找）：先把当前草稿落盘
+    // （save_backup_destination 按 id upsert），新目的地才能被测，编辑态也测的是表单当前值。
+    draft.name = draft.name.trim()
+    draft.remote_base = draft.remote_base.trim()
+    draft.path_template = effectiveTemplate.value
+    const saved = await saveDestination({ ...draft })
+    draft.id = saved.id
+    emit('persisted', saved)
+    if (secret.value) {
+      const backend = await setDestinationCredential(saved.id, secret.value)
+      secret.value = ''
+      draft.credential_backend_hint = backend
+      if (backend === 'LocalEncrypted') emit('degraded', backend)
     }
-    testResult.value = await testDestination(id)
+    testResult.value = await testDestination(saved.id)
   } catch (e) {
     testResult.value = { ok: false, latency_ms: 0, error_code: String(e) }
   } finally {

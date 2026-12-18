@@ -1384,7 +1384,7 @@ export default {
   phaseDone: 'Done',
   staleHistory: 'Couldn\'t refresh — showing the last known state',
 
-  // §6.2 backend error codes (12, mirrored in both locales)
+  // §6.2 backend error codes (17, mirrored in both locales)
   backupTransferUnreachable: 'Couldn\'t reach the remote after 3 retries',
   backupTransferCredentialMissing: 'No credential configured',
   backupTransferCredentialCorrupt: 'Local credential is corrupt — please re-enter it',
@@ -1397,6 +1397,11 @@ export default {
   backupTransferInvalidPolicy: 'Transfer settings are out of range',
   backupTransferInvalidTemplate: 'Path template is invalid: unknown variable, illegal character, or too long',
   backupTransferSoftwareNotFound: 'Can\'t find the installed instance for this snapshot — can\'t determine software name/version',
+  backupTransferSnapshotNotFound: 'Snapshot not found (it may have been deleted)',
+  backupTransferJobNotFound: 'Transfer job not found or already cleaned up',
+  backupTransferNoDestination: 'No backup destination available',
+  backupTransferInvalidState: 'This action isn\'t allowed in the current state',
+  backupTransferCancelled: 'Upload cancelled',
 
   // Implementation additions (keys not listed in the design doc, needed by the screens)
   backupTransferComingSoon: 'Coming soon',

@@ -102,6 +102,7 @@
       :has-credential="!!(editingDest && credStatus[editingDest.id]?.has_secret)"
       @close="wizardVisible = false"
       @saved="onWizardSaved"
+      @persisted="onWizardPersisted"
       @degraded="onCredentialDegraded"
     />
   </div>
@@ -245,6 +246,14 @@ function onWizardSaved(dest: Destination, backend: BackendKind | null) {
   }
   wizardVisible.value = false
   toast(t('backupTransferDestSaved'), 'ok')
+}
+
+// 向导里点「测试连接」会先把草稿落盘（test 命令只认已保存配置）：
+// 同步进列表，避免测完直接关掉向导后列表与磁盘不一致。
+function onWizardPersisted(dest: Destination) {
+  const idx = destinations.value.findIndex((x) => x.id === dest.id)
+  if (idx >= 0) destinations.value.splice(idx, 1, dest)
+  else destinations.value = [...destinations.value, dest]
 }
 
 function onAutoUpload(d: Destination, enabled: boolean) {
