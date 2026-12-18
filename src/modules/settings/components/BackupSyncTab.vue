@@ -46,7 +46,7 @@
           </div>
           <div class="dest-meta">
             <span class="mono address" :title="addressOf(d)">{{ addressOf(d) }}</span>
-            <span :title="instanceNames(d)">{{ d.installed_ids.length ? $t('backupTransferInstanceCount', { n: d.installed_ids.length }) : $t('allInstances') }}</span>
+            <span class="instances" :title="instanceNames(d)">{{ instanceSummary(d) }}</span>
             <span>{{ $t('keepCount', { n: d.keep_count }) }}</span>
           </div>
         </div>
@@ -182,9 +182,15 @@ function testError(d: Destination): string {
   return r && !r.ok ? translate(r.error_code) : ''
 }
 function instanceNames(d: Destination): string {
+  const sep = i18n.global.locale.value === 'zh-CN' ? '、' : ', '
   return d.installed_ids.length
-    ? d.installed_ids.map((id) => instances.value.find((i) => i.id === id)?.name ?? id).join('、')
+    ? d.installed_ids.map((id) => instances.value.find((i) => i.id === id)?.name ?? id).join(sep)
     : t('allInstances')
+}
+function instanceSummary(d: Destination): string {
+  if (!d.installed_ids.length) return t('allInstances')
+  const sep = i18n.global.locale.value === 'zh-CN' ? '：' : ': '
+  return `${t('backupTransferInstanceCount', { n: d.installed_ids.length })}${sep}${instanceNames(d)}`
 }
 
 const policyRows = computed(() => policy.value
@@ -350,7 +356,7 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
-.backup-sync-tab { display: flex; flex-direction: column; gap: 12px; padding: 12px 20px 20px; }
+.backup-sync-tab { display: flex; flex-direction: column; gap: 12px; padding: 12px 20px 20px; container-type: inline-size; }
 .save-hint { display: flex; align-items: center; gap: 8px; padding: 8px 12px; font-size: 12px; border-radius: var(--radius-md); background: var(--color-muted); color: var(--color-muted-foreground); }
 .save-hint svg { width: 14px; height: 14px; flex: none; }
 .warn-banner { display: flex; align-items: flex-start; gap: 8px; padding: 8px 12px; font-size: 12px; line-height: 1.5; border-radius: var(--radius-md); background: color-mix(in oklch, var(--color-warning) 12%, transparent); color: var(--color-warning); }
@@ -359,16 +365,18 @@ onUnmounted(() => {
 .section-title { font-size: 15px; font-weight: 500; color: var(--color-foreground); }
 .section-desc { font-size: 12px; color: var(--color-muted-foreground); margin-top: 2px; }
 .desktop-only { font-size: 12px; color: var(--color-muted-foreground); }
-.dest-row { display: flex; gap: 16px; align-items: flex-start; padding: 12px 0; min-height: 44px; }
+.dest-row { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: flex-start; padding: 12px 0; min-height: 44px; }
 .dest-row.dimmed { opacity: 0.82; }
-.dest-main { flex: 1; min-width: 0; }
+.dest-main { flex: 1 1 280px; min-width: 0; }
 .dest-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .dest-name { font-size: 13px; color: var(--color-foreground); }
-.kind-chip { font-size: 11px; padding: 2px 8px; border-radius: var(--radius-sm); background: color-mix(in oklch, var(--color-primary) 12%, transparent); color: var(--color-primary); }
-.dest-meta { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 4px; font-size: 11px; color: var(--color-muted-foreground); }
-.address { max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dest-side { display: flex; flex-direction: column; gap: 8px; align-items: flex-end; flex: none; }
-.status-line { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--color-muted-foreground); }
+.kind-chip { font-size: 11px; padding: 2px 8px; border-radius: var(--radius-sm); background: color-mix(in oklch, var(--color-primary) 12%, transparent); color: var(--color-primary); white-space: nowrap; }
+.dest-meta { display: flex; gap: 4px 12px; flex-wrap: wrap; margin-top: 4px; font-size: 11px; color: var(--color-muted-foreground); }
+.dest-meta > span { min-width: 0; }
+.address { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.instances { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dest-side { display: flex; flex-direction: column; gap: 8px; align-items: flex-end; flex: 0 1 auto; min-width: 0; max-width: 100%; }
+.status-line { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 4px 8px; font-size: 11px; color: var(--color-muted-foreground); }
 .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--color-border); }
 .dot.good { background: var(--color-success); }
 .dot.warn { background: var(--color-warning); }
@@ -399,6 +407,12 @@ onUnmounted(() => {
 .unsaved { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: var(--color-warning); }
 .unsaved svg { width: 12px; height: 12px; }
 .spacer { flex: 1; }
+/* 窄容器（含英文长文案）下右侧操作区换行到下方并左对齐，避免状态与按钮被裁切 */
+@container (max-width: 760px) {
+  .dest-side { align-items: flex-start; }
+  .status-line, .row-actions { justify-content: flex-start; }
+  .test-error { max-width: 100%; }
+}
 @media (prefers-reduced-motion: reduce) {
   .sk-badge, .sk-lines, .sk-switch { animation: none; }
 }

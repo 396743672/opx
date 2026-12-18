@@ -776,19 +776,24 @@ pub fn build_registry<R: tauri::Runtime>(handle: &tauri::AppHandle<R>) -> Regist
             ok(software::restore_snapshot(m, c, installed_id, snapshot_id, force).await)
         })
     });
-    // 无 State：直调（与 4.2 无 State 只读命令同模式）
-    reg.register("delete_snapshot", |_ctx, args| {
+    let h = handle.clone();
+    reg.register("delete_snapshot", move |_ctx, args| {
+        let h = h.clone();
         Box::pin(async move {
             let installed_id: String = arg(&args, "installed_id")?;
             let snapshot_id: String = arg(&args, "snapshot_id")?;
-            ok(software::delete_snapshot(installed_id, snapshot_id).await)
+            let m = h.state::<Arc<SoftwareManager>>();
+            ok(software::delete_snapshot(m, installed_id, snapshot_id).await)
         })
     });
-    reg.register("set_backup_schedule", |_ctx, args| {
+    let h = handle.clone();
+    reg.register("set_backup_schedule", move |_ctx, args| {
+        let h = h.clone();
         Box::pin(async move {
             let installed_id: String = arg(&args, "installed_id")?;
             let minutes: u64 = arg(&args, "minutes")?;
-            ok(software::set_backup_schedule(installed_id, minutes).await)
+            let m = h.state::<Arc<SoftwareManager>>();
+            ok(software::set_backup_schedule(m, installed_id, minutes).await)
         })
     });
     let h = handle.clone();

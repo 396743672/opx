@@ -125,6 +125,13 @@ pub async fn run_scheduler(
                 .max(1) as usize;
             match backup::create_snapshot(&manager, &websites, &sink, &sw.id, BackupMode::Hot, None, None, max_keep) {
                 Ok(meta) => {
+                    crate::services::software_manager::audit::record_full(
+                        "backup_auto",
+                        format!("{} {}", sw.name, sw.version),
+                        format!("snapshot={}", meta.id),
+                        crate::services::software_manager::audit::RESULT_OK,
+                        "",
+                    );
                     tracing::info!(installed_id = %sw.id, snapshot = %meta.id, "定时备份完成");
                     // 自动上传 hook（§5.2）：三级开关与幂等去重在 enqueue_after_snapshot 内部判定。
                     // 失败不影响备份主流程，仅记日志（远端不可达有独立告警/事件）。
@@ -139,6 +146,13 @@ pub async fn run_scheduler(
                     }
                 }
                 Err(e) => {
+                    crate::services::software_manager::audit::record_full(
+                        "backup_auto",
+                        format!("{} {}", sw.name, sw.version),
+                        "",
+                        crate::services::software_manager::audit::RESULT_FAIL,
+                        e.to_string(),
+                    );
                     tracing::warn!(installed_id = %sw.id, err = %e, "定时备份失败");
                 }
             }

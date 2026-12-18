@@ -64,6 +64,7 @@ pub(crate) async fn run_job(
     match result {
         Ok(()) => {
             mark_finished(svc, job_id, JobStatus::Succeeded, None);
+            audit_transfer(svc, job_id, dest, "ok", "").await;
             let snap = svc.inner.state.lock().await.get(job_id).map(|j| j.snapshot_id.clone());
             emit_completed(
                 svc.inner.sink.as_ref(),
@@ -87,8 +88,10 @@ pub(crate) async fn run_job(
                 JobStatus::Failed
             };
             let code = e.to_i18n_key();
-            tracing::warn!(job_id = %job_id, dest_id = %dest.id, error = %e.detail(), "传输失败");
+            let err_detail = e.detail();
+            tracing::warn!(job_id = %job_id, dest_id = %dest.id, error = %err_detail, "传输失败");
             mark_finished(svc, job_id, status, Some(code.clone()));
+            audit_transfer(svc, job_id, dest, "fail", &err_detail).await;
             emit_done(svc, job_id, &dest.id, status, Some(code));
         }
     }
@@ -223,6 +226,48 @@ async fn attempt_upload(
         total,
     );
     Ok(())
+}
+
+/// 上传终态写入操作记录（审计日志）：target = `软件名 版本 → 目的地名`，
+/// detail = `快照 id → 远端完整路径`；失败时 error 记错误细节（含 errno）。
+async fn audit_transfer(
+    svc: &TransferService,
+    job_id: &str,
+    dest: &super::model::Destination,
+    result: &str,
+    error: &str,
+) {
+    let job = svc.inner.state.lock().await.get(job_id).cloned();
+    let Some(job) = job else { return };
+    let target = format!(
+        "{} {} → {}",
+        job.software_name, job.software_version, dest.name
+    );
+    let path = job
+        .remote_path
+        .as_ref()
+        .map(|rp| {
+            let base = dest.remote_base.trim_end_matches('/');
+            let dir = rp.dir.trim_matches('/');
+            if dir.is_empty() {
+                format!("{base}/{}", rp.filename)
+            } else {
+                format!("{base}/{dir}/{}", rp.filename)
+            }
+        })
+        .unwrap_or_default();
+    let detail = if path.is_empty() {
+        job.snapshot_id.clone()
+    } else {
+        format!("{} → {}", job.snapshot_id, path)
+    };
+    crate::services::software_manager::audit::record_full(
+        "transfer_upload",
+        target,
+        detail,
+        result,
+        error,
+    );
 }
 
 fn mark_finished(

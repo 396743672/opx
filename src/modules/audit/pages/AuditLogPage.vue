@@ -27,7 +27,7 @@
         <div v-if="!stats?.by_action.length" class="text-sm text-muted-foreground">—</div>
         <div v-else class="flex flex-col gap-1">
           <div v-for="a in stats.by_action.slice(0, 3)" :key="a.action" class="flex items-center justify-between text-sm">
-            <span class="truncate">{{ a.action }}</span>
+            <span class="truncate">{{ actionLabel(a.action) }}</span>
             <span class="tnum text-muted-foreground">{{ a.count }}</span>
           </div>
         </div>
@@ -43,7 +43,7 @@
       </select>
       <select v-model="action" class="input" @change="reload">
         <option value="">{{ $t('auditAllActions') }}</option>
-        <option v-for="a in stats?.by_action ?? []" :key="a.action" :value="a.action">{{ a.action }}</option>
+        <option v-for="a in stats?.by_action ?? []" :key="a.action" :value="a.action">{{ actionLabel(a.action) }}</option>
       </select>
       <select v-model="resultFilter" class="input" @change="reload">
         <option value="">{{ $t('auditAllResults') }}</option>
@@ -73,8 +73,8 @@
         <tbody>
           <tr v-for="(e, i) in entries" :key="e.ts + i" :class="{ 'row-fail': resultKind(e) === 'fail' }">
             <td class="tnum">{{ formatTs(e.ts) }}</td>
-            <td><span class="action-chip">{{ e.action }}</span></td>
-            <td class="truncate-cell">{{ e.target }}</td>
+            <td><span class="action-chip">{{ actionLabel(e.action) }}</span></td>
+            <td class="truncate-cell" :title="targetText(e.target)">{{ targetText(e.target) }}</td>
             <td class="truncate-cell">{{ e.detail || '—' }}</td>
             <td>
               <span class="result-chip" :class="`result-${resultKind(e)}`">{{ resultLabel(e) }}</span>
@@ -116,7 +116,7 @@ import StatCard from '@/components/StatCard.vue'
 import { toast } from '@/composables/useToast'
 import type { AuditEntry, AuditStats } from '@/models/audit'
 
-const { t } = useI18n()
+const { t, te, locale } = useI18n()
 
 const days = ref(7)
 const action = ref('')
@@ -140,6 +140,28 @@ const pageTo = computed(() => page.value * pageSize.value + entries.value.length
 function formatTs(iso: string): string {
   const d = new Date(iso)
   return Number.isNaN(d.getTime()) ? iso : d.toLocaleString()
+}
+
+/** 操作标识 → 本地化名称（无词条时原样显示 action id）。 */
+function actionLabel(action: string): string {
+  const key = `auditAction_${action}`
+  return te(key) ? t(key) : action
+}
+
+/**
+ * 审计 target 本地化：后端告警 target 形如 `整机 cpu 99%（阈值 90%）` /
+ * `进程名 mem 41%`，按当前语言重排（英文界面不再出现中文「整机」「阈值」）。
+ */
+function targetText(target: string): string {
+  const m = target.match(/^(.*?)\s+(cpu|mem)\s+([\d.]+)%(?:（阈值\s*(\d+)%）)?$/i)
+  if (!m) return target
+  const en = locale.value === 'en-US'
+  const name = m[1] === '整机' ? (en ? 'System' : '整机') : m[1]
+  const metric = m[2].toLowerCase() === 'cpu' ? 'CPU' : en ? 'Memory' : '内存'
+  const value = m[3]
+  const threshold = m[4]
+  if (en) return threshold ? `${name} ${metric} ${value}% (threshold ${threshold}%)` : `${name} ${metric} ${value}%`
+  return threshold ? `${name} ${metric} ${value}%（阈值 ${threshold}%）` : `${name} ${metric} ${value}%`
 }
 
 type ResultKind = 'ok' | 'fail' | 'running' | 'none'

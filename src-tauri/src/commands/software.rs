@@ -1602,6 +1602,14 @@ pub fn unwatch_log_file(id: u64) {
     crate::services::software_manager::log_watcher::LogWatcher::unregister(id);
 }
 
+/// 审计目标：`软件名 版本`；实例不存在时退回 id（不阻断命令本身）。
+fn software_audit_target(manager: &SoftwareManager, installed_id: &str) -> String {
+    manager
+        .find_installed(installed_id)
+        .map(|s| format!("{} {}", s.name, s.version))
+        .unwrap_or_else(|| installed_id.to_string())
+}
+
 /// 创建快照（压缩 data_dirs → <app_data>/backups/<id>/<ts>.zip，并写 manifest）
 #[tauri::command]
 pub async fn create_snapshot(
@@ -1612,7 +1620,9 @@ pub async fn create_snapshot(
     name: Option<String>,
     note: Option<String>,
 ) -> Result<SnapshotMeta, String> {
-    backup::create_snapshot(
+    let target = software_audit_target(&manager, &installed_id);
+    let mode_label = format!("{mode:?}");
+    let res = backup::create_snapshot(
         &manager,
         &ctx.website,
         &ctx.sink.clone(),
@@ -1621,8 +1631,13 @@ pub async fn create_snapshot(
         name,
         note,
         super::config::read_settings().unwrap_or_default().snapshot_keep.max(1) as usize,
-    )
-    .map_err(|e| e.to_string())
+    );
+    let detail = match &res {
+        Ok(meta) => format!("snapshot={} mode={} size={}", meta.id, mode_label, meta.size_bytes),
+        Err(_) => format!("mode={mode_label}"),
+    };
+    oplog_result!("backup_create", target, detail, res);
+    res.map_err(|e| e.to_string())
 }
 
 /// 列出某实例的全部快照
@@ -1640,28 +1655,47 @@ pub async fn restore_snapshot(
     snapshot_id: String,
     force: bool,
 ) -> Result<(), String> {
-    backup::restore_snapshot(&manager, &ctx.website, &installed_id, &snapshot_id, force)
-        .map_err(|e| e.to_string())
+    let target = software_audit_target(&manager, &installed_id);
+    let detail = snapshot_id.clone();
+    let res = backup::restore_snapshot(&manager, &ctx.website, &installed_id, &snapshot_id, force);
+    oplog_result!("backup_restore", target, detail, res);
+    res.map_err(|e| e.to_string())
 }
 
 /// 删除快照（删 zip + 更新 manifest）
 #[tauri::command]
-pub async fn delete_snapshot(installed_id: String, snapshot_id: String) -> Result<(), String> {
-    backup::delete_snapshot(
+pub async fn delete_snapshot(
+    manager: State<'_, Arc<SoftwareManager>>,
+    installed_id: String,
+    snapshot_id: String,
+) -> Result<(), String> {
+    let target = software_audit_target(&manager, &installed_id);
+    let detail = snapshot_id.clone();
+    let res = backup::delete_snapshot(
         &installed_id,
         &snapshot_id,
         super::config::read_settings().unwrap_or_default().snapshot_keep.max(1) as usize,
-    )
-    .map_err(|e| e.to_string())
+    );
+    oplog_result!("backup_delete", target, detail, res);
+    res.map_err(|e| e.to_string())
 }
 
 /// 设置某实例的定时备份间隔（分钟；0 关闭）。返回全部配置。
 #[tauri::command]
 pub async fn set_backup_schedule(
+    manager: State<'_, Arc<SoftwareManager>>,
     installed_id: String,
     minutes: u64,
 ) -> Result<std::collections::HashMap<String, u64>, String> {
-    backup_scheduler::set_schedule(&installed_id, minutes).map_err(|e| e.to_string())
+    let target = software_audit_target(&manager, &installed_id);
+    let detail = if minutes == 0 {
+        "off".to_string()
+    } else {
+        format!("every {minutes} min")
+    };
+    let res = backup_scheduler::set_schedule(&installed_id, minutes);
+    oplog_result!("backup_schedule", target, detail, res);
+    res.map_err(|e| e.to_string())
 }
 
 /// 查询某实例的定时备份间隔（分钟；0 表示未启用）
