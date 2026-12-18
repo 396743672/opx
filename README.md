@@ -10,6 +10,7 @@ OPX is a Windows desktop application for managing infrastructure software and se
 |--------|-----------|:------:|
 | **Software Repository** | Browse by category, online/offline install, version selection, mirror switching, batch install, upgrade detection with one-click upgrade / rollback | ✅ |
 | **Software Management** | Start / stop / restart, config editing (form / source), health check, startup settings, backup / restore, log viewing (archive continuation / search / export), uninstall | ✅ |
+| **Backup Remote Transfer** | Send snapshot zips to local directories, SFTP or WebDAV destinations (manual or automatic), resumable chunked upload with SHA-256 verification, OS credential store (with local encrypted fallback), remote retention, year/month/day + software path layout | ✅ |
 | **Application Management (Spring Boot)** | App registration, JVM tuning (recommended params), environment variables (global / group / app three-level), leveled logs (debug/info/warn/error + archive), log-detection startup, local IP pinning | ✅ |
 | **Node App Management** | JS/TS service registration (entry file + args + env + auto-start order), Node.js runtime selection, one-click start/stop, log tail | ✅ |
 | **Service Group (Stack)** | Orchestration / member management, one-click start/stop of the whole group, startup report, member port / log quick links | ✅ |
@@ -115,6 +116,20 @@ npm run tauri:build
 - Log viewer: live refresh, auto-scroll, keyword / regex / level filters, time-range filter, seamless archive continuation (auto-cross file/gzip), merged archive export, download, global cross-software log search.
 - Runtime-only software (JDK / JRE / Node.js) offers uninstall only.
 
+### Backup Remote Transfer
+- Sends each software instance's local snapshot zip (`<data dir>/backups/<installed_id>/<timestamp>.zip`) to remote destinations. The local backup flow is untouched — transfer only reads what it produces.
+- **Destination types (Phase 1)**: local / mounted directory, SFTP, WebDAV. FTPS, SMB and cloud-drive APIs are reserved in the model but not implemented yet (shown as "coming soon").
+- **Configuration**: Settings → **Backup Sync** tab (desktop only). Unlike the other settings tabs, this tab does **not** auto-save — changes take effect after clicking *Save*. Per destination: name, type and address (host / port / username for SFTP, URL for WebDAV), credentials, applicable instances (all, or selected), auto-upload toggle, and remote retention count (default 5).
+- **Credentials**: stored in the OS credential store (Windows Credential Manager, Linux Secret Service). When the OS store is unavailable, credentials fall back to AES-256-GCM encrypted local files — the UI shows a warning banner and requires explicit acknowledgement; this protects against config files being copied elsewhere, but not against other processes running as the same user. Secrets never appear in logs or in the frontend.
+- **Manual upload**: Software Management → Backup / Restore dialog → snapshot row **Upload to…** → pick destinations → the job is queued and visible in the **Transfer History** tab (active jobs can be cancelled, failed jobs retried, history paginated). Snapshots already uploaded to a destination are marked and skipped on repeat selection.
+- **Automatic upload**: when a destination has *Auto upload after backup* enabled, every snapshot produced by the scheduled or manual backup is enqueued for the destinations covering that instance. Duplicate uploads are skipped by the `(snapshot_id, destination)` idempotency key.
+- **Remote directory layout** (per destination, *Path organization*):
+  - *Default (legacy)*: `<source_key>/<installed_id>/` — unchanged from earlier configs.
+  - *By year/month/day + software*: `{yyyy}/{MM}/{dd}/{name_version}/` — e.g. `2026/12/17/PostgreSQL-16.2/`. The date is the snapshot's **creation time** (re-uploads and retries never drift); software name and version come from the installed instance (readable, spaces folded to `-`).
+  - *Custom*: any template built from 8 variables — `{source_key}`, `{installed_id}`, `{name}`, `{version}`, `{name_version}`, `{yyyy}`, `{MM}`, `{dd}`. The template only decides the directory; the file name is always `<snapshot_id>.zip`.
+- **Reliability**: 8 MiB chunked resumable upload with atomic state writes, SHA-256 verification with a `.sha256` sidecar, bounded retry with backoff, `.part → .zip` atomic rename, and remote rolling retention (old uploads beyond the keep count are cleaned up after a successful upload; local snapshots are never touched).
+- **Gray-release switch**: `destinations.json` under `<data dir>/backup_transfer/` carries a top-level `backup_transfer_enabled` flag (default `false`). While it is `false`, manual and automatic uploads are skipped; set it to `true` to enable transfers.
+
 ### Website Management
 - Static and reverse-proxy site management based on nginx.
 - Form-based route editing (static directory and proxy modes).
@@ -183,7 +198,7 @@ npm run tauri:build
 - The Nacos console link differs by version (3.x omits `/nacos`); the DB field reflects `storage` live.
 
 ### Settings Tabs
-- Four tabs: General / Monitor & Alert / Domain & DNS / Security. The selected tab is recorded in the URL (`?tab=`, preserved on refresh and deep-link; illegal values fall back to General).
+- Five tabs: General / Monitor & Alert / Domain & DNS / Security / Backup Sync. The selected tab is recorded in the URL (`?tab=`, preserved on refresh and deep-link; illegal values fall back to General).
 - **Start on Boot**: opt-in from Settings — OPX launches automatically at **user login**. User-level on all three platforms (no administrator rights needed): Windows writes `HKCU\...\Run`; macOS writes a LaunchAgent (`~/Library/LaunchAgents/com.opx.app.plist`); Linux writes an XDG autostart entry (`~/.config/autostart/opx.desktop`).
 
 ### Lock Screen

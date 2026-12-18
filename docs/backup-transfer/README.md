@@ -1,8 +1,8 @@
 # opx 备份文件远程传输 · 设计总览
 
-> 状态：**设计稿完成，待用户确认**。确认后另起 `feature/backup-transfer` 分支进入实现。
-> 本目录所有文档均为设计产物，未改任何源码、未开分支。
-> 日期：2026-12-17
+> 状态：**Phase 1 已实现**（`feature/backup-transfer` 分支：本地目录 / SFTP / WebDAV + 路径分层），待用户实机验证与合并。
+> 本目录文档为设计产物（2026-12-17 定稿）；实现进度与验证结论见 `PROJECT_STATE.md`。
+> 日期：2026-12-17（设计）/ 2026-12-18（实现）
 
 ---
 
@@ -153,8 +153,8 @@ backup_scheduler.rs ─hook─┘              │              │
 - 一致性复核：UI 下拉 value 与契约逐字节一致（默认 `null` / 按日期+软件 `"{yyyy}/{MM}/{dd}/{name_version}/"` / 自定义）、8 变量全覆盖、i18n 中英双份齐全、命令表仍 14 条。
 - git：仍在 `dev`，只新增 `docs/backup-transfer/`，**未改源码、未开分支**。
 
-## 8. 下一步
+## 8. 现状与下一步
 
-1. 用户确认定稿 → 开 `feature/backup-transfer` 分支，按 Phase 1（本地目录 + SFTP + WebDAV + 路径预设）进入实现（TDD：先写失败测试）
-2. 实现阶段验证：`cargo test --lib`（基线 325 passed，并行连跑 ≥3 次全绿）+ `npx vue-tsc --noEmit`；新图标跑 `node scripts/gen-icons.mjs`；实现前加 `tokio-util` 依赖
-3. 用户说"合并到 dev"才 merge 并即删分支（本地+双远程），按项目既有工作流
+1. Phase 1（本地目录 + SFTP + WebDAV + 路径分层）已按本设计实现，停在 `feature/backup-transfer` 分支（`cargo test --lib` 并行连跑 3 次全绿 + `npx vue-tsc --noEmit` 零错误）。
+2. 实机项（真实 SFTP / WebDAV 靶机、Windows 凭据管理器、headless 降级）需在用户环境按 §0.5 手工验证。
+3. 后续阶段：Phase 2 FTPS、Phase 3 SMB / 网盘预留；用户说「合并到 dev」才 merge 并即删分支（本地+双远程），按项目既有工作流。

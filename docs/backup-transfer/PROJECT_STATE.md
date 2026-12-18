@@ -1,7 +1,7 @@
 # PROJECT_STATE — opx 备份文件远程传输扩展
 
-> 阶段：设计（Phase 0→2）｜本轮只出设计，不开分支、不写实现。
-> 用户确认设计后，下一步才是开 `feature/backup-transfer` 分支开发。
+> 阶段：**Phase 1 已实现**（`feature/backup-transfer` 分支，2026-12-18）｜设计稿 2026-12-17 定稿。
+> 停在分支等用户实机验证与「合并到 dev」指令。
 
 ## 目标与范围
 把每个已装实例的备份 zip（`<app_data>/backups/<installed_id>/<ts>.zip`）传输到远端。
@@ -13,10 +13,10 @@
 - 本轮产出：仅设计文档
 
 ## 分工与进度
-- [进行中] pm → `01-research-and-decisions.md`：目的地能力矩阵 / 需求边界 / 验收标准 / 风险台账 / 分阶段建议
-- [进行中] architect → `02-technical-spec.md`：传输抽象 / 数据模型 / 凭证 / 触发链路 / 可靠性 / 命令契约 / 安全 / 迭代计划 / 测试
-- [待派] designer → `03-ui-ux-design.md`：目的地管理 / 添加向导 / 手动上传 / 自动配置 / 传输状态与历史（依赖架构师数据模型）
-- [待] team-lead → `README.md` 设计总览 + 一致性对齐 + 交付确认
+- [完成] pm → `01-research-and-decisions.md`：目的地能力矩阵 / 需求边界 / 验收标准 / 风险台账 / 分阶段建议
+- [完成] architect → `02-technical-spec.md`：传输抽象 / 数据模型 / 凭证 / 触发链路 / 可靠性 / 命令契约 / 安全 / 迭代计划 / 测试
+- [完成] designer → `03-ui-ux-design.md`：目的地管理 / 添加向导 / 手动上传 / 自动配置 / 传输状态与历史（依赖架构师数据模型）
+- [完成] team-lead → `README.md` 设计总览 + 一致性对齐 + 交付确认
 
 ## 现状事实（已核实源码）
 - `crates/opx-core/src/services/software_manager/backup.rs`：`create_snapshot()` 产出 zip + `manifest.json`（`SnapshotMeta`），原子写、滚动保留 `snapshot_keep` 个
@@ -49,11 +49,12 @@
 ## 实现阶段（2026-12-18，用户「可以，开分支」）
 - 已开分支 `feature/backup-transfer`（从 dev），工作区原有未提交设计文档随分支带入
 - 档位：全团档 Phase 3，前后端以 §7 命令契约 + §3.3 TS 模型为冻结边界**并行实现**
-- [进行中] backend → opx-core `backup_transfer/` 全部模块 + 14 条命令 + 注册 + scheduler hook（新增依赖 ssh2 0.9.7 / aes-gcm 0.11.1 / tokio-util / async-trait；keyring 保持 3.x）
-- [进行中] frontend → `backupTransfer.ts` + SettingsPage「备份传输」tab + BackupRestoreDialog 上传/历史 + i18n 双份 + 图标子集
-- 验证门槛：`cargo test --lib` ≥325 并行连跑 3 次全绿 + `cargo build` + `npx vue-tsc --noEmit` + `node scripts/gen-icons.mjs`
+- [完成] backend → opx-core `backup_transfer/` 全部模块 + 15 条命令（与 §7 契约表逐条一致）+ 注册 + scheduler hook（新增依赖 ssh2 0.9.7 / aes-gcm 0.11.1 / tokio-util / async-trait；keyring 保持 3.x）
+- [完成] frontend → `backupTransfer.ts` + SettingsPage「备份同步」tab + BackupRestoreDialog 上传/历史 + i18n 双份 + 图标子集
+- [完成] 验证门槛：`cargo test --lib` 并行连跑 3 次全绿（opx-core 544 + opx 35 + opx-http 14 passed）+ `cargo build` + `npx vue-tsc --noEmit` 零错误 + `node scripts/gen-icons.mjs` + 双语 README 同步
+- 已提交：`fix(开发环境)`（dev 监听地址）+ `feat(备份传输)`（功能代码与设计文档）+ `docs(备份传输)`（双语文档与状态）
 
 ## 下一步（≤3 条）
-1. 收 backend / frontend 回传 → 全量编译+测试验证
-2. 按 §0.5 端到端核对（含路径分层落点、幂等、时间不漂移）
-3. **停在分支等用户指令**，不擅自合并（用户说「合并到 dev」才 merge 并即删分支）
+1. 用户在自己终端 `npm run tauri dev` 实机验证（真实 SFTP / WebDAV 靶机、Windows 凭据管理器、headless 降级）
+2. 验证通过后用户说「合并到 dev」→ merge 并即删分支（本地+双远程）
+3. 后续阶段按设计推进：Phase 2 FTPS、Phase 3 SMB / 网盘预留
