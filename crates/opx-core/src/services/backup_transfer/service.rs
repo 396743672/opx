@@ -1,0 +1,522 @@
+//! TransferService：编排 / 队列 / 去重 / 并发 / 取消 / 重试（§2.4 / §5）。
+//!
+//! 手动（命令层）与自动（scheduler hook）两条触发最终都进同一个 `enqueue()`，
+//! 去重 / 并发 / 幂等只有这一个实现点。渲染上下文在 enqueue 一次性解析冻结
+//! （§5.5），Job Runner 只读 job 字段，不重查 manager、不取 now()。
+//!
+//! 本文件只放公共 API 与入队逻辑；job runner 在 `runner.rs`（单文件 ≤300 行）。
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
+
+use crate::event::EventSink;
+use crate::models::software::SnapshotMeta;
+use crate::services::software_manager::SoftwareManager;
+use crate::utils::paths;
+
+use super::backend::BackendRegistry;
+use super::config::{load_config, new_id, now_rfc3339};
+use super::credential::{cred_error, CredentialStore, ResolvingCredentialStore};
+use super::error::TransferError;
+use super::model::{
+    BackendKind, CredentialStatus, Destination, DestinationsConfig, JobStatus, Page,
+    PathRenderContext, TransferJob, TransferPolicy, TransferRecord,
+};
+use super::path_template::render_remote_path;
+use super::state::TransferState;
+
+/// 本地快照 zip 路径 `<app_data>/backups/<installed_id>/<snapshot_id>.zip`（只读消费，不改打包）。
+pub fn snapshot_zip_path(installed_id: &str, snapshot_id: &str) -> PathBuf {
+    paths::data_dir()
+        .join("backups")
+        .join(installed_id)
+        .join(format!("{snapshot_id}.zip"))
+}
+
+pub(crate) struct JobHandle {
+    pub(crate) cancel: CancellationToken,
+}
+
+pub(crate) struct ServiceInner {
+    pub(crate) sink: Arc<dyn EventSink>,
+    pub(crate) manager: Arc<SoftwareManager>,
+    pub(crate) backends: BackendRegistry,
+    pub(crate) credentials: Arc<ResolvingCredentialStore>,
+    pub(crate) state: Arc<tokio::sync::Mutex<TransferState>>,
+    pub(crate) config: Arc<tokio::sync::Mutex<DestinationsConfig>>,
+    pub(crate) semaphore: Arc<Semaphore>,
+    pub(crate) handles: Arc<tokio::sync::Mutex<HashMap<String, JobHandle>>>,
+    pub(crate) policy: Arc<RwLock<TransferPolicy>>,
+}
+
+/// 传输服务（Clone = 共享同一份 ServiceInner；供每个后台 job clone 持有）。
+#[derive(Clone)]
+pub struct TransferService {
+    pub(crate) inner: Arc<ServiceInner>,
+}
+
+impl TransferService {
+    /// 构造服务。桌面应用不容忍启动崩溃：config/state 损坏时大声记录日志并重建为空，
+    /// 但命令层对新输入仍严格校验（未知 kind / 非法模板 / 越界策略返回 i18n 错误）。
+    pub fn new(sink: Arc<dyn EventSink>, manager: Arc<SoftwareManager>) -> Self {
+        let mut backends = BackendRegistry::new();
+        backends.register(Arc::new(super::backends::local_dir::LocalDirBackend));
+        backends.register(Arc::new(super::backends::webdav::WebdavBackend));
+        backends.register(Arc::new(super::backends::sftp::SftpBackend));
+
+        let policy = super::policy::resolve_policy().unwrap_or_else(|e| {
+            tracing::error!(error = %e.detail(), "传输策略非法，回退默认值");
+            TransferPolicy::default()
+        });
+        let semaphore = Arc::new(Semaphore::new(policy.concurrency));
+        let credentials = Arc::new(ResolvingCredentialStore::new(sink.clone()));
+
+        let state = TransferState::load().unwrap_or_else(|e| {
+            tracing::error!(error = %e.detail(), "传输 state 损坏，重建为空");
+            TransferState::default()
+        });
+        let config = load_config().unwrap_or_else(|e| {
+            tracing::error!(error = %e.detail(), "destinations.json 损坏，重建为空");
+            DestinationsConfig::empty()
+        });
+
+        TransferService {
+            inner: Arc::new(ServiceInner {
+                sink,
+                manager,
+                backends,
+                credentials,
+                state: Arc::new(tokio::sync::Mutex::new(state)),
+                config: Arc::new(tokio::sync::Mutex::new(config)),
+                semaphore,
+                handles: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+                policy: Arc::new(RwLock::new(policy)),
+            }),
+        }
+    }
+
+    // ---------------- 配置 / 策略 ----------------
+
+    pub async fn list_destinations(&self) -> Vec<Destination> {
+        self.inner.config.lock().await.items.clone()
+    }
+
+    pub async fn save_destination(&self, mut dest: Destination) -> Result<Destination, TransferError> {
+        if !self.inner.backends.contains(&dest.kind)
+            && !matches!(
+                dest.kind,
+                super::model::DestinationKind::Ftps
+                    | super::model::DestinationKind::Smb
+                    | super::model::DestinationKind::CloudApi
+            )
+        {
+            return Err(TransferError::UnknownKind(dest.kind.as_str().to_string()));
+        }
+        super::validate_remote_base(&dest)?;
+        super::validate_template(&dest.path_template)?;
+        dest.updated_at = now_rfc3339();
+        if dest.created_at.is_empty() {
+            dest.created_at = dest.updated_at.clone();
+        }
+        let mut cfg = self.inner.config.lock().await;
+        if let Some(slot) = cfg.items.iter_mut().find(|d| d.id == dest.id) {
+            *slot = dest.clone();
+        } else {
+            cfg.items.push(dest.clone());
+        }
+        super::config::save_config(&cfg)?;
+        Ok(dest)
+    }
+
+    /// 连通性测试（15s 超时在 backend 内 + 此处外层再兜一层）。
+    pub async fn test_destination(&self, id: &str) -> Result<super::model::TestResult, TransferError> {
+        let dest = self
+            .inner
+            .config
+            .lock()
+            .await
+            .items
+            .iter()
+            .find(|d| d.id == id && d.deleted_at.is_none())
+            .cloned()
+            .ok_or_else(|| TransferError::NoDestination)?;
+        let backend = self.inner.backends.get(&dest.kind)?;
+        tokio::time::timeout(std::time::Duration::from_secs(15), backend.test(&dest))
+            .await
+            .map_err(|_| TransferError::Timeout)?
+    }
+
+    pub async fn delete_destination(&self, id: &str) -> Result<(), TransferError> {
+        let mut cfg = self.inner.config.lock().await;
+        if let Some(d) = cfg.items.iter_mut().find(|d| d.id == id) {
+            d.deleted_at = Some(now_rfc3339()); // 软删，永不物理删
+            d.enabled = false;
+        }
+        super::config::save_config(&cfg)?;
+        Ok(())
+    }
+
+    pub async fn is_feature_enabled(&self) -> bool {
+        self.inner.config.lock().await.backup_transfer_enabled
+    }
+
+    /// 按 installed_id 设置自动上传。前端按 `(installed_id, [dest_id], enabled)` 逐个实例调用，
+    /// 故用 `installed_ids` 成员关系承载每个实例的开关，job 匹配才有意义（§5.2）。
+    /// - enabled=true：dest.auto_upload=true；若该 dest 已限定实例集，则把 installed_id 纳入。
+    /// - enabled=false：从实例集移除 installed_id；集合清空则关掉 auto_upload。
+    pub async fn set_auto_upload(
+        &self,
+        installed_id: &str,
+        dest_ids: &[String],
+        enabled: bool,
+    ) -> Result<(), TransferError> {
+        let mut cfg = self.inner.config.lock().await;
+        for d in cfg.items.iter_mut().filter(|d| dest_ids.contains(&d.id)) {
+            if enabled {
+                d.auto_upload = true;
+                // installed_ids 非空 = 已限定实例集，补入本实例；空集保持空（=全部实例）
+                if !d.installed_ids.is_empty() && !d.installed_ids.iter().any(|x| x == installed_id) {
+                    d.installed_ids.push(installed_id.to_string());
+                }
+            } else {
+                d.installed_ids.retain(|x| x != installed_id);
+                // 原本限定实例集、且移除后为空 → 没有实例可传，关掉开关
+                if d.installed_ids.is_empty() {
+                    d.auto_upload = false;
+                }
+            }
+            d.updated_at = now_rfc3339();
+        }
+        super::config::save_config(&cfg)?;
+        Ok(())
+    }
+
+    pub fn policy(&self) -> TransferPolicy {
+        self.inner.policy.read().unwrap().clone()
+    }
+
+    pub fn set_policy(&self, p: TransferPolicy) -> Result<TransferPolicy, TransferError> {
+        p.validate()?;
+        super::policy::write_policy(&p)?;
+        *self.inner.policy.write().unwrap() = p.clone();
+        Ok(p)
+    }
+
+    // ---------------- 凭证 ----------------
+
+    pub fn set_credential(&self, dest_id: &str, secret: &str) -> Result<BackendKind, TransferError> {
+        let mut s = super::model::Secret::new(secret);
+        let result = self.inner.credentials.set(dest_id, &s);
+        s.zeroize();
+        let backend = result.map_err(|e| cred_error(dest_id, e))?;
+        if let Ok(mut cfg) = self.inner.config.try_lock() {
+            if let Some(d) = cfg.items.iter_mut().find(|d| d.id == dest_id) {
+                d.credential_backend_hint = Some(backend);
+                let _ = super::config::save_config(&cfg);
+            }
+        }
+        Ok(backend)
+    }
+
+    pub fn credential_status(&self, dest_id: &str) -> Result<CredentialStatus, TransferError> {
+        let backend = self.inner.credentials.backend();
+        let has = self
+            .inner
+            .credentials
+            .get(dest_id)
+            .map_err(|e| cred_error(dest_id, e))?
+            .is_some();
+        Ok(CredentialStatus { backend, has_secret: has })
+    }
+
+    // ---------------- 触发入口（手动 / 自动汇流） ----------------
+
+    /// 手动触发。全局 flag 关闭 → 返回空（便于回滚，§11.2）。
+    pub async fn enqueue(
+        &self,
+        installed_id: &str,
+        snapshot_id: &str,
+        dest_ids: &[String],
+    ) -> Result<Vec<TransferJob>, TransferError> {
+        if !self.is_feature_enabled().await {
+            return Ok(vec![]);
+        }
+        let meta = crate::services::software_manager::backup::list_snapshots(installed_id)?
+            .into_iter()
+            .find(|m| m.id == snapshot_id)
+            .ok_or_else(|| TransferError::SnapshotNotFound(snapshot_id.to_string()))?;
+        if dest_ids.is_empty() {
+            return Err(TransferError::NoDestination);
+        }
+        let sw = self
+            .inner
+            .manager
+            .find_installed(installed_id)
+            .ok_or_else(|| TransferError::SoftwareNotFound(installed_id.to_string()))?;
+        let cfg = self.inner.config.lock().await.clone();
+        let targets: Vec<Destination> = cfg
+            .items
+            .iter()
+            .filter(|d| dest_ids.contains(&d.id))
+            .filter(|d| d.enabled && d.deleted_at.is_none())
+            .filter(|d| d.installed_ids.is_empty() || d.installed_ids.iter().any(|x| x == installed_id))
+            .cloned()
+            .collect();
+        if targets.is_empty() {
+            return Err(TransferError::NoDestination);
+        }
+
+        let mut result = Vec::new();
+        for dest in targets {
+            match self
+                .enqueue_one(&meta, installed_id, &sw.name, &sw.version, &dest)
+                .await
+            {
+                Ok(job) => result.push(job),
+                Err(e) => {
+                    tracing::warn!(dest_id = %dest.id, error = %e.detail(), "enqueue 失败");
+                    let job = failed_job(&meta, installed_id, &sw.name, &sw.version, &dest, &e);
+                    self.inner.state.lock().await.upsert(&job)?;
+                    result.push(job);
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// 自动触发（scheduler hook）。三级开关：全局 flag → enabled → auto_upload。
+    pub async fn enqueue_after_snapshot(
+        &self,
+        meta: &SnapshotMeta,
+        installed_id: &str,
+    ) -> Result<Vec<TransferJob>, TransferError> {
+        if !self.is_feature_enabled().await {
+            return Ok(vec![]);
+        }
+        let cfg = self.inner.config.lock().await.clone();
+        let targets: Vec<Destination> = cfg
+            .items
+            .iter()
+            .filter(|d| d.enabled && d.auto_upload && d.deleted_at.is_none())
+            .filter(|d| d.installed_ids.is_empty() || d.installed_ids.iter().any(|x| x == installed_id))
+            .cloned()
+            .collect();
+        if targets.is_empty() {
+            return Ok(vec![]);
+        }
+        let sw = match self.inner.manager.find_installed(installed_id) {
+            Some(s) => s,
+            None => {
+                tracing::warn!(installed_id, "自动上传找不到已装实例，跳过");
+                return Ok(vec![]);
+            }
+        };
+        let mut result = Vec::new();
+        for dest in targets {
+            match self
+                .enqueue_one(meta, installed_id, &sw.name, &sw.version, &dest)
+                .await
+            {
+                Ok(job) => result.push(job),
+                Err(e) => {
+                    tracing::warn!(dest_id = %dest.id, error = %e.detail(), "自动上传 enqueue 失败")
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// 单一目标入队：渲染上下文解析一次冻结进 job（§5.5），幂等/并发去重一处实现。
+    async fn enqueue_one(
+        &self,
+        meta: &SnapshotMeta,
+        installed_id: &str,
+        name: &str,
+        version: &str,
+        dest: &Destination,
+    ) -> Result<TransferJob, TransferError> {
+        {
+            let state = self.inner.state.lock().await;
+            if let Some(existing) = state.find_finished(&meta.id, &dest.id) {
+                let mut skipped = existing.clone();
+                skipped.status = JobStatus::Skipped;
+                return Ok(skipped); // 幂等：Succeeded/Skipped 命中
+            }
+            if let Some(existing) = state.find_inflight(&meta.id, &dest.id) {
+                return Ok(existing.clone()); // 并发去重
+            }
+        }
+
+        let ctx = PathRenderContext {
+            source_key: &meta.source_key,
+            installed_id,
+            software_name: name,
+            software_version: version,
+            snapshot_created_at: &meta.created_at,
+            snapshot_id: &meta.id,
+            source_version: &meta.source_version,
+        };
+        let remote = render_remote_path(&ctx, dest.path_template.as_deref())?;
+
+        let now = now_rfc3339();
+        let job = TransferJob {
+            id: new_id(),
+            snapshot_id: meta.id.clone(),
+            installed_id: installed_id.to_string(),
+            destination_id: dest.id.clone(),
+            source_key: meta.source_key.clone(),
+            software_name: name.to_string(),
+            software_version: version.to_string(),
+            snapshot_created_at: meta.created_at.clone(),
+            remote_path: Some(remote),
+            status: JobStatus::Queued,
+            bytes_total: meta.size_bytes,
+            bytes_sent: 0,
+            sha256: None,
+            error_code: None,
+            created_at: now,
+            finished_at: None,
+        };
+        self.inner.state.lock().await.upsert(&job)?;
+
+        let cancel = CancellationToken::new();
+        self.inner.handles.lock().await.insert(
+            job.id.clone(),
+            JobHandle { cancel: cancel.clone() },
+        );
+
+        let svc = self.clone();
+        let job_id = job.id.clone();
+        let dest_clone = dest.clone();
+        tokio::spawn(async move {
+            super::runner::run_job(&svc, &job_id, &dest_clone, cancel).await;
+        });
+
+        Ok(job)
+    }
+
+    // ---------------- job 查询 / 控制 ----------------
+
+    pub async fn get_job(&self, job_id: &str) -> Result<TransferJob, TransferError> {
+        self.inner
+            .state
+            .lock()
+            .await
+            .get(job_id)
+            .cloned()
+            .ok_or_else(|| TransferError::JobNotFound(job_id.to_string()))
+    }
+
+    pub async fn list_jobs(&self, installed_id: Option<&str>) -> Vec<TransferJob> {
+        self.inner.state.lock().await.list(installed_id)
+    }
+
+    pub async fn list_history(
+        &self,
+        installed_id: &str,
+        page: usize,
+        limit: usize,
+    ) -> Result<Page<TransferRecord>, TransferError> {
+        self.inner.state.lock().await.list_history(installed_id, page, limit)
+    }
+
+    pub async fn cancel_job(&self, job_id: &str) -> Result<(), TransferError> {
+        let mut state = self.inner.state.lock().await;
+        let job = state
+            .get_mut(job_id)
+            .ok_or_else(|| TransferError::JobNotFound(job_id.to_string()))?;
+        if !matches!(job.status, JobStatus::Queued | JobStatus::Running) {
+            return Err(TransferError::InvalidState("cancel".into()));
+        }
+        if let Some(h) = self.inner.handles.lock().await.get(job_id) {
+            h.cancel.cancel();
+        }
+        Ok(())
+    }
+
+    /// 显式重试：仅 Failed/Cancelled 可重试；复用 job 里冻结的渲染输入，不重查 manager/now。
+    pub async fn retry_job(&self, job_id: &str) -> Result<TransferJob, TransferError> {
+        let old = self.get_job(job_id).await?;
+        if !matches!(old.status, JobStatus::Failed | JobStatus::Cancelled) {
+            return Err(TransferError::InvalidState("retry".into()));
+        }
+        let dest = self
+            .inner
+            .config
+            .lock()
+            .await
+            .items
+            .iter()
+            .find(|d| d.id == old.destination_id)
+            .cloned()
+            .ok_or(TransferError::NoDestination)?;
+
+        let now = now_rfc3339();
+        let new_job = TransferJob {
+            id: new_id(),
+            snapshot_id: old.snapshot_id.clone(),
+            installed_id: old.installed_id.clone(),
+            destination_id: dest.id.clone(),
+            source_key: old.source_key.clone(),
+            software_name: old.software_name.clone(),
+            software_version: old.software_version.clone(),
+            snapshot_created_at: old.snapshot_created_at.clone(),
+            remote_path: old.remote_path.clone(),
+            status: JobStatus::Queued,
+            bytes_total: old.bytes_total,
+            bytes_sent: old.bytes_sent, // 保留断点
+            sha256: old.sha256.clone(),
+            error_code: None,
+            created_at: now,
+            finished_at: None,
+        };
+        self.inner.state.lock().await.upsert(&new_job)?;
+        let cancel = CancellationToken::new();
+        self.inner
+            .handles
+            .lock()
+            .await
+            .insert(new_job.id.clone(), JobHandle { cancel: cancel.clone() });
+        let svc = self.clone();
+        let jid = new_job.id.clone();
+        let d = dest.clone();
+        tokio::spawn(async move {
+            super::runner::run_job(&svc, &jid, &d, cancel).await;
+        });
+        Ok(new_job)
+    }
+}
+
+/// 生成 enqueue 失败的 job 记录（如模板非法 / 软件找不到），供前端显示错误码。
+pub(crate) fn failed_job(
+    meta: &SnapshotMeta,
+    installed_id: &str,
+    name: &str,
+    version: &str,
+    dest: &Destination,
+    err: &TransferError,
+) -> TransferJob {
+    let now = now_rfc3339();
+    TransferJob {
+        id: new_id(),
+        snapshot_id: meta.id.clone(),
+        installed_id: installed_id.to_string(),
+        destination_id: dest.id.clone(),
+        source_key: meta.source_key.clone(),
+        software_name: name.to_string(),
+        software_version: version.to_string(),
+        snapshot_created_at: meta.created_at.clone(),
+        remote_path: None,
+        status: JobStatus::Failed,
+        bytes_total: meta.size_bytes,
+        bytes_sent: 0,
+        sha256: None,
+        error_code: Some(err.to_i18n_key()),
+        created_at: now.clone(),
+        finished_at: Some(now),
+    }
+}

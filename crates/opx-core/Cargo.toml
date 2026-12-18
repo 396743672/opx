@@ -75,7 +75,23 @@ walkdir = "2.0"
 # —— 阶段 3 批次 3.5：随 installer 迁入 ——
 # sha2 —— installer 的安装包完整性校验：下载完成后计算 SHA-256 摘要，
 #         与 catalog/provider 声明的期望值比对，不匹配即拒装。
+#         备份远程传输复用：流式 sha256 + .sha256 sidecar（§6.2）。
 sha2 = "0.10"
+
+# —— 阶段 3 Phase 1：备份远程传输（backup_transfer）——
+# ssh2 —— SFTP 后端（libssh2 绑定，同步 API → spawn_blocking 隔离）。
+#   注意：**不使用 vendored-openssl**——windows-msvc 本机无 perl/nasm，
+#   vendored 构建会失败；默认 feature 走 WinCNG（Windows 原生加密），
+#   Linux 走系统 OpenSSL（标准构建镜像均具备）。实测 `cargo check` 通过。
+ssh2 = "0.9.7"
+# aes-gcm —— Linux headless 凭证降级的 AES-256-GCM 本地加密（§4.4）。
+aes-gcm = "0.11.1"
+# zeroize —— 内存中的 Secret / master key 用后清零（§4.4）。
+zeroize = "1"
+# tokio-util —— CancellationToken（每 job 一个取消令牌）；sync 模块无 feature gate。
+tokio-util = "0.7"
+# async-trait —— TransferBackend / CredentialStore 的 async trait（对象安全）。
+async-trait = "0.1"
 
 # —— 阶段 1.3：随 lock_screen / autostart 迁入（锁屏 + 开机自启）——
 # 注：keyring 已移到下方 [target.'cfg(not(windows))'.dependencies]（见该段注释）。

@@ -28,6 +28,7 @@
 
 pub mod acme;
 pub mod autostart;
+pub mod backup_transfer;
 pub mod ddns;
 pub mod dns_account;
 pub mod firewall;

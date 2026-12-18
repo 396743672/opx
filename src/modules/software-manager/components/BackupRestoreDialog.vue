@@ -33,6 +33,9 @@
           <button class="tab" :class="{ active: tab === 'reset' }" @click="switchTab('reset')">
             {{ $t('resetInstance') }}
           </button>
+          <button class="tab" :class="{ active: tab === 'history' }" @click="switchTab('history')">
+            {{ $t('transferHistory') }}
+          </button>
         </div>
 
         <!-- Tab A：快照列表 -->
@@ -96,13 +99,16 @@
                 <button class="btn btn-sm danger" :disabled="deleting" @click="onDelete(s)">
                   {{ $t('deleteSnapshot') }}
                 </button>
+                <button v-if="isDesktop" class="btn btn-sm" @click="openUpload(s)">
+                  <Icon icon="mdi:cloud-upload-outline" /> {{ $t('uploadTo') }}
+                </button>
               </div>
             </div>
           </div>
         </div>
 
         <!-- Tab B：一键重置 -->
-        <div v-else class="tab-pane">
+        <div v-else-if="tab === 'reset'" class="tab-pane">
           <div class="reset-warn">
             <Icon icon="mdi:alert-outline" />
             <span>{{ $t('resetDanger') }}</span>
@@ -126,8 +132,21 @@
             </button>
           </div>
         </div>
+
+        <!-- Tab C：传输进度与历史（作用域＝当前选中实例） -->
+        <div v-else class="tab-pane">
+          <TransferHistoryTab :installed-id="selectedId" />
+        </div>
       </div>
     </div>
+
+    <UploadTargetDialog
+      v-if="uploadTarget"
+      :snapshot="uploadTarget"
+      :installed-id="selectedId"
+      @close="uploadTarget = null"
+      @queued="onQueued"
+    />
   </Teleport>
 </template>
 
@@ -140,6 +159,9 @@ import { useLifecycleStore } from '../stores/lifecycle'
 import { confirmAsync } from '@/composables/useConfirm'
 import { toast } from '@/composables/useToast'
 import { formatBytes } from '@/utils/format'
+import { isDesktop } from '@/utils/transport'
+import TransferHistoryTab from './TransferHistoryTab.vue'
+import UploadTargetDialog from './UploadTargetDialog.vue'
 import { SoftwareStatus, type BackupMode, type InstalledSoftware, type SnapshotMeta } from '@/models/software'
 
 const { t } = useI18n()
@@ -149,11 +171,12 @@ const lifecycleStore = useLifecycleStore()
 const props = defineProps<{
   software: InstalledSoftware
   instances?: InstalledSoftware[]
-  initialTab?: 'snapshots' | 'reset'
+  initialTab?: 'snapshots' | 'reset' | 'history'
 }>()
 defineEmits<{ close: [] }>()
 
-const tab = ref<'snapshots' | 'reset'>(props.initialTab ?? 'snapshots')
+const tab = ref<'snapshots' | 'reset' | 'history'>(props.initialTab ?? 'snapshots')
+const uploadTarget = ref<SnapshotMeta | null>(null)
 const selectedId = ref(props.software.id)
 
 const instanceList = computed<InstalledSoftware[]>(() => {
@@ -243,10 +266,17 @@ async function onScheduleChange() {
   }
 }
 
-function switchTab(next: 'snapshots' | 'reset') {
+function switchTab(next: 'snapshots' | 'reset' | 'history') {
   if (next === tab.value) return
   tab.value = next
   if (next === 'snapshots') loadSnapshots()
+}
+
+function openUpload(s: SnapshotMeta) {
+  uploadTarget.value = s
+}
+function onQueued() {
+  tab.value = 'history'
 }
 
 async function onCreate() {

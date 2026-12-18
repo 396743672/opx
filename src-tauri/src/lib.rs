@@ -221,6 +221,21 @@ pub fn run() {
             commands::lock_screen::verify_lock_password,
             commands::lock_screen::has_lock_password,
             commands::lock_screen::clear_lock_password,
+            commands::backup_transfer::list_backup_destinations,
+            commands::backup_transfer::save_backup_destination,
+            commands::backup_transfer::delete_backup_destination,
+            commands::backup_transfer::test_backup_destination,
+            commands::backup_transfer::set_destination_credential,
+            commands::backup_transfer::get_destination_credential_status,
+            commands::backup_transfer::upload_snapshot,
+            commands::backup_transfer::list_transfer_jobs,
+            commands::backup_transfer::get_transfer_job,
+            commands::backup_transfer::retry_transfer_job,
+            commands::backup_transfer::cancel_transfer_job,
+            commands::backup_transfer::list_transfer_history,
+            commands::backup_transfer::set_auto_upload,
+            commands::backup_transfer::get_transfer_policy,
+            commands::backup_transfer::set_transfer_policy,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -390,6 +405,17 @@ fn setup_app(app: &mut tauri::App, headless: bool) -> Result<(), Box<dyn std::er
     // 定时备份调度（复用协调器拿到的 software Arc clone）
     let bs_manager = sw_mgr_arc.clone();
     let bs_sink = ctx_sink.clone();
+
+    // 备份远程传输服务（Phase 1）：构造 Arc 并 manage，供命令层 State 与 scheduler hook 共享。
+    // 配置/state 损坏时内部大声记录并重建为空，不阻断启动（命令层仍严格校验新输入）。
+    let transfer = std::sync::Arc::new(
+        opx_core::services::backup_transfer::TransferService::new(
+            ctx_sink.clone(),
+            sw_mgr_arc.clone(),
+        ),
+    );
+    app.manage(transfer.clone());
+    let bs_transfer = transfer.clone();
     let stack_mgr_arc = app
         .state::<std::sync::Arc<crate::services::stack_manager::StackManager>>()
         .inner()
@@ -473,7 +499,7 @@ fn setup_app(app: &mut tauri::App, headless: bool) -> Result<(), Box<dyn std::er
     // 定时备份调度：后台循环按配置间隔自动对实例做Hot 快照
     tauri::async_runtime::spawn(async move {
         crate::services::software_manager::backup_scheduler::run_scheduler(
-            bs_manager, website_mgr, bs_sink,
+            bs_manager, website_mgr, bs_sink, bs_transfer,
         )
         .await;
     });

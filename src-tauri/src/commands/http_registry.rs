@@ -46,7 +46,7 @@ use opx_http::AppContext;
 // ApiError 自 opx-http 顶层 re-export（桌面专属命令的 409 信封用）
 use opx_http::ApiError;
 
-use crate::commands::{audit, config, db_access, dns_account, firewall, lock_screen, node_app, software, springboot, stack, system, website};
+use crate::commands::{audit, backup_transfer, config, db_access, dns_account, firewall, lock_screen, node_app, software, springboot, stack, system, website};
 use crate::services::dns_account::DnsAccountManager;
 use crate::services::node_app_manager::NodeAppManager;
 use crate::services::software_manager::SoftwareManager;
@@ -1205,6 +1205,138 @@ pub fn build_registry<R: tauri::Runtime>(handle: &tauri::AppHandle<R>) -> Regist
     });
     reg.register("get_web_access_urls", |_ctx, _args| {
         Box::pin(async move { ok(config::get_web_access_urls()) })
+    });
+
+    // ===== backup_transfer（Phase 1，§7 命令契约）=====
+    // Web 通道可挂载：目的地管理（读/写）、job 查询/控制、历史、策略、连通性测试、
+    // 手动上传入队。凭证写入/状态属桌面独占（OS 凭据库/本地加密），按现状返回 409。
+    let h = handle.clone();
+    reg.register("list_backup_destinations", move |_ctx, _args| {
+        let h = h.clone();
+        Box::pin(async move {
+            let svc = h.state::<Arc<opx_core::services::backup_transfer::TransferService>>();
+            ok(backup_transfer::list_backup_destinations(svc).await)
+        })
+    });
+    let h = handle.clone();
+    reg.register("save_backup_destination", move |_ctx, args| {
+        let h = h.clone();
+        Box::pin(async move {
+            let dest: opx_core::services::backup_transfer::model::Destination = arg(&args, "dest")?;
+            let svc = h.state::<Arc<opx_core::services::backup_transfer::TransferService>>();
+            ok(backup_transfer::save_backup_destination(dest, svc).await)
+        })
+    });
+    let h = handle.clone();
+    reg.register("delete_backup_destination", move |_ctx, args| {
+        let h = h.clone();
+        Box::pin(async move {
+            let id: String = arg(&args, "id")?;
+            let svc = h.state::<Arc<opx_core::services::backup_transfer::TransferService>>();
+            ok(backup_transfer::delete_backup_destination(id, svc).await)
+        })
+    });
+    let h = handle.clone();
+    reg.register("test_backup_destination", move |_ctx, args| {
+        let h = h.clone();
+        Box::pin(async move {
+            let id: String = arg(&args, "id")?;
+            let svc = h.state::<Arc<opx_core::services::backup_transfer::TransferService>>();
+            ok(backup_transfer::test_backup_destination(id, svc).await)
+        })
+    });
+    let h = handle.clone();
+    reg.register("upload_snapshot", move |_ctx, args| {
+        let h = h.clone();
+        Box::pin(async move {
+            let installed_id: String = arg(&args, "installed_id")?;
+            let snapshot_id: String = arg(&args, "snapshot_id")?;
+            let dest_ids: Vec<String> = arg(&args, "dest_ids")?;
+            let svc = h.state::<Arc<opx_core::services::backup_transfer::TransferService>>();
+            ok(backup_transfer::upload_snapshot(installed_id, snapshot_id, dest_ids, svc).await)
+        })
+    });
+    let h = handle.clone();
+    reg.register("list_transfer_jobs", move |_ctx, args| {
+        let h = h.clone();
+        Box::pin(async move {
+            let installed_id: Option<String> = arg(&args, "installed_id")?;
+            let svc = h.state::<Arc<opx_core::services::backup_transfer::TransferService>>();
+            ok(backup_transfer::list_transfer_jobs(installed_id, svc).await)
+        })
+    });
+    let h = handle.clone();
+    reg.register("get_transfer_job", move |_ctx, args| {
+        let h = h.clone();
+        Box::pin(async move {
+            let job_id: String = arg(&args, "job_id")?;
+            let svc = h.state::<Arc<opx_core::services::backup_transfer::TransferService>>();
+            ok(backup_transfer::get_transfer_job(job_id, svc).await)
+        })
+    });
+    let h = handle.clone();
+    reg.register("retry_transfer_job", move |_ctx, args| {
+        let h = h.clone();
+        Box::pin(async move {
+            let job_id: String = arg(&args, "job_id")?;
+            let svc = h.state::<Arc<opx_core::services::backup_transfer::TransferService>>();
+            ok(backup_transfer::retry_transfer_job(job_id, svc).await)
+        })
+    });
+    let h = handle.clone();
+    reg.register("cancel_transfer_job", move |_ctx, args| {
+        let h = h.clone();
+        Box::pin(async move {
+            let job_id: String = arg(&args, "job_id")?;
+            let svc = h.state::<Arc<opx_core::services::backup_transfer::TransferService>>();
+            ok(backup_transfer::cancel_transfer_job(job_id, svc).await)
+        })
+    });
+    let h = handle.clone();
+    reg.register("list_transfer_history", move |_ctx, args| {
+        let h = h.clone();
+        Box::pin(async move {
+            let installed_id: String = arg(&args, "installed_id")?;
+            let page: usize = arg(&args, "page")?;
+            let limit: usize = arg(&args, "limit")?;
+            let svc = h.state::<Arc<opx_core::services::backup_transfer::TransferService>>();
+            ok(backup_transfer::list_transfer_history(installed_id, page, limit, svc).await)
+        })
+    });
+    let h = handle.clone();
+    reg.register("set_auto_upload", move |_ctx, args| {
+        let h = h.clone();
+        Box::pin(async move {
+            let installed_id: String = arg(&args, "installed_id")?;
+            let dest_ids: Vec<String> = arg(&args, "dest_ids")?;
+            let enabled: bool = arg(&args, "enabled")?;
+            let svc = h.state::<Arc<opx_core::services::backup_transfer::TransferService>>();
+            ok(backup_transfer::set_auto_upload(installed_id, dest_ids, enabled, svc).await)
+        })
+    });
+    let h = handle.clone();
+    reg.register("get_transfer_policy", move |_ctx, _args| {
+        let h = h.clone();
+        Box::pin(async move {
+            let svc = h.state::<Arc<opx_core::services::backup_transfer::TransferService>>();
+            ok(backup_transfer::get_transfer_policy(svc).await)
+        })
+    });
+    let h = handle.clone();
+    reg.register("set_transfer_policy", move |_ctx, args| {
+        let h = h.clone();
+        Box::pin(async move {
+            let policy: opx_core::services::backup_transfer::model::TransferPolicy = arg(&args, "policy")?;
+            let svc = h.state::<Arc<opx_core::services::backup_transfer::TransferService>>();
+            ok(backup_transfer::set_transfer_policy(policy, svc).await)
+        })
+    });
+    // 凭证写入/状态：桌面独占（OS 凭据库 / 本地加密），Web 无宿主能力 → 409
+    reg.register("set_destination_credential", |_ctx, _args| {
+        Box::pin(async move { Err(ApiError::desktop_only("set_destination_credential")) })
+    });
+    reg.register("get_destination_credential_status", |_ctx, _args| {
+        Box::pin(async move { Err(ApiError::desktop_only("get_destination_credential_status")) })
     });
 
     reg

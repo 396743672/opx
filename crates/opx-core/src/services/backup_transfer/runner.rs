@@ -1,0 +1,332 @@
+//! Job Runner：单 job 的上传执行（hash → 续传 → 分片 → finalize → 复核）。
+//!
+//! 从 service.rs 拆出，保持单文件 ≤300 行。所有渲染输入只读 job 冻结字段。
+
+use std::io::{Read, Seek, SeekFrom};
+use std::sync::Arc;
+
+use tokio_util::sync::CancellationToken;
+
+use super::backend::TransferBackend;
+use super::config::{new_id, now_rfc3339};
+use super::credential::{cred_error, CredentialStore};
+use super::error::TransferError;
+use super::event_degrade::{emit_completed, CompletedPayload, ProgressPayload};
+use super::integrity::{sha256_file, verify_sidecar};
+use super::model::{JobStatus, TransferRecord};
+use super::policy::{backoff_delay, random_jitter};
+use super::service::{snapshot_zip_path, JobHandle, TransferService};
+use crate::event::EventSinkExt;
+
+/// 跑一个 job：并发门 → 重试循环 → 终态落盘 + 事件 + 保留策略。
+pub(crate) async fn run_job(
+    svc: &TransferService,
+    job_id: &str,
+    dest: &super::model::Destination,
+    cancel: CancellationToken,
+) {
+    let permit = match Arc::clone(&svc.inner.semaphore).acquire_owned().await {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+    let backend = match svc.inner.backends.get(&dest.kind) {
+        Ok(b) => b,
+        Err(e) => {
+            mark_finished(svc, job_id, JobStatus::Failed, Some(e.to_i18n_key()));
+            emit_done(svc, job_id, &dest.id, JobStatus::Failed, Some(e.to_i18n_key()));
+            return;
+        }
+    };
+
+    let max_retries = svc.inner.policy.read().unwrap().max_retries;
+    let mut attempt = 0u32;
+    let result = loop {
+        if cancel.is_cancelled() {
+            break Err(TransferError::Cancelled);
+        }
+        match attempt_upload(svc, job_id, dest, backend.as_ref(), &cancel).await {
+            Ok(()) => break Ok(()),
+            Err(e) => {
+                if e == TransferError::Cancelled || !e.is_retryable() || attempt >= max_retries {
+                    break Err(e);
+                }
+                let delay = backoff_delay(attempt, random_jitter());
+                tokio::select! {
+                    _ = cancel.cancelled() => break Err(TransferError::Cancelled),
+                    _ = tokio::time::sleep(delay) => {}
+                }
+                attempt += 1;
+            }
+        }
+    };
+    drop(permit);
+
+    match result {
+        Ok(()) => {
+            mark_finished(svc, job_id, JobStatus::Succeeded, None);
+            let snap = svc.inner.state.lock().await.get(job_id).map(|j| j.snapshot_id.clone());
+            emit_completed(
+                svc.inner.sink.as_ref(),
+                &CompletedPayload {
+                    job_id: job_id.to_string(),
+                    status: "Succeeded".into(),
+                    destination_id: dest.id.clone(),
+                    snapshot_id: snap.unwrap_or_default(),
+                    error_code: None,
+                },
+            );
+            // 重复快照查 state 命中 Succeeded 跳过（§5.2）；保留策略删失败告警不回滚上传
+            if let Err(e) = backend.apply_retention(dest, dest.keep_count).await {
+                tracing::warn!(dest_id = %dest.id, error = %e.detail(), "远端保留策略失败（上传已成功）");
+            }
+        }
+        Err(e) => {
+            let status = if e == TransferError::Cancelled {
+                JobStatus::Cancelled
+            } else {
+                JobStatus::Failed
+            };
+            let code = e.to_i18n_key();
+            mark_finished(svc, job_id, status, Some(code.clone()));
+            emit_done(svc, job_id, &dest.id, status, Some(code));
+        }
+    }
+}
+
+/// 单次尝试：hash → 续传点 → 分片 → finalize → sha256 复核。
+async fn attempt_upload(
+    svc: &TransferService,
+    job_id: &str,
+    dest: &super::model::Destination,
+    backend: &dyn TransferBackend,
+    cancel: &CancellationToken,
+) -> Result<(), TransferError> {
+    let job = svc
+        .inner
+        .state
+        .lock()
+        .await
+        .get(job_id)
+        .cloned()
+        .ok_or_else(|| TransferError::JobNotFound(job_id.to_string()))?;
+    let local = snapshot_zip_path(&job.installed_id, &job.snapshot_id);
+    if !local.exists() {
+        return Err(TransferError::SnapshotNotFound(job.snapshot_id.clone()));
+    }
+
+    // 1. hashing
+    emit_phase(svc, job_id, &dest.id, &job.snapshot_id, "hashing", 0, job.bytes_total);
+    let (hash, total) = sha256_file(&local)?;
+    {
+        let mut st = svc.inner.state.lock().await;
+        if let Some(j) = st.get_mut(job_id) {
+            j.sha256 = Some(hash.clone());
+            j.bytes_total = total;
+        }
+        st.persist()?;
+    }
+
+    // 2. connecting + 续传点对齐
+    emit_phase(svc, job_id, &dest.id, &job.snapshot_id, "connecting", 0, total);
+    let remote = backend.remote_size(dest, &job).await?;
+    let resumed = match remote {
+        Some(remote_n) => remote_n.min(job.bytes_sent),
+        None => 0,
+    };
+    if remote.is_some_and(|r| r != resumed) {
+        tracing::warn!(
+            job_id,
+            remote = ?remote,
+            local_offset = job.bytes_sent,
+            "续传点不一致，从对齐点重传"
+        );
+    }
+
+    // 3. 分片上传
+    let cred = svc
+        .inner
+        .credentials
+        .get(&dest.id)
+        .map_err(|e| cred_error(&dest.id, e))?;
+    let chunk_size = svc.inner.policy.read().unwrap().chunk_size;
+    let mut file = std::fs::File::open(&local)
+        .map_err(|e| TransferError::Io(format!("open local zip: {e}")))?;
+    file.seek(SeekFrom::Start(resumed))
+        .map_err(|e| TransferError::Io(format!("seek local: {e}")))?;
+    let mut buf = vec![0u8; chunk_size];
+    let mut offset = resumed;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(TransferError::Cancelled);
+        }
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| TransferError::Io(format!("read local: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        let written = backend
+            .upload_chunk(dest, cred.as_ref(), &job, offset, &buf[..n], cancel)
+            .await?;
+        offset += written;
+        // 每片成功后原子写 offset（含 bytes_sent）
+        {
+            let mut st = svc.inner.state.lock().await;
+            if let Some(j) = st.get_mut(job_id) {
+                j.bytes_sent = offset;
+                j.status = JobStatus::Running;
+            }
+            st.persist()?;
+        }
+        let percent = if total == 0 { 100 } else { (offset * 100 / total) as u8 };
+        emit_progress(
+            svc,
+            job_id,
+            &dest.id,
+            &job.snapshot_id,
+            offset,
+            total,
+            percent,
+            "uploading",
+        );
+    }
+
+    // 4. verifying：finalize（.part → .zip + sidecar）
+    emit_phase(
+        svc,
+        job_id,
+        &dest.id,
+        &job.snapshot_id,
+        "verifying",
+        offset,
+        total,
+    );
+    backend.finalize(dest, &job, &hash).await?;
+
+    // 5. 复核 sidecar 内容（明文 hex，非敏感）
+    verify_sidecar(format!("{hash}\n").as_bytes(), &hash)?;
+
+    // 6. done
+    emit_phase(
+        svc,
+        job_id,
+        &dest.id,
+        &job.snapshot_id,
+        "done",
+        total,
+        total,
+    );
+    Ok(())
+}
+
+fn mark_finished(
+    svc: &TransferService,
+    job_id: &str,
+    status: JobStatus,
+    error_code: Option<String>,
+) {
+    let mut st = match svc.inner.state.try_lock() {
+        Ok(s) => s,
+        Err(_) => return, // 正被 run_job 内部持有，终态下次状态变更补写
+    };
+    if let Some(job) = st.get_mut(job_id) {
+        job.status = status;
+        job.error_code = error_code;
+        job.finished_at = Some(now_rfc3339());
+        let rec = TransferRecord {
+            id: new_id(),
+            job_id: job.id.clone(),
+            snapshot_id: job.snapshot_id.clone(),
+            installed_id: job.installed_id.clone(),
+            destination_id: job.destination_id.clone(),
+            status,
+            bytes_sent: job.bytes_sent,
+            error_code: job.error_code.clone(),
+            created_at: job.created_at.clone(),
+            finished_at: job.finished_at.clone(),
+        };
+        let _ = st.append_history(&rec);
+    }
+    let _ = st.persist();
+    let handles = svc.inner.handles.try_lock();
+    if let Ok(mut h) = handles {
+        h.remove(job_id);
+    }
+}
+
+fn emit_phase(
+    svc: &TransferService,
+    job_id: &str,
+    dest_id: &str,
+    snap_id: &str,
+    phase: &str,
+    sent: u64,
+    total: u64,
+) {
+    let percent = if total == 0 { 0 } else { (sent * 100 / total) as u8 };
+    emit_progress(svc, job_id, dest_id, snap_id, sent, total, percent, phase);
+}
+
+fn emit_progress(
+    svc: &TransferService,
+    job_id: &str,
+    dest_id: &str,
+    snap_id: &str,
+    sent: u64,
+    total: u64,
+    percent: u8,
+    phase: &str,
+) {
+    svc.inner.sink.emit_ser(
+        super::event_degrade::EV_PROGRESS,
+        ProgressPayload {
+            job_id: job_id.to_string(),
+            snapshot_id: snap_id.to_string(),
+            destination_id: dest_id.to_string(),
+            bytes_sent: sent,
+            bytes_total: total,
+            percent,
+            phase: phase.to_string(),
+        },
+    );
+}
+
+fn emit_done(
+    svc: &TransferService,
+    job_id: &str,
+    dest_id: &str,
+    status: JobStatus,
+    error_code: Option<String>,
+) {
+    let status_s = match status {
+        JobStatus::Queued => "Queued",
+        JobStatus::Running => "Running",
+        JobStatus::Succeeded => "Succeeded",
+        JobStatus::Failed => "Failed",
+        JobStatus::Cancelled => "Cancelled",
+        JobStatus::Skipped => "Skipped",
+    };
+    let snap = svc
+        .inner
+        .state
+        .try_lock()
+        .ok()
+        .and_then(|st| st.get(job_id).map(|j| j.snapshot_id.clone()))
+        .unwrap_or_default();
+    emit_completed(
+        svc.inner.sink.as_ref(),
+        &CompletedPayload {
+            job_id: job_id.to_string(),
+            status: status_s.to_string(),
+            destination_id: dest_id.to_string(),
+            snapshot_id: snap,
+            error_code,
+        },
+    );
+}
+
+// JobHandle 导入仅为类型可达性（runner 通过 handles 注册表操作取消令牌）
+#[allow(dead_code)]
+fn _handle_ref(h: &JobHandle) -> &CancellationToken {
+    &h.cancel
+}

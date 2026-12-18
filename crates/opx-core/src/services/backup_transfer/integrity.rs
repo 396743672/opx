@@ -1,0 +1,95 @@
+//! 完整性校验：流式 sha256（不整文件入内存）+ `.sha256` sidecar。
+//!
+//! 强制校验，不可关。不匹配 → `IntegrityMismatch`，不删本地、不自动重试。
+
+use std::io::Read;
+use std::path::Path;
+
+use sha2::{Digest, Sha256};
+
+use super::error::TransferError;
+
+/// 流式计算文件 sha256（hex 小写），返回 (摘要, 字节数)。
+pub fn sha256_file(path: &Path) -> Result<(String, u64), TransferError> {
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| TransferError::Io(format!("open for hashing: {e}")))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| TransferError::Io(format!("read for hashing: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((hex(&hasher.finalize()), total))
+}
+
+/// 从字节流计算 sha256（远端下载流回读校验用）。
+pub fn sha256_reader<R: Read>(mut reader: R) -> Result<String, TransferError> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| TransferError::Io(format!("read stream: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex(&hasher.finalize()))
+}
+
+/// 校验 sidecar 内容（明文 hex，非敏感）。期望值来自本地计算。
+pub fn verify_sidecar(sidecar_bytes: &[u8], expected_hex: &str) -> Result<(), TransferError> {
+    let got = String::from_utf8_lossy(sidecar_bytes);
+    let got = got.trim();
+    if !got.eq_ignore_ascii_case(expected_hex) {
+        return Err(TransferError::Io("sidecar checksum differs".into()));
+    }
+    Ok(())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn known_sha256() {
+        // echo -n "abc" | sha256sum
+        let got = sha256_reader(Cursor::new(b"abc")).unwrap();
+        assert_eq!(
+            got,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn sha256_file_and_tamper() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("x.bin");
+        std::fs::write(&p, b"hello world").unwrap();
+        let (h, n) = sha256_file(&p).unwrap();
+        assert_eq!(n, 11);
+        assert_eq!(h.len(), 64);
+        assert!(verify_sidecar(format!("{h}\n").as_bytes(), &h).is_ok());
+        std::fs::write(&p, b"hello worlD").unwrap();
+        let (h2, _) = sha256_file(&p).unwrap();
+        assert_ne!(h, h2);
+        assert!(verify_sidecar(h2.as_bytes(), &h).is_err());
+    }
+}

@@ -1,5 +1,6 @@
 pub mod app;
 pub mod audit;
+pub mod backup_transfer;
 pub mod config;
 pub mod db_access;
 pub mod dns_account;

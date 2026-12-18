@@ -83,10 +83,14 @@ fn should_backup(installed_id: &str, minutes: u64) -> anyhow::Result<bool> {
 }
 
 /// 后台调度主循环：每 `CHECK_INTERVAL_SECS` 检查一次所有已启用实例
+///
+/// `transfer`：备份成功后自动上传钩子（§5.2）；四参一次到位，避免未来再改签名。
+/// 全局 flag / destination.auto_upload 的三级开关在 `enqueue_after_snapshot` 内判定。
 pub async fn run_scheduler(
     manager: std::sync::Arc<SoftwareManager>,
     websites: std::sync::Arc<crate::services::website_manager::WebsiteManager>,
     sink: std::sync::Arc<dyn crate::event::EventSink>,
+    transfer: std::sync::Arc<crate::services::backup_transfer::TransferService>,
 ) {
     const CHECK_INTERVAL_SECS: u64 = 60;
     let mut tick = tokio::time::interval(Duration::from_secs(CHECK_INTERVAL_SECS));
@@ -122,6 +126,17 @@ pub async fn run_scheduler(
             match backup::create_snapshot(&manager, &websites, &sink, &sw.id, BackupMode::Hot, None, None, max_keep) {
                 Ok(meta) => {
                     tracing::info!(installed_id = %sw.id, snapshot = %meta.id, "定时备份完成");
+                    // 自动上传 hook（§5.2）：三级开关与幂等去重在 enqueue_after_snapshot 内部判定。
+                    // 失败不影响备份主流程，仅记日志（远端不可达有独立告警/事件）。
+                    match transfer.enqueue_after_snapshot(&meta, &sw.id).await {
+                        Ok(jobs) if !jobs.is_empty() => {
+                            tracing::info!(installed_id = %sw.id, count = jobs.len(), "自动上传已入队");
+                        }
+                        Ok(_) => {} // 关闭/无目标/幂等跳过
+                        Err(e) => {
+                            tracing::warn!(installed_id = %sw.id, error = %e.detail(), "自动上传入队失败");
+                        }
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(installed_id = %sw.id, err = %e, "定时备份失败");
