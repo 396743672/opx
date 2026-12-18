@@ -171,3 +171,35 @@ test('global styles disable text selection but keep log/code/inputs selectable',
     assert.ok(src.includes(sel), `selection exemption for ${sel} missing`)
   }
 })
+
+test('boot splash shows only the loading label and a progress bar', () => {
+  const src = read('../src/App.vue')
+  assert.ok(src.includes("$t('bootLoading')"), 'splash must use the boot loading label')
+  assert.ok(src.includes('class="boot-progress"'), 'splash must render a progress bar')
+  assert.match(src, /@keyframes boot-progress/, 'progress bar must be animated')
+  assert.equal(/bootLoadingMonitor/.test(src), false, 'splash must not name monitor data')
+  for (const path of ['../src/locales/zh-CN.ts', '../src/locales/en-US.ts']) {
+    assert.match(read(path), /bootLoading:/, `${path} missing bootLoading`)
+    assert.equal(/bootLoadingMonitor:/.test(read(path)), false, `${path} keeps an unused boot label`)
+  }
+})
+
+test('App starts system sampling while the OPX splash is visible and waits for the first sample', () => {
+  const src = code(read('../src/App.vue'))
+  const mounted = src.slice(src.indexOf('onMounted(async () => {'), src.indexOf('onUnmounted(() => {'))
+  const start = mounted.indexOf('systemStore.startPolling()')
+  const first = mounted.indexOf('systemStore.fetchAll()')
+  const settings = mounted.indexOf('await settingsStore.loadSettings()')
+  assert.ok(first >= 0, 'first sample must be started in onMounted')
+  assert.ok(start >= 0, 'system polling must be started in onMounted')
+  assert.ok(settings >= 0, 'settings load must remain in onMounted')
+  assert.ok(
+    first < settings && start < settings,
+    'system sampling must begin before awaiting settings so the cold sample overlaps the splash',
+  )
+  const afterSettings = mounted.slice(settings)
+  const wait = afterSettings.search(/Promise\.race\(\[\s*firstSample/)
+  const boot = afterSettings.indexOf('booting.value = false')
+  assert.ok(wait >= 0, 'splash must wait for the first sample (with a timeout)')
+  assert.ok(wait < boot, 'splash must hide only after the first sample or timeout')
+})

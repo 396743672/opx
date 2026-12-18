@@ -902,6 +902,7 @@ export default {
 
   // loading
   loading: 'Loading…',
+  bootLoading: 'Loading…',
 
   // ===== Task 21: Software management i18n补全 =====
 

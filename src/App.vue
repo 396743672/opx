@@ -8,9 +8,9 @@
       <Icon icon="mdi:monitor" class="text-3xl" />
     </div>
     <div class="text-lg font-semibold tracking-tight mb-1">OPX</div>
-    <div class="flex items-center gap-3">
-      <span class="inline-block w-1.5 h-1.5 rounded-full bg-primary/40 animate-pulse"></span>
-      <span class="text-sm text-muted-foreground/60">{{ $t('loading') }}</span>
+    <div class="text-sm text-muted-foreground/60 mb-3">{{ $t('bootLoading') }}</div>
+    <div class="boot-progress" role="progressbar" :aria-label="$t('bootLoading')">
+      <span class="boot-progress-bar" />
     </div>
   </div>
   <MainLayout v-show="!booting" />
@@ -130,6 +130,16 @@ async function onChoose(choice: 'tray' | 'exit', remember: boolean) {
 }
 
 onMounted(async () => {
+  // 冷首采样（本机实测 WMI/PDH/DXGI 约 2.6s）与设置加载并行：
+  // 此时 OPX 启动遮罩仍在主界面之上，用户先看到 OPX，数据同时在后台拉取。
+  // 最短展示 900ms：冷采样快时也能看清「正在加载监控数据」与进度条，不会一闪而过
+  const splashMin = new Promise<void>((resolve) => window.setTimeout(resolve, 900))
+  let firstSample: Promise<void> | null = null
+  if (!needToken.value) {
+    firstSample = systemStore.fetchAll()
+    systemStore.startPolling()
+  }
+
   // 软件状态事件全局监听：不依赖具体页面挂载，避免切页期间事件丢失（状态刷新与错误弹窗）
   await lifecycleStore.initListener()
 
@@ -151,14 +161,21 @@ onMounted(async () => {
     }
   })
 
-  // 超时兜底：3s 后强制解除，避免设置加载异常导致永久白屏（正常路径已不依赖它）
+  // 超时兜底：设置加载异常时强制解除，避免永久白屏（正常路径由下面的首帧数据等待控制）
   const bootTimeout = window.setTimeout(() => {
     booting.value = false
-  }, 3000)
+  }, 6000)
 
   await settingsStore.loadSettings()
-  // 骨架首屏：设置就绪即解除遮罩，不等 ~2.6s 的冷首采样；DashboardPage 自带骨架承接首屏，
-  // systemInfo 到达后自动填充。图表时钟通过 appBooting 同步暂停/恢复，遮罩期不空转。
+  // 遮罩等首帧系统数据（最多再等 3s）：用户看到 OPX 的同时数据已在后台加载，
+  // 撤掉遮罩时首页直接显示实数，而不是长时间停在空骨架。
+  if (firstSample) {
+    await Promise.race([
+      firstSample,
+      new Promise<void>((resolve) => window.setTimeout(resolve, 3000)),
+    ])
+  }
+  await splashMin
   booting.value = false
   // 首启引导（安装引导设计 §5）：新装（first_run_done=false）强制进入 /setup；
   // 存量安装该字段为 null（升级豁免）。watch 持续兜底，防止引导前手动改路由绕过。
@@ -173,9 +190,6 @@ onMounted(async () => {
       }
     },
   )
-  // 启动系统数据轮询（首屏已在设置加载完成后解除遮罩，此处仅开始采样）
-  systemStore.startPolling()
-
   unlistenClose = await listen('close-requested', () => {
     onCloseRequested()
   })
@@ -255,3 +269,29 @@ onUnmounted(() => {
   if (exitTimer) clearTimeout(exitTimer)
 })
 </script>
+
+<style scoped>
+/* 启动遮罩：冷采样期间显示不确定进度条，数据到达后随遮罩一起消失 */
+.boot-progress {
+  width: 176px;
+  height: 6px;
+  border-radius: 999px;
+  background: color-mix(in oklch, var(--color-muted) 70%, var(--color-border));
+  overflow: hidden;
+}
+.boot-progress-bar {
+  display: block;
+  width: 40%;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--color-primary);
+  animation: boot-progress 1.1s ease-in-out infinite;
+}
+@keyframes boot-progress {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(350%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .boot-progress-bar { width: 100%; animation: none; opacity: 0.6; }
+}
+</style>

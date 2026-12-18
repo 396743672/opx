@@ -897,6 +897,7 @@ export default {
 
   // 加载
   loading: '正在加载…',
+  bootLoading: '加载中',
 
   // ===== 任务 21：软件管理模块 i18n 补全 =====
 
