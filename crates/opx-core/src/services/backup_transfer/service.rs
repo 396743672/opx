@@ -24,7 +24,8 @@ use super::credential::{cred_error, CredentialStore, ResolvingCredentialStore};
 use super::error::TransferError;
 use super::model::{
     BaiduAuthPoll, BaiduDeviceCode, BackendKind, CredentialStatus, Destination, DestinationsConfig,
-    JobStatus, Page, PathRenderContext, Secret, TransferJob, TransferPolicy, TransferRecord,
+    JobStatus, PackageKind, Page, PathRenderContext, Secret, TransferJob, TransferPolicy,
+    TransferRecord,
 };
 use super::path_template::render_remote_path;
 use super::state::TransferState;
@@ -34,6 +35,13 @@ pub fn snapshot_zip_path(installed_id: &str, snapshot_id: &str) -> PathBuf {
     paths::data_dir()
         .join("backups")
         .join(installed_id)
+        .join(format!("{snapshot_id}.zip"))
+}
+
+/// 整机基线 zip 路径 `data/fullmachine/<id>.zip`（§5.1，与实例快照隔离）。
+pub fn fullmachine_zip_path(snapshot_id: &str) -> PathBuf {
+    paths::data_dir()
+        .join("fullmachine")
         .join(format!("{snapshot_id}.zip"))
 }
 
@@ -487,6 +495,7 @@ impl TransferService {
             snapshot_created_at: meta.created_at.clone(),
             remote_path: Some(remote),
             status: JobStatus::Queued,
+            package_kind: PackageKind::Instance,
             bytes_total: meta.size_bytes,
             bytes_sent: 0,
             sha256: None,
@@ -583,6 +592,7 @@ impl TransferService {
             snapshot_created_at: old.snapshot_created_at.clone(),
             remote_path: old.remote_path.clone(),
             status: JobStatus::Queued,
+            package_kind: old.package_kind, // 整机 job 重试保持类型
             bytes_total: old.bytes_total,
             bytes_sent: old.bytes_sent, // 保留断点
             sha256: old.sha256.clone(),
@@ -664,6 +674,7 @@ pub(crate) fn failed_job(
         snapshot_created_at: meta.created_at.clone(),
         remote_path: None,
         status: JobStatus::Failed,
+        package_kind: PackageKind::Instance,
         bytes_total: meta.size_bytes,
         bytes_sent: 0,
         sha256: None,

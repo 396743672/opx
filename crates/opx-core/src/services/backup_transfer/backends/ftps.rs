@@ -535,6 +535,7 @@ mod tests {
                 filename: "20261218_120000.zip".into(),
             }),
             status: crate::services::backup_transfer::model::JobStatus::Queued,
+            package_kind: Default::default(),
             bytes_total: 0,
             bytes_sent: 0,
             sha256: None,

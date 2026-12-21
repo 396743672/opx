@@ -241,6 +241,12 @@ pub fn run() {
             commands::backup_transfer::list_remote_backups,
             commands::backup_transfer::download_remote_backup,
             commands::backup_transfer::import_remote_manifest,
+            commands::fullmachine::create_fullmachine_snapshot,
+            commands::fullmachine::list_fullmachine_snapshots,
+            commands::fullmachine::upload_fullmachine_snapshot,
+            commands::fullmachine::download_and_restore_fullmachine,
+            commands::fullmachine::get_fullmachine_schedule,
+            commands::fullmachine::set_fullmachine_schedule,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

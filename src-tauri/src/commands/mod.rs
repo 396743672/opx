@@ -5,6 +5,7 @@ pub mod config;
 pub mod db_access;
 pub mod dns_account;
 pub mod firewall;
+pub mod fullmachine;
 pub mod http_registry;
 pub mod lock_screen;
 pub mod node_app;

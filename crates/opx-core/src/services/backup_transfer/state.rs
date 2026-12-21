@@ -244,7 +244,7 @@ mod tests {
             remote_path: Some(RemotePath {
                 template: "x".into(), dir: "nginx/i/".into(), filename: "s.zip".into(),
             }),
-            status, bytes_total: 0, bytes_sent: 0, sha256: None,
+            status, package_kind: Default::default(), bytes_total: 0, bytes_sent: 0, sha256: None,
             error_code: None, created_at: "t".into(), finished_at: None,
         }
     }

@@ -32,6 +32,7 @@ pub mod backup_transfer;
 pub mod ddns;
 pub mod dns_account;
 pub mod firewall;
+pub mod fullmachine;
 pub mod lock_screen;
 pub mod node_app_manager;
 pub mod software_manager;

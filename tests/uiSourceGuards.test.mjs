@@ -257,3 +257,93 @@ test('manual snapshot form covers every ManualSnapshotMeta field and keeps data 
   assert.ok(submit.includes('manualError.value = translate(String(e))'), '失败必须就地提示')
   assert.equal(/catch \(e\)[\s\S]*?resetManualForm\(\)/.test(submit), false, '失败不得清空表单')
 })
+
+// ---------------- 整机快照与灾难还原（01-spec §4/§7 / 02-ui-design）结构性守卫 ----------------
+
+test('fullmachine section is desktop-only and listens to the two authoritative events', () => {
+  const src = read('../src/modules/settings/components/BackupSyncTab.vue')
+  assert.match(src, /<section v-if="isDesktop" class="fullmachine-snapshot">/, '整机区必须 v-if="isDesktop"')
+  assert.ok(src.includes("listen<FullMachineProgress>('fullmachine-progress'"), '必须订阅进度事件')
+  assert.ok(src.includes("listen<FullMachineCompleted>('fullmachine-completed'"), '必须订阅完成事件')
+  assert.equal(src.includes('fullmachine-restore-progress'), false, '废弃事件名禁止出现')
+  assert.ok(src.includes('unlistenFmProgress?.()') && src.includes('unlistenFmCompleted?.()'), 'onUnmounted 必须退订两个事件')
+})
+
+test('fullmachine commands go through the single @/utils/ipc entry', () => {
+  const api = read('../src/api/fullmachine.ts')
+  assert.match(api, /import\s*\{\s*invoke\s*\}\s*from\s*'@\/utils\/ipc'/)
+  assert.equal(/from\s*'@tauri-apps\/api\/core'/.test(api), false, '禁止绕过 ipc.ts 直接 invoke')
+  for (const cmd of [
+    'create_fullmachine_snapshot', 'list_fullmachine_snapshots', 'upload_fullmachine_snapshot',
+    'download_and_restore_fullmachine', 'get_fullmachine_schedule', 'set_fullmachine_schedule',
+  ]) assert.ok(api.includes(`'${cmd}'`), `缺少命令 ${cmd}`)
+  const model = read('../src/models/fullmachine.ts')
+  assert.ok(model.includes('kind: RefillKind'), 'RefillItem.kind 形状')
+  assert.ok(model.includes('label_i18n: string'), 'RefillItem.label_i18n 形状')
+  const completed = model.slice(model.indexOf('export interface FullMachineCompleted'), model.indexOf('export interface FullMachineSchedule'))
+  assert.equal(/needs_refill/.test(completed), false, 'completed 事件 payload 不含 needs_refill')
+})
+
+test('fullmachine progress caps unknown total at 95 and only done/completed reaches 100', () => {
+  const src = read('../src/modules/settings/components/BackupSyncTab.vue')
+  const width = src.slice(src.indexOf('const fmProgressWidth = computed'), src.indexOf('const fmProgressText = computed'))
+  assert.ok(width.includes("p.phase === 'done'"), 'phase=done 才 100')
+  assert.ok(width.includes("fmCompleted.value?.status === 'Succeeded'"), 'completed(Succeeded) 才 100')
+  assert.ok(width.includes('Math.min(95'), '总量未知必须封顶 95')
+  assert.ok(width.includes('Math.log10'), '按已处理字节对数推进')
+})
+
+test('all 8 phases use dedicated fullmachine keys without reusing legacy keys', () => {
+  const src = read('../src/modules/settings/components/BackupSyncTab.vue')
+  const map = src.slice(src.indexOf('const FM_PHASE_LABEL_KEYS'), src.indexOf('function fmPhaseLabel'))
+  for (const k of [
+    'fullmachinePhasePacking', 'fullmachinePhaseUploading', 'fullmachinePhaseListing',
+    'fullmachinePhaseDownloading', 'fullmachinePhaseVerifyingTarget', 'fullmachinePhaseExtracting',
+    'fullmachinePhaseLanding', 'fullmachinePhaseDone',
+  ]) assert.ok(map.includes(k), `缺少 phase key ${k}`)
+  for (const k of ['phaseUploading', 'backupTransferPhaseListing', 'phaseVerifying', 'phaseDone']) {
+    assert.equal(map.includes(k), false, `禁止复用旧 key ${k}`)
+  }
+})
+
+test('fullmachine section renders four states, confirms restore and takes refill data from the command result', () => {
+  const src = read('../src/modules/settings/components/BackupSyncTab.vue')
+  const section = src.slice(src.indexOf('class="fullmachine-snapshot"'), src.indexOf('class="save-bar"'))
+  assert.ok(section.includes('class="skeleton-list"'), '加载态骨架')
+  assert.ok(section.includes("$t('fullmachineNoSnapshot')"), '空态')
+  assert.ok(section.includes('class="error-state"'), '错误态就地')
+  assert.ok(section.includes('class="progress-track"'), '唯一进度条')
+  assert.ok(section.includes('class="warn-banner'), '空目录常驻说明')
+  assert.equal(/取消下载|cancelFullmachine/.test(section), false, 'MVP 不画取消按钮')
+  const restore = src.slice(src.indexOf('async function restoreFullMachine()'), src.indexOf('function fmSnapshotIdFromRemoteKey'))
+  assert.ok(restore.includes("confirmAsync(t('fullmachineRestoreHint'), { danger: true })"), '还原前二次确认')
+  assert.ok(restore.includes('await downloadAndRestoreFullMachine('), '命令返回作为横幅数据源')
+  assert.ok(restore.indexOf('showFullmachineRefill(res)') > restore.indexOf('await downloadAndRestoreFullMachine('), '先等命令返回再写横幅')
+})
+
+test('refill banner is a module singleton hosted above CategoryTabs in SettingsPage', () => {
+  const comp = read('../src/composables/fullmachineRefill.ts')
+  assert.match(comp, /const result = ref<FullMachineRestoreResult \| null>\(null\)/, '单例状态')
+  assert.ok(comp.includes('export function showFullmachineRefill('))
+  const banner = read('../src/modules/settings/components/FullmachineRefillBanner.vue')
+  assert.ok(banner.includes("from '@/composables/fullmachineRefill'"))
+  assert.ok(banner.includes("$t('fullmachineRefillBanner'"))
+  assert.ok(banner.includes('refillLabel(item)'), 'label_i18n 直译，不硬编码 group→文案')
+  assert.ok(banner.includes("kind === 'Ddns' ? 'dns' : 'monitor'"), 'settings_tab→真实 tab 映射')
+  const page = read('../src/modules/settings/pages/SettingsPage.vue')
+  assert.ok(page.indexOf('<FullmachineRefillBanner') >= 0, '宿主必须在 SettingsPage')
+  assert.ok(page.indexOf('<FullmachineRefillBanner') < page.indexOf('<CategoryTabs'), '宿主必须在 CategoryTabs 之上')
+  assert.ok(page.includes('data-settings-tab="monitor"') && page.includes('data-settings-tab="dns"'), '跳转目标 tab 需可定位')
+  assert.ok(page.includes('field?.focus()'), '跳转后焦点移到目标 tab 首个字段')
+})
+
+test('fullmachine UI uses mdi icons only, no emoji and no hardcoded copy', () => {
+  const emoji = /[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u
+  for (const f of ['../src/modules/settings/components/BackupSyncTab.vue', '../src/modules/settings/components/FullmachineRefillBanner.vue']) {
+    assert.equal(emoji.test(read(f)), false, `${f} 禁止 emoji 功能图标`)
+  }
+  const banner = read('../src/modules/settings/components/FullmachineRefillBanner.vue')
+  assert.equal(banner.includes('去填写'), false, '按钮文案必须走 fullmachineGoFill')
+  assert.equal(banner.includes('整机还原完成'), false, '横幅标题必须走 fullmachineRefillBanner')
+  assert.equal(/#[0-9a-fA-F]{3,8}/.test(banner), false, '禁止裸 hex')
+})

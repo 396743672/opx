@@ -1,0 +1,35 @@
+// 整机快照命令层：6 条命令统一从 @/utils/ipc 的 invoke 走（i18n 错误转译唯一入口）。
+// 组件不直接 invoke；进度事件走 @/utils/transport 订阅（见 BackupSyncTab.vue）。
+// Tauri 参数约定：Rust snake_case → JS camelCase（snapshotId / destIds / remoteKey）。
+// 全部桌面独占（HTTP 通道 409 desktop_only），UI 侧统一 v-if="isDesktop" 门控。
+import { invoke } from '@/utils/ipc'
+import type { TransferJob } from '@/models/backupTransfer'
+import type {
+  FullMachineRestoreResult,
+  FullMachineSchedule,
+  FullMachineSnapshotMeta,
+} from '@/models/fullmachine'
+
+export function createFullMachineSnapshot(name?: string, note?: string): Promise<FullMachineSnapshotMeta> {
+  return invoke<FullMachineSnapshotMeta>('create_fullmachine_snapshot', { name: name ?? null, note: note ?? null })
+}
+
+export function listFullMachineSnapshots(): Promise<FullMachineSnapshotMeta[]> {
+  return invoke<FullMachineSnapshotMeta[]>('list_fullmachine_snapshots')
+}
+
+export function uploadFullMachineSnapshot(snapshotId: string, destIds: string[]): Promise<TransferJob[]> {
+  return invoke<TransferJob[]>('upload_fullmachine_snapshot', { snapshotId, destIds })
+}
+
+export function downloadAndRestoreFullMachine(destId: string, remoteKey: string): Promise<FullMachineRestoreResult> {
+  return invoke<FullMachineRestoreResult>('download_and_restore_fullmachine', { destId, remoteKey })
+}
+
+export function getFullMachineSchedule(): Promise<FullMachineSchedule> {
+  return invoke<FullMachineSchedule>('get_fullmachine_schedule')
+}
+
+export function setFullMachineSchedule(schedule: FullMachineSchedule): Promise<FullMachineSchedule> {
+  return invoke<FullMachineSchedule>('set_fullmachine_schedule', { schedule })
+}

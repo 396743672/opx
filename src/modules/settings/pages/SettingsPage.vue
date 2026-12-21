@@ -6,6 +6,9 @@
       :subtitle="$t('appearance')"
     />
 
+    <!-- needs_refill 完成横幅宿主：SettingsPage 根、CategoryTabs 之上，比 v-if 挂载的 BackupSyncTab 活得久 -->
+    <FullmachineRefillBanner @navigate="onFullmachineNavigate" />
+
     <!-- Tab 分区：切换只改 v-show，字段与保存逻辑不变 -->
     <div class="mb-4">
       <CategoryTabs v-model="activeTab" :tabs="settingsTabs" />
@@ -13,7 +16,7 @@
 
     <div class="rounded-xl border border-border bg-card shadow-card overflow-hidden">
       <!-- ===== 通用 ===== -->
-      <div v-show="activeTab === 'general'">
+      <div v-show="activeTab === 'general'" data-settings-tab="general">
         <!-- 外观 -->
         <div class="px-5 pt-4 pb-1">
           <h3 class="text-sm font-semibold tracking-tight">{{ $t('appearance') }}</h3>
@@ -128,7 +131,7 @@
       </div>
 
       <!-- ===== 监控与告警 ===== -->
-      <div v-show="activeTab === 'monitor'">
+      <div v-show="activeTab === 'monitor'" data-settings-tab="monitor">
         <div class="px-5 pt-4 pb-1">
           <h3 class="text-sm font-semibold tracking-tight">{{ $t('monitorPerformance') }}</h3>
           <p class="mt-1 max-w-2xl text-xs leading-relaxed text-muted-foreground">
@@ -333,7 +336,7 @@
       </div>
 
       <!-- ===== 域名与 DNS ===== -->
-      <div v-show="activeTab === 'dns'">
+      <div v-show="activeTab === 'dns'" data-settings-tab="dns">
         <!-- 证书签发 -->
         <div class="px-5 pt-4 pb-1">
           <h3 class="text-sm font-semibold tracking-tight">{{ $t('certSection') }}</h3>
@@ -434,7 +437,7 @@
       </div>
 
       <!-- ===== 安全 ===== -->
-      <div v-show="activeTab === 'security'">
+      <div v-show="activeTab === 'security'" data-settings-tab="security">
         <div class="px-5 pt-4 pb-1">
           <h3 class="text-sm font-semibold tracking-tight">{{ $t('lockScreen') }}</h3>
         </div>
@@ -626,7 +629,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, watch, onMounted, onUnmounted } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { Icon } from '@iconify/vue'
@@ -643,6 +646,7 @@ import SwitchBtn from '@/components/SwitchBtn.vue'
 import CategoryTabs, { type CategoryTab } from '@/modules/software-manager/components/CategoryTabs.vue'
 import IntegerSettingInput from '../components/IntegerSettingInput.vue'
 import BackupSyncTab from '../components/BackupSyncTab.vue'
+import FullmachineRefillBanner from '../components/FullmachineRefillBanner.vue'
 import { validInteger, validIntegerChanges, webPortFor, type IntegerInputs } from '../integerSettings'
 
 const { t } = useI18n()
@@ -662,6 +666,19 @@ watch(activeTab, (tab) => {
   // replace：切 Tab 不该污染浏览器历史
   router.replace({ query: { ...route.query, tab } })
 })
+
+/** 完成横幅「去填写」：跳到真实 tab（monitor / dns），横幅保留可见，便于边填边看。 */
+function onFullmachineNavigate(tab: string) {
+  activeTab.value = tab
+  const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+  window.scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' })
+  // 焦点移到目标 tab 的首个可填字段，键盘用户可接着填写（02-ui-design §5.1）
+  void nextTick(() => {
+    const pane = document.querySelector(`[data-settings-tab="${tab}"]`)
+    const field = pane?.querySelector<HTMLElement>('input:not([type="hidden"]), select, textarea')
+    field?.focus()
+  })
+}
 
 const settingsTabs = computed<CategoryTab[]>(() => [
   { key: 'general', label: t('settingsTabGeneral'), icon: 'mdi:tune' },

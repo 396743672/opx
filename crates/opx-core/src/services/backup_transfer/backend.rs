@@ -168,7 +168,7 @@ mod tests {
             destination_id: "d".into(), source_key: "nginx".into(), software_name: "nginx".into(),
             software_version: "1.24".into(), snapshot_created_at: "2026-12-17T09:31:04+08:00".into(),
             remote_path: Some(RemotePath { template: "{source_key}/{installed_id}/".into(), dir: "nginx/i/".into(), filename: "20261217_093104.zip".into() }),
-            status: JobStatus::Queued, bytes_total: 0, bytes_sent: 0, sha256: None,
+            status: JobStatus::Queued, package_kind: Default::default(), bytes_total: 0, bytes_sent: 0, sha256: None,
             error_code: None, created_at: "t".into(), finished_at: None,
         }
     }

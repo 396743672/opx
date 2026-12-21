@@ -112,6 +112,16 @@ fn default_keep_count() -> usize {
     5
 }
 
+/// 包类型（整机复用上传通道，§5.1）：`Instance` 为既有实例 data_dirs 快照，
+/// `FullMachine` 为整机基线包。`#[serde(default)]` 兼容旧 state.json（缺字段按 Instance）。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PackageKind {
+    #[default]
+    Instance,
+    FullMachine,
+}
+
 /// job 状态。`Skipped` 用于幂等命中（重复上传返回既有 job 记录）。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum JobStatus {
@@ -167,6 +177,9 @@ pub struct TransferJob {
     #[serde(default)]
     pub remote_path: Option<RemotePath>,
     pub status: JobStatus,
+    /// 缺字段兼容旧 job（默认 Instance，§5.1）
+    #[serde(default)]
+    pub package_kind: PackageKind,
     pub bytes_total: u64,
     pub bytes_sent: u64,
     pub sha256: Option<String>,
@@ -577,6 +590,16 @@ mod tests {
         assert_eq!(d.keep_count, 5);
         assert!(!d.accept_invalid_certs);
         assert_eq!(d.deleted_at, None);
+    }
+
+    #[test]
+    fn old_job_json_without_package_kind_defaults_to_instance() {
+        // 旧 state.json 缺 package_kind 字段 → 按 Instance 兼容（§5.1，零迁移）
+        let raw = r#"{"id":"j","snapshot_id":"20261217_093104","installed_id":"i","destination_id":"d","source_key":"nginx","software_name":"nginx","software_version":"1.24","snapshot_created_at":"2026-12-17T09:31:04+08:00","status":"Queued","bytes_total":0,"bytes_sent":0,"sha256":null,"error_code":null,"created_at":"t","finished_at":null}"#;
+        let job: TransferJob = serde_json::from_str(raw).unwrap();
+        assert_eq!(job.package_kind, PackageKind::Instance);
+        let json = serde_json::to_string(&job).unwrap();
+        assert!(json.contains("\"package_kind\":\"instance\""));
     }
 
     #[test]

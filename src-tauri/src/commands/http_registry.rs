@@ -1360,6 +1360,25 @@ pub fn build_registry<R: tauri::Runtime>(handle: &tauri::AppHandle<R>) -> Regist
     reg.register("import_remote_manifest", |_ctx, _args| {
         Box::pin(async move { Err(ApiError::desktop_only("import_remote_manifest")) })
     });
+    // 整机快照 6 条：读写本地 app_root 资产根 + 依赖桌面凭证库 → 409 desktop_only（§4.6）
+    reg.register("create_fullmachine_snapshot", |_ctx, _args| {
+        Box::pin(async move { Err(ApiError::desktop_only("create_fullmachine_snapshot")) })
+    });
+    reg.register("list_fullmachine_snapshots", |_ctx, _args| {
+        Box::pin(async move { Err(ApiError::desktop_only("list_fullmachine_snapshots")) })
+    });
+    reg.register("upload_fullmachine_snapshot", |_ctx, _args| {
+        Box::pin(async move { Err(ApiError::desktop_only("upload_fullmachine_snapshot")) })
+    });
+    reg.register("download_and_restore_fullmachine", |_ctx, _args| {
+        Box::pin(async move { Err(ApiError::desktop_only("download_and_restore_fullmachine")) })
+    });
+    reg.register("get_fullmachine_schedule", |_ctx, _args| {
+        Box::pin(async move { Err(ApiError::desktop_only("get_fullmachine_schedule")) })
+    });
+    reg.register("set_fullmachine_schedule", |_ctx, _args| {
+        Box::pin(async move { Err(ApiError::desktop_only("set_fullmachine_schedule")) })
+    });
 
     reg
 }

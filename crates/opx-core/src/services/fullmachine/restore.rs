@@ -1,0 +1,237 @@
+//! 整机还原编排（§4.4 七步）：命令层校验 → 下 sidecar → 下载+sha → 空目录 →
+//! 解压 → 原子替换（失败逆序回滚）→ token 重生（命令层）→ 增量扫描。
+//!
+//! 安全边界：`remote_key` 命令层 + core 双重校验；本地落点只由已校验的
+//! `snapshot_id` + 当前 `paths::app_root()` 构造（§8.1，不接受前端传路径）。
+
+use std::path::Path;
+
+use tokio_util::sync::CancellationToken;
+
+use crate::services::backup_transfer::error::TransferError;
+use crate::services::backup_transfer::integrity::normalize_expected_hex;
+use crate::services::backup_transfer::model::{RemoteBackupEntry, RemoteEntryKind, Secret};
+use crate::services::backup_transfer::restore_support::{cleanup_staging, resolve_cred, resolve_dest};
+use crate::services::backup_transfer::service::TransferService;
+use crate::utils::paths;
+
+use super::error::{completed_payload, from_transfer, progress_payload, FullMachineError};
+use super::event_degrade::{emit_completed, emit_progress};
+use super::model::{FullMachinePhase, FullMachineRestoreResult};
+use super::{redact, restore_support as support, target};
+
+/// `download_and_restore_fullmachine` 的 core 实现（token 重生由命令层负责）。
+pub async fn download_and_restore(
+    svc: &TransferService,
+    dest_id: &str,
+    remote_key: &str,
+    current_version: &str,
+) -> Result<FullMachineRestoreResult, FullMachineError> {
+    // 0. 不可信 key 双重校验（命令层也会校验；这里是 core 边界）
+    let (snapshot_id, kind) = crate::services::backup_transfer::model::validate_remote_key(remote_key)
+        .map_err(|e| from_transfer(&e))?;
+    if kind != RemoteEntryKind::SnapshotZip {
+        return Err(FullMachineError::InvalidPath("remote key must point to a zip".into()));
+    }
+
+    let dest = resolve_dest(svc, dest_id).await.map_err(|e| from_transfer(&e))?;
+    let cred: Option<Secret> = resolve_cred(svc, &dest).map_err(|e| from_transfer(&e))?;
+    let backend = svc
+        .inner
+        .backends
+        .get(&dest.kind)
+        .map_err(|e| from_transfer(&e))?;
+
+    let restore_id = crate::services::backup_transfer::config::new_id();
+    let staging = paths::tmp_dir().join("fullmachine-restore").join(&restore_id);
+    std::fs::create_dir_all(&staging)
+        .map_err(|e| FullMachineError::Io(format!("create staging: {e}")))?;
+    let cancel = CancellationToken::new();
+
+    let result = restore_inner(
+        svc,
+        backend.as_ref(),
+        &dest,
+        cred.as_ref(),
+        remote_key,
+        &snapshot_id,
+        current_version,
+        &staging,
+        &cancel,
+    )
+    .await;
+
+    cleanup_staging(&staging);
+    match &result {
+        Ok(r) => emit_completed(
+            svc.inner.sink.as_ref(),
+            &completed_payload("Succeeded", "Restore", Some(r.snapshot_id.clone()), None),
+        ),
+        Err(e) => emit_completed(
+            svc.inner.sink.as_ref(),
+            &completed_payload("Failed", "Restore", Some(snapshot_id.clone()), Some(e.to_i18n_key())),
+        ),
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn restore_inner(
+    svc: &TransferService,
+    backend: &dyn crate::services::backup_transfer::backend::TransferBackend,
+    dest: &crate::services::backup_transfer::model::Destination,
+    cred: Option<&Secret>,
+    remote_key: &str,
+    snapshot_id: &str,
+    current_version: &str,
+    staging: &Path,
+    cancel: &CancellationToken,
+) -> Result<FullMachineRestoreResult, FullMachineError> {
+    let sink = svc.inner.sink.as_ref();
+    let emit = |phase: FullMachinePhase, done: u64, total: u64| {
+        emit_progress(sink, &progress_payload(phase, done, total, Some(snapshot_id.to_string())));
+    };
+
+    let zip_entry = RemoteBackupEntry {
+        key: remote_key.to_string(),
+        snapshot_id: snapshot_id.to_string(),
+        filename: format!("{snapshot_id}.zip"),
+        kind: RemoteEntryKind::SnapshotZip,
+        size_bytes: 0,
+        modified_at: None,
+        has_manifest: true,
+        has_checksum: true,
+    };
+
+    // 1. [先 sidecar] 下 .zip.sha256 → expected hex
+    emit(FullMachinePhase::Listing, 0, 0);
+    let checksum_path = staging.join(format!("{snapshot_id}.zip.sha256"));
+    backend
+        .download_remote(dest, cred, &zip_entry.checksum_entry(), &checksum_path, cancel)
+        .await
+        .map_err(|e| match e {
+            TransferError::RemoteNotFound(_) => FullMachineError::ChecksumMissing {
+                snapshot_id: snapshot_id.to_string(),
+            },
+            other => from_transfer(&other),
+        })?;
+    let checksum_bytes = std::fs::read(&checksum_path)
+        .map_err(|e| FullMachineError::Io(format!("read sidecar: {e}")))?;
+    let expected = normalize_expected_hex(&checksum_bytes).map_err(|e| from_transfer(&e))?;
+
+    // 2. [下载+校验] 下 .zip → .part，流式 hash
+    emit(FullMachinePhase::Downloading, 0, 0);
+    let part = staging.join(format!("{snapshot_id}.zip.part"));
+    let downloaded = backend
+        .download_remote(dest, cred, &zip_entry, &part, cancel)
+        .await
+        .map_err(|e| from_transfer(&e))?;
+    emit(FullMachinePhase::Downloading, downloaded.bytes_written, downloaded.bytes_written);
+    support::verify_expected(&downloaded.sha256_hex, &expected, snapshot_id)?;
+
+    // 3. [空目录校验] 目标资产根必须空（settings/web-token 按裁决放行）
+    emit(FullMachinePhase::VerifyingTarget, 0, 0);
+    let app_root = paths::app_root();
+    target::check_target_empty(&app_root)?;
+
+    // 4. [解压] 到 staging/expand，逐 entry 校验 zip slip / CRC / 符号链接
+    emit(FullMachinePhase::Extracting, 0, 0);
+    let expand = staging.join("expand");
+    std::fs::create_dir_all(&expand)
+        .map_err(|e| FullMachineError::Io(format!("mkdir expand: {e}")))?;
+    support::extract_zip(&part, &expand)?;
+    let embedded = support::read_embedded_meta(&expand, snapshot_id)?;
+    support::check_version(&embedded.snapshot.opx_version, current_version)?;
+
+    // 5. [原子替换] apps → data → config → settings.json；失败逆序回滚
+    emit(FullMachinePhase::Landing, 0, 0);
+    let seed_backup = staging.join("seed-backup");
+    let (restored_roots, _journal) = support::land_assets(&app_root, &expand, &seed_backup)?;
+
+    // 6. [token] 由命令层调 load_or_generate()（core 不依赖 opx-http）
+    // 7. [增量扫描] 列出晚于基线 created_at 的增量 id（仅列出，不自动恢复）
+    let applied_incrementals = scan_incrementals(&embedded.snapshot.created_at);
+
+    // needs_refill：从内嵌 meta 的 redacted_fields + 还原后 settings 的 ddns_provider 派生
+    let settings = crate::utils::settings::read_settings().unwrap_or_default();
+    let needs_refill = redact::needs_refill_items(&embedded.snapshot.redacted_fields, &settings.ddns_provider);
+
+    emit(FullMachinePhase::Done, downloaded.bytes_written, downloaded.bytes_written);
+    Ok(FullMachineRestoreResult {
+        snapshot_id: snapshot_id.to_string(),
+        opx_version: embedded.snapshot.opx_version,
+        restored_roots,
+        needs_refill,
+        web_token_regenerated: false, // 命令层 load_or_generate 成功后置 true
+        applied_incrementals,
+        error_code: None,
+    })
+}
+
+/// 扫描 config/installed.json 中每个实例，列出 created_at 晚于基线的增量快照 id（§3.3）。
+fn scan_incrementals(baseline_created_at: &str) -> Vec<String> {
+    use crate::models::software::InstalledSoftwareList;
+    use crate::services::software_manager::backup;
+    use chrono::DateTime;
+
+    let installed_path = paths::config_dir().join("installed.json");
+    let Ok(bytes) = std::fs::read(&installed_path) else {
+        return Vec::new();
+    };
+    let Ok(list) = serde_json::from_slice::<InstalledSoftwareList>(&bytes) else {
+        return Vec::new();
+    };
+    let Ok(base) = DateTime::parse_from_rfc3339(baseline_created_at) else {
+        return Vec::new();
+    };
+    let mut result = Vec::new();
+    for sw in list.software {
+        let Ok(metas) = backup::list_snapshots(&sw.id) else {
+            continue;
+        };
+        for m in metas {
+            if let Ok(created) = DateTime::parse_from_rfc3339(&m.created_at) {
+                if created > base {
+                    result.push(m.id);
+                }
+            }
+        }
+    }
+    result.sort();
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_remote_key_accepts_fullmachine_key() {
+        let (id, kind) = crate::services::backup_transfer::model::validate_remote_key(
+            "fullmachine/20261221_090000.zip",
+        )
+        .unwrap();
+        assert_eq!(id, "20261221_090000");
+        assert_eq!(kind, RemoteEntryKind::SnapshotZip);
+    }
+
+    #[test]
+    fn validate_remote_key_rejects_escape() {
+        assert!(crate::services::backup_transfer::model::validate_remote_key(
+            "../fullmachine/20261221_090000.zip"
+        )
+        .is_err());
+        assert!(crate::services::backup_transfer::model::validate_remote_key(
+            "fullmachine/not-a-snapshot.zip"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn check_version_rejects_newer_baseline() {
+        assert!(support::check_version("9.0.1", "0.5.12").is_err());
+        assert!(support::check_version("0.4.0", "0.5.12").is_ok());
+        assert!(support::check_version("0.5.12", "0.5.12").is_ok());
+        assert!(support::check_version("vX", "vY").is_ok(), "无法解析则跳过");
+    }
+}

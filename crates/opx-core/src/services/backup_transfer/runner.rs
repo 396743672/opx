@@ -13,9 +13,12 @@ use super::credential::{cred_error, CredentialStore};
 use super::error::TransferError;
 use super::event_degrade::{emit_completed, CompletedPayload, ProgressPayload};
 use super::integrity::{sha256_file, verify_sidecar};
-use super::model::{CloudMeta, JobStatus, RemoteManifestSidecar, TransferRecord, SIDECAR_SCHEMA_VERSION};
+use super::model::{
+    CloudMeta, JobStatus, PackageKind, RemoteManifestSidecar, TransferJob, TransferRecord,
+    SIDECAR_SCHEMA_VERSION,
+};
 use super::policy::{backoff_delay, random_jitter};
-use super::service::{snapshot_zip_path, JobHandle, TransferService};
+use super::service::{fullmachine_zip_path, snapshot_zip_path, JobHandle, TransferService};
 use crate::event::EventSinkExt;
 
 /// 跑一个 job：并发门 → 重试循环 → 终态落盘 + 事件 + 保留策略。
@@ -113,7 +116,10 @@ async fn attempt_upload(
         .get(job_id)
         .cloned()
         .ok_or_else(|| TransferError::JobNotFound(job_id.to_string()))?;
-    let local = snapshot_zip_path(&job.installed_id, &job.snapshot_id);
+    let local = match job.package_kind {
+        PackageKind::Instance => snapshot_zip_path(&job.installed_id, &job.snapshot_id),
+        PackageKind::FullMachine => fullmachine_zip_path(&job.snapshot_id),
+    };
     if !local.exists() {
         return Err(TransferError::SnapshotNotFound(job.snapshot_id.clone()));
     }
@@ -210,11 +216,17 @@ async fn attempt_upload(
         offset,
         total,
     );
-    // 本地 manifest 是权威源：找不到就大声失败，不靠 job 字段拼一个近似快照
-    let snapshot = crate::services::software_manager::backup::list_snapshots(&job.installed_id)?
-        .into_iter()
-        .find(|m| m.id == job.snapshot_id)
-        .ok_or_else(|| TransferError::SnapshotNotFound(job.snapshot_id.clone()))?;
+    // 本地 manifest 是权威源：找不到就大声失败，不靠 job 字段拼一个近似快照。
+    // 整机包（package_kind=FullMachine）无实例 manifest，从 job 冻结字段 + 整机 manifest 构造 sidecar。
+    let snapshot = match job.package_kind {
+        PackageKind::Instance => {
+            crate::services::software_manager::backup::list_snapshots(&job.installed_id)?
+                .into_iter()
+                .find(|m| m.id == job.snapshot_id)
+                .ok_or_else(|| TransferError::SnapshotNotFound(job.snapshot_id.clone()))?
+        }
+        PackageKind::FullMachine => fullmachine_snapshot_meta(&job)?,
+    };
     let cloud = if dest.cloud_provider.as_deref()
         == Some(super::backends::baidu::BAIDU_PROVIDER)
     {
@@ -408,4 +420,35 @@ fn emit_done(
 #[allow(dead_code)]
 fn _handle_ref(h: &JobHandle) -> &CancellationToken {
     &h.cancel
+}
+
+/// 为整机 job 构造 sidecar 用的 `SnapshotMeta`（§5.1）：优先读整机 manifest，
+/// 缺失时从 job 冻结字段构造等价 meta（不阻断上传；整机还原不依赖此 sidecar）。
+fn fullmachine_snapshot_meta(job: &TransferJob) -> Result<crate::models::software::SnapshotMeta, TransferError> {
+    if let Some(meta) = crate::services::fullmachine::manifest::find_by_id(&job.snapshot_id) {
+        let major = crate::services::software_manager::backup::parse_major_version(&meta.opx_version);
+        return Ok(crate::models::software::SnapshotMeta {
+            id: meta.id,
+            created_at: meta.created_at,
+            source_key: job.source_key.clone(),
+            source_version: meta.opx_version,
+            major_version: major,
+            size_bytes: meta.size_bytes,
+            format: "zip".into(),
+            name: meta.name,
+            note: meta.note,
+        });
+    }
+    // 兜底：整机 manifest 损坏/缺失时，用 job 冻结字段（不静默失败）
+    Ok(crate::models::software::SnapshotMeta {
+        id: job.snapshot_id.clone(),
+        created_at: job.snapshot_created_at.clone(),
+        source_key: job.source_key.clone(),
+        source_version: job.software_version.clone(),
+        major_version: crate::services::software_manager::backup::parse_major_version(&job.software_version),
+        size_bytes: job.bytes_total,
+        format: "zip".into(),
+        name: Some(job.software_name.clone()),
+        note: None,
+    })
 }
