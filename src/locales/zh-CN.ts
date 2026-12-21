@@ -151,6 +151,7 @@ export default {
     '警告：HTTP 为明文传输，开启局域网访问后令牌可被同网段设备嗅探，请仅在可信网络中开启',
   webTokenLabel: '访问令牌（web_token）',
   webOpenBrowser: '打开浏览器',
+  webOpenBrowserDisabledHint: '先开启「Web 管理」开关，浏览器才能访问本机管理界面',
   webOpenBrowserFailed: '无法打开浏览器，请检查系统默认浏览器设置。',
   webLegacyTokenHint: '当前保留的是旧版长令牌；重置后会生成 10 位访问码，已连接的客户端需重新登录。',
   webResetToken: '重置令牌',

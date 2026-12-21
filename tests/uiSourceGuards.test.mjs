@@ -752,3 +752,13 @@ test('fullmachine runtime-config overwrite i18n keys exist in both locales with 
     assert.ok(/data 目录|data directory/.test(confirm), `${path} 确认文案必须说明 data 目录替换`)
   }
 })
+
+test('browser open button is disabled while web management is off', () => {
+  const page = read('../src/modules/settings/pages/SettingsPage.vue')
+  assert.ok(page.includes('!webToken || !webEnabledValue'), 'Web 服务未启用时按钮必须禁用')
+  assert.ok(page.includes('webOpenBrowserDisabledHint'), '禁用原因用 title 说明')
+  assert.ok(page.includes('if (!webToken.value || !webEnabledValue.value) return'), '命令入口再兜底一次，防防抖期状态不同步')
+  for (const path of ['../src/locales/zh-CN.ts', '../src/locales/en-US.ts']) {
+    assert.ok(read(path).includes('webOpenBrowserDisabledHint:'), `${path} 缺少禁用提示词条`)
+  }
+})

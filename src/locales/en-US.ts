@@ -151,6 +151,7 @@ export default {
     'Warning: HTTP is transmitted in plaintext. With LAN access enabled, the token can be sniffed by devices on the same network — enable only on trusted networks',
   webTokenLabel: 'Access token (web_token)',
   webOpenBrowser: 'Open Browser',
+  webOpenBrowserDisabledHint: 'Turn on Web management first, then the browser can reach the local UI',
   webOpenBrowserFailed: 'Could not open the browser. Check your system default browser settings.',
   webLegacyTokenHint: 'This is a saved legacy token. Reset it to generate a 10-character access code; connected clients will need to sign in again.',
   webResetToken: 'Reset Token',

@@ -539,7 +539,12 @@
               </span>
             </div>
             <div class="flex items-center gap-2 flex-shrink-0">
-              <button class="btn text-xs h-7 px-2" :disabled="!webToken" @click="openWebUi">
+              <button
+                class="btn text-xs h-7 px-2"
+                :disabled="!webToken || !webEnabledValue"
+                :title="$t('webOpenBrowserDisabledHint')"
+                @click="openWebUi"
+              >
                 <Icon icon="mdi:open-in-new" />
                 {{ $t('webOpenBrowser') }}
               </button>
@@ -809,7 +814,8 @@ async function loadLocalAddresses() {
 }
 
 async function openWebUi() {
-  if (!webToken.value) return
+  // 服务未启用时端口无人监听，打开必然是「拒绝连接」；开关刚切、400ms 防抖未落盘时也拦住
+  if (!webToken.value || !webEnabledValue.value) return
   try {
     // 以输入框里的有效端口为准：保存有 400ms 防抖，刚改完端口立刻点「打开」时
     // settingsStore 里还是旧端口，会打开一个已经不再监听的 URL。
