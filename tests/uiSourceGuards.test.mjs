@@ -565,6 +565,8 @@ test('fullmachine upload shows per-destination progress from backup-transfer eve
   assert.ok(fm.includes('fmUploadDestIds.value.includes(p.destination_id)'), '只收本次勾选目的地')
   assert.ok(fm.includes('fmUploadRows.value = fmUploadRows.value.filter'), '完成/失败后收起进度行')
   assert.ok(fm.includes('uploadPhaseLabel(row.phase)'), '阶段文案走通用传输词条')
+  assert.ok(fm.includes('fmUploadAggregate'), '总进度按字节加权')
+  assert.ok(fm.includes('fm-upload-main-track'), '总进度条为主角')
   assert.ok(fm.includes("$t('fullmachineUploadProgress')"), '上传进度标题走 i18n')
   const backup = fm.slice(fm.indexOf('fullmachineGroupBackup'), fm.indexOf('fullmachineGroupRestore'))
   assert.ok(backup.indexOf('fm-upload-progress') > backup.indexOf('uploadFullMachine'), '进度行紧随上传按钮')

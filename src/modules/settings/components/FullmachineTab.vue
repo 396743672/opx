@@ -137,6 +137,18 @@ const fmRemoteRows = computed(() => fmRemoteEntries.value.filter(
   (e) => e.kind === 'snapshot_zip' && isFullmachineEntry(e),
 ))
 
+/** 上传总进度：按字节加权（多目的地速率不同也不虚报），总量未知时退回百分比均值。 */
+const fmUploadAggregate = computed(() => {
+  const rows = fmUploadRows.value
+  if (!rows.length) return 0
+  const total = rows.reduce((sum, r) => sum + r.bytesTotal, 0)
+  if (total > 0) {
+    const sent = rows.reduce((sum, r) => sum + r.bytesSent, 0)
+    return Math.min(100, Math.max(0, Math.round(sent * 100 / total)))
+  }
+  return Math.round(rows.reduce((sum, r) => sum + r.percent, 0) / rows.length)
+})
+
 /** 总量未知时对数字节推进、封顶 95%；只有 done / completed(Succeeded) 才 100%，不除零。 */
 const fmProgressWidth = computed(() => {
   const p = fmProgress.value
@@ -589,21 +601,19 @@ onUnmounted(() => {
           <span v-if="fmNotice" class="fm-notice"><Icon icon="mdi:check-circle" /> {{ fmNotice }}</span>
         </div>
 
-        <!-- 上传进度：按目的地一行，就近显示在上传按钮下方；完成/失败事件到达即收起 -->
+        <!-- 上传进度：总进度条为主角，目的地明细降级为小字；完成/失败事件到达即收起 -->
         <div v-if="fmUploadRows.length" class="fm-upload-progress" role="status" :aria-label="$t('fullmachineUploadProgress')">
           <div class="fm-upload-head">
-            <Icon icon="mdi:cloud-upload-outline" />
-            <span>{{ $t('fullmachineUploadProgress') }}</span>
+            <span class="fm-upload-title"><Icon icon="mdi:cloud-upload-outline" /> {{ $t('fullmachineUploadProgress') }}</span>
+            <span class="fm-upload-percent tnum">{{ fmUploadAggregate }}%</span>
+          </div>
+          <div class="fm-upload-main-track" role="progressbar" :aria-valuenow="fmUploadAggregate" aria-valuemin="0" aria-valuemax="100">
+            <div class="progress-fill" :style="{ width: `${fmUploadAggregate}%` }" />
           </div>
           <div v-for="row in fmUploadRows" :key="row.destId" class="fm-upload-row">
-            <div class="progress-line">
-              <span class="fm-upload-name" :title="row.destName">{{ row.destName }}</span>
-              <span class="fm-upload-phase">{{ uploadPhaseLabel(row.phase) }}</span>
-              <span class="progress-text tnum">{{ formatBytes(row.bytesSent) }} / {{ formatBytes(row.bytesTotal) }} · {{ row.percent }}%</span>
-            </div>
-            <div class="progress-track" role="progressbar" :aria-valuenow="row.percent" aria-valuemin="0" aria-valuemax="100">
-              <div class="progress-fill" :style="{ width: `${row.percent}%` }" />
-            </div>
+            <span class="fm-upload-name" :title="row.destName">{{ row.destName }}</span>
+            <span class="fm-upload-phase">{{ uploadPhaseLabel(row.phase) }}</span>
+            <span class="progress-text tnum">{{ formatBytes(row.bytesSent) }} / {{ formatBytes(row.bytesTotal) }} · {{ row.percent }}%</span>
           </div>
         </div>
       </section>
@@ -724,12 +734,14 @@ onUnmounted(() => {
 .field input[type='datetime-local'] { padding-right: 4px; }
 .field-label { padding: 0; }
 .download-progress, .fm-upload-progress { display: flex; flex-direction: column; gap: 8px; padding: 8px 12px; border-radius: var(--radius-md); background: var(--color-muted); }
-.fm-upload-head { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--color-foreground); }
-.fm-upload-head svg { width: 14px; height: 14px; flex: none; }
-.fm-upload-row { display: flex; flex-direction: column; gap: 4px; }
-.fm-upload-row .progress-line { font-size: 11px; }
+.fm-upload-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.fm-upload-title { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--color-foreground); }
+.fm-upload-title svg { width: 14px; height: 14px; flex: none; }
+.fm-upload-percent { font-size: 18px; font-weight: 600; line-height: 1.1; color: var(--color-primary); }
+.fm-upload-main-track { height: 8px; border-radius: 999px; background: var(--color-border); overflow: hidden; }
+.fm-upload-row { display: flex; align-items: baseline; gap: 8px; font-size: 11px; color: var(--color-muted-foreground); }
 .fm-upload-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-foreground); }
-.fm-upload-phase { flex: none; color: var(--color-muted-foreground); }
+.fm-upload-phase { flex: none; }
 .progress-line { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 12px; color: var(--color-muted-foreground); }
 .progress-track { height: 4px; flex: 1; border-radius: 999px; background: var(--color-border); overflow: hidden; }
 .progress-fill { height: 100%; border-radius: 999px; background: var(--color-primary); transition: width 150ms ease; }
