@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // 整机快照与灾难还原（01-spec §7.3 / 02-ui-design §3）：从设置页独立 tab 进入。
 // 立即执行命令，不进全局 settings watch / save-bar；目的地列表自身加载。
-import { computed, inject, onMounted, onUnmounted, ref } from 'vue'
+import { computed, inject, onActivated, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Icon } from '@iconify/vue'
 import { useI18n } from 'vue-i18n'
@@ -468,6 +468,14 @@ onMounted(async () => {
   await loadFullMachineSnapshots()
   await loadFullMachineSchedule()
 })
+
+/** 从其他主菜单返回时补一次列表刷新：打包可能在离开期间完成，manifest 必须重新读取。 */
+onActivated(() => { void loadFullMachineSnapshots() })
+// 子 tab 的 onActivated 不保证触发；路由回来时再兜底刷一次（切设置内 tab 也会触发，成本仅一次读清单）
+watch(() => route.fullPath, (path) => {
+  if (path.startsWith('/settings')) void loadFullMachineSnapshots()
+})
+defineExpose({ refresh: loadFullMachineSnapshots })
 
 onUnmounted(() => {
   unlistenFmProgress?.()

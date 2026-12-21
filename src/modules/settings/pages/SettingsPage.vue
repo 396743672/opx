@@ -623,17 +623,18 @@
       </div>
 
       <!-- ===== 备份目的地（独立数据归属：目的地配置只在此 tab 可写，软件备份/整机备份只读引用） ===== -->
-      <BackupDestinationsTab v-if="activeTab === 'backupDestinations'" />
+      <BackupDestinationsTab v-show="activeTab === 'backupDestinations'" />
       <!-- ===== 软件备份（原「备份同步」改名；只管从远端恢复，即时动作无保存栏） ===== -->
-      <BackupSyncTab v-if="activeTab === 'backupSync'" />
+      <BackupSyncTab v-show="activeTab === 'backupSync'" />
       <!-- ===== 整机快照与灾难还原（独立 tab：整机命令不进 settings/watch） ===== -->
-      <FullmachineTab v-if="activeTab === 'fullmachine'" />
+      <!-- v-show 而非 v-if：切到别的设置 tab 时不卸载，进度/结果与事件订阅保留 -->
+      <FullmachineTab ref="fmTabRef" v-show="activeTab === 'fullmachine'" />
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, watch, onMounted, onUnmounted, nextTick, provide } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onActivated, onUnmounted, nextTick, provide } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { Icon } from '@iconify/vue'
@@ -654,6 +655,8 @@ import BackupDestinationsTab from '../components/BackupDestinationsTab.vue'
 import FullmachineTab from '../components/FullmachineTab.vue'
 import FullmachineRefillBanner from '../components/FullmachineRefillBanner.vue'
 import { validInteger, validIntegerChanges, webPortFor, type IntegerInputs } from '../integerSettings'
+
+defineOptions({ name: 'SettingsPage' })
 
 const { t } = useI18n()
 const settingsStore = useSettingsStore()
@@ -681,6 +684,10 @@ function setSettingsTab(key: string) {
   window.scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' })
 }
 provide('settingsSetTab', setSettingsTab)
+
+/** 设置页被 KeepAlive 缓存：从其他主菜单回来时显式刷新整机清单，子 tab 的激活钩子不保证触发。 */
+const fmTabRef = ref<InstanceType<typeof FullmachineTab> | null>(null)
+onActivated(() => { if (activeTab.value === 'fullmachine') fmTabRef.value?.refresh() })
 
 /** 完成横幅「去填写」：跳到真实 tab（monitor / dns），横幅保留可见，便于边填边看。 */
 function onFullmachineNavigate(tab: string) {

@@ -91,7 +91,12 @@
              拿到确定高度并把表格区做成唯一滚动条；内容更高的页面
              （min-height:auto 不收缩）仍溢出到 main 由全局滚动兜底 -->
         <div class="p-6 xl:p-8 h-full flex flex-col">
-          <router-view />
+          <!-- Vue Router 4 必须用作用域插槽，KeepAlive 才能缓存真正的路由组件 -->
+          <router-view v-slot="{ Component }">
+            <KeepAlive :include="['SettingsPage']">
+              <component :is="Component" />
+            </KeepAlive>
+          </router-view>
         </div>
       </main>
     </div>

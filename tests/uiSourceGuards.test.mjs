@@ -352,7 +352,15 @@ test('fullmachine UI uses mdi icons only, no emoji and no hardcoded copy', () =>
 test('fullmachine is a dedicated settings tab, not embedded in the backup-sync tab', () => {
   const page = read('../src/modules/settings/pages/SettingsPage.vue')
   assert.ok(page.includes('import FullmachineTab from'), '必须导入独立整机组价')
-  assert.ok(page.includes('<FullmachineTab v-if="activeTab === \'fullmachine\'" />'), '必须挂载独立整机 tab')
+  assert.ok(page.includes('<FullmachineTab ref="fmTabRef" v-show="activeTab === \'fullmachine\'" />'), '整机 tab 必须 v-show 常驻，切走不卸载')
+  assert.ok(page.includes('fmTabRef.value?.refresh()'), '设置页激活时显式刷新整机清单')
+  assert.ok(read('../src/modules/settings/components/FullmachineTab.vue').includes('defineExpose({ refresh: loadFullMachineSnapshots })'), '整机 tab 暴露刷新入口')
+  assert.ok(page.includes("defineOptions({ name: 'SettingsPage' })"), '设置页需具名以便 KeepAlive 精确缓存')
+  const layout = read('../src/layouts/MainLayout.vue')
+  assert.ok(layout.includes('<router-view v-slot="{ Component }">') && layout.includes("<KeepAlive :include=\"['SettingsPage']\">"), '路由层用插槽形式只缓存设置页，长任务跨菜单不丢')
+  const fmSrc = read('../src/modules/settings/components/FullmachineTab.vue')
+  assert.ok(fmSrc.includes('onActivated(() => { void loadFullMachineSnapshots() })'), '跨菜单返回需补刷新 manifest')
+  assert.ok(fmSrc.includes("watch(() => route.fullPath"), '路由兜底刷新，防止子 tab 不触发激活钩子')
   assert.match(page, /TAB_KEYS = \[[^\]]*'fullmachine'/, 'URL ?tab= 必须接受 fullmachine')
   assert.ok(page.includes("{ key: 'fullmachine', label: t('fullmachineTab')"), 'tab 标签必须走 i18n key')
   const backupSync = read('../src/modules/settings/components/BackupSyncTab.vue')
@@ -384,7 +392,7 @@ test('settings page exposes 7 tabs with backupDestinations as the first backup-g
     page.includes("{ key: 'backupDestinations', label: t('backupDestinations'), icon: 'mdi:folder-network-outline' }"),
     '备份目的地 tab 标签复用 backupDestinations + mdi:folder-network-outline',
   )
-  assert.ok(page.includes('<BackupDestinationsTab v-if="activeTab === \'backupDestinations\'" />'), '必须挂载独立备份目的地 tab')
+  assert.ok(page.includes('<BackupDestinationsTab v-show="activeTab === \'backupDestinations\'" />'), '备份目的地 tab 常驻挂载')
   assert.ok(page.includes("provide('settingsSetTab', setSettingsTab)"), '跨 tab 引导用 provide settingsSetTab')
   assert.ok(page.includes('function setSettingsTab(key: string)'), 'provide 的实现必须同步 activeTab')
   // 旧 key 改名只改值（locale 由后端改），页面仍传 backupSyncTab
