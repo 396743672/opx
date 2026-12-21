@@ -45,6 +45,10 @@ pub enum FullMachineError {
     /// 创建整机基线前检测到托管软件仍在运行（只带软件名，不含任何敏感值）。
     /// 前端按 `i18n:fullmachineSoftwareRunning|名字A,名字B` 的 `|` 拆出名字数组。
     SoftwareRunning(Vec<String>),
+    /// 还原目标存在运行时可再生的配置文件（免安装版启动自动生成，非用户数据）。
+    /// 前端按 `i18n:fullmachineTargetRuntimeConfig|路径A,路径B` 拆出路径数组；
+    /// 只带相对路径名，绝不带文件内容（脱敏红线 §8.2）。
+    TargetRuntimeConfig(Vec<String>),
 }
 
 impl FullMachineError {
@@ -52,7 +56,8 @@ impl FullMachineError {
     pub fn to_i18n_key(&self) -> String {
         match self {
             // 契约：单个 `|` + 逗号分隔名字（无空格、无后缀），前端 startsWith 精确匹配
-            FullMachineError::SoftwareRunning(names) => {
+            FullMachineError::SoftwareRunning(names)
+            | FullMachineError::TargetRuntimeConfig(names) => {
                 format!("i18n:{}|{}", self.i18n_name(), names.join(","))
             }
             _ => format!("i18n:{}", self.i18n_name()),
@@ -79,6 +84,7 @@ impl FullMachineError {
             FullMachineError::InvalidPolicy(_) => "fullmachineInvalidPolicy",
             FullMachineError::InUse(_) => "fullmachineInUse",
             FullMachineError::SoftwareRunning(_) => "fullmachineSoftwareRunning",
+            FullMachineError::TargetRuntimeConfig(_) => "fullmachineTargetRuntimeConfig",
         }
     }
 
@@ -117,6 +123,10 @@ impl FullMachineError {
             FullMachineError::InUse(s) => format!("baseline in use: {s}"),
             FullMachineError::SoftwareRunning(names) => {
                 format!("running software: {}", names.join(","))
+            }
+            // detail 只列相对路径名，绝不携带这些文件的字节内容（脱敏红线）
+            FullMachineError::TargetRuntimeConfig(paths) => {
+                format!("runtime config: {}", paths.join(","))
             }
         }
     }
@@ -253,8 +263,12 @@ mod tests {
             (FullMachineError::InvalidPolicy("x".into()), false),
             (FullMachineError::InUse("s".into()), false),
             (FullMachineError::SoftwareRunning(vec!["Nginx".into()]), false),
+            (
+                FullMachineError::TargetRuntimeConfig(vec!["config/dns-accounts.json".into()]),
+                false,
+            ),
         ];
-        assert_eq!(cases.len(), 17);
+        assert_eq!(cases.len(), 18);
         for (e, expected) in cases {
             assert_eq!(e.is_retryable(), expected, "case: {}", e.i18n_name());
         }
@@ -290,6 +304,7 @@ mod tests {
             FullMachineError::InvalidPolicy("".into()).i18n_name(),
             FullMachineError::InUse("".into()).i18n_name(),
             FullMachineError::SoftwareRunning(vec![]).i18n_name(),
+            FullMachineError::TargetRuntimeConfig(vec![]).i18n_name(),
         ];
         for n in names {
             assert!(n.starts_with("fullmachine"), "bad key: {n}");
@@ -317,6 +332,30 @@ mod tests {
         let detail = many.detail();
         assert_eq!(detail, "running software: Nginx,MySQL,Nacos");
         assert!(!detail.contains("secret") && !detail.contains("pid"));
+    }
+
+    /// 契约回归：错误串严格 `i18n:fullmachineTargetRuntimeConfig|路径A,路径B`
+    /// （单竖线 + 逗号分隔 + 无空格），前端按 `|` 拆路径数组，格式漂移即弹窗失效。
+    #[test]
+    fn target_runtime_config_i18n_key_is_exact_contract() {
+        let e = FullMachineError::TargetRuntimeConfig(vec![
+            "config/dns-accounts.json".into(),
+            "data/backup_transfer/destinations.json".into(),
+        ]);
+        assert_eq!(e.i18n_name(), "fullmachineTargetRuntimeConfig");
+        assert_eq!(
+            e.to_i18n_key(),
+            "i18n:fullmachineTargetRuntimeConfig|config/dns-accounts.json,data/backup_transfer/destinations.json"
+        );
+        // detail 只含路径名，不得携带文件内容（[] / {} 是这两个文件的典型内容形态）
+        let detail = e.detail();
+        assert_eq!(
+            detail,
+            "runtime config: config/dns-accounts.json,data/backup_transfer/destinations.json"
+        );
+        assert!(!detail.contains('[') && !detail.contains('{'));
+        // 覆盖是破坏性操作，零自动重试
+        assert!(!e.is_retryable());
     }
 
     #[test]

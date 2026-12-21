@@ -218,13 +218,23 @@ pub async fn delete_fullmachine_snapshot(
 pub async fn download_and_restore_fullmachine(
     dest_id: String,
     remote_key: String,
+    allow_runtime_config: Option<bool>,
     svc: State<'_, Arc<TransferService>>,
 ) -> Result<FullMachineRestoreResult, String> {
     // 跨进程不可信输入：命令层先校验，core 边界再校验一次（§4.2）
     if let Err(e) = validate_remote_key(&remote_key) {
         return Err(from_transfer(&e).to_i18n_key());
     }
-    let mut result = err(restore::download_and_restore(&svc, &dest_id, &remote_key, opx_version()).await)?;
+    // 省略视为 false：默认不覆盖运行时配置，只有弹窗确认后才放行。
+    let allow_runtime_config = allow_runtime_config.unwrap_or(false);
+    let mut result = err(restore::download_and_restore(
+        &svc,
+        &dest_id,
+        &remote_key,
+        opx_version(),
+        allow_runtime_config,
+    )
+    .await)?;
 
     // core 落地成功 → 触发 web token 重生（写文件走 write_file_restricted，单一事实源）
     match opx_http::token::load_or_generate() {

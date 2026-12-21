@@ -32,8 +32,13 @@ export function deleteFullMachineSnapshot(snapshotId: string): Promise<void> {
   return invoke<void>('delete_fullmachine_snapshot', { snapshotId })
 }
 
-export function downloadAndRestoreFullMachine(destId: string, remoteKey: string): Promise<FullMachineRestoreResult> {
-  return invoke<FullMachineRestoreResult>('download_and_restore_fullmachine', { destId, remoteKey })
+export function downloadAndRestoreFullMachine(destId: string, remoteKey: string, allowRuntimeConfig?: boolean): Promise<FullMachineRestoreResult> {
+  return invoke<FullMachineRestoreResult>('download_and_restore_fullmachine', {
+    destId,
+    remoteKey,
+    // Tauri camelCase → Rust snake_case；布尔必须显式给值，避免 undefined 序列化成 null
+    allowRuntimeConfig: allowRuntimeConfig ?? false,
+  })
 }
 
 export function getFullMachineSchedule(): Promise<FullMachineSchedule> {

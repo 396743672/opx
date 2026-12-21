@@ -91,6 +91,27 @@ function fmRunningSoftwareNames(raw: string): string[] | null {
   return raw.slice(FM_SOFTWARE_RUNNING_PREFIX.length).split(',').map((s) => s.trim()).filter(Boolean)
 }
 
+/** 后端运行时配置冲突的错误串：i18n:fullmachineTargetRuntimeConfig|文件A,文件B。 */
+const FM_TARGET_RUNTIME_CONFIG_PREFIX = 'i18n:fullmachineTargetRuntimeConfig|'
+/**
+ * 边界归一化：同一冲突有两种表示——裸 i18n key（未转译）与 IPC 转译后的当前文案，
+ * 二者都保留 `|` 后缀。在这里一次性归一成文件数组，调用点不再猜错误形态。
+ * 非该冲突返回 null，交回常规错误态；不要在判断前把 raw 交给 translateError。
+ */
+function fmTargetRuntimeConfigFiles(raw: string): string[] | null {
+  // IPC 层只替换 i18n:key 片段，因此转译形态 = 当前文案 + '|' + 文件列表
+  const translatedPrefix = `${t('fullmachineTargetRuntimeConfig')}|`
+  let payload: string
+  if (raw.startsWith(FM_TARGET_RUNTIME_CONFIG_PREFIX)) {
+    payload = raw.slice(FM_TARGET_RUNTIME_CONFIG_PREFIX.length)
+  } else if (raw.startsWith(translatedPrefix)) {
+    payload = raw.slice(translatedPrefix.length)
+  } else {
+    return null
+  }
+  return payload.split(',').map((s) => s.trim()).filter(Boolean)
+}
+
 /** 8 个 phase 全部用 fullmachine 专用 key（修订契约 §4.7，禁止复用 phaseUploading 等旧 key）。 */
 const FM_PHASE_LABEL_KEYS: Record<FullMachinePhase, string> = {
   packing: 'fullmachinePhasePacking',
@@ -371,7 +392,25 @@ async function restoreFullMachine() {
   fmLastAction.value = 'restore'
   try {
     // 横幅唯一数据源 = 命令返回；completed 事件仅终态信号，不携带 needs_refill/token/增量。
-    const res: FullMachineRestoreResult = await downloadAndRestoreFullMachine(fmRestoreDestId.value, fmRestoreRemoteKey.value)
+    let res: FullMachineRestoreResult
+    try {
+      res = await downloadAndRestoreFullMachine(fmRestoreDestId.value, fmRestoreRemoteKey.value)
+    } catch (e) {
+      // 运行时配置冲突（仅纯运行时配置，真实用户数据仍由 TargetNotEmpty 拒绝）。
+      // 在边界解析错误形态；其他错误原样抛出走外层 fmFail。
+      const raw = String(e)
+      const detected = fmTargetRuntimeConfigFiles(raw)
+      if (!detected) throw e
+      const files = detected.join(i18n.global.locale.value === 'zh-CN' ? '、' : ', ')
+      // 覆盖前二次确认：告知配置被备份版本覆盖、data 整目录替换、凭证密文不保留
+      const confirmed = await confirmAsync(
+        t('fullmachineRestoreOverwriteConfirm', { files }),
+        { danger: true, okText: t('fullmachineRestoreOverwrite') },
+      )
+      // 取消则静默收尾：不进错误态、不弹 toast
+      if (!confirmed) return
+      res = await downloadAndRestoreFullMachine(fmRestoreDestId.value, fmRestoreRemoteKey.value, true)
+    }
     showFullmachineRefill(res)
     fmProgress.value = { phase: 'done', bytes_done: 0, bytes_total: 0, percent: 100, snapshot_id: res.snapshot_id }
     fmCompleted.value = { status: 'Succeeded', operation: 'Restore', snapshot_id: res.snapshot_id }

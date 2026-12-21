@@ -671,3 +671,84 @@ test('fullmachine log/stop i18n keys exist in both locales with {names} interpol
     assert.ok(src.includes('{names}'), `${path} 确认文案必须用 {names} 插值软件名`)
   }
 })
+
+// ---------------- 运行时配置冲突：确认覆盖后重试（免安装版自动生成的 config 文件） ----------------
+
+test('fullmachine restore detects runtime-config conflict in both raw-key and IPC-translated forms', () => {
+  const fm = read('../src/modules/settings/components/FullmachineTab.vue')
+  assert.ok(
+    fm.includes("const FM_TARGET_RUNTIME_CONFIG_PREFIX = 'i18n:fullmachineTargetRuntimeConfig|'"),
+    '必须逐字匹配裸 key 前缀',
+  )
+  const parse = code(fm.slice(fm.indexOf('function fmTargetRuntimeConfigFiles('), fm.indexOf('/** 8 个 phase')))
+  assert.ok(parse.includes('raw.startsWith(FM_TARGET_RUNTIME_CONFIG_PREFIX)'), '必须识别裸 i18n key 形态')
+  assert.ok(
+    parse.includes("const translatedPrefix = `${t('fullmachineTargetRuntimeConfig')}|`"),
+    '必须识别 IPC 转译后的当前文案形态',
+  )
+  assert.ok(parse.includes('raw.startsWith(translatedPrefix)'), '转译形态必须 startsWith 精确判定')
+  assert.ok(parse.includes(".split(',').map((s) => s.trim()).filter(Boolean)"), '按逗号拆文件列表并去空')
+  assert.ok(parse.includes('return null'), '非该冲突交回常规错误态')
+  assert.equal(/translate\(raw\)/.test(parse), false, '边界解析不得先转译 raw（转译会丢掉可判定的 key 形态）')
+})
+
+test('fullmachine restore confirms overwrite then retries with allowRuntimeConfig=true', () => {
+  const api = read('../src/api/fullmachine.ts')
+  assert.ok(
+    api.includes('export function downloadAndRestoreFullMachine(destId: string, remoteKey: string, allowRuntimeConfig?: boolean): Promise<FullMachineRestoreResult>'),
+    'API 必须暴露 allowRuntimeConfig 可选参数',
+  )
+  assert.ok(
+    api.includes('allowRuntimeConfig: allowRuntimeConfig ?? false'),
+    'invoke 必须显式传 camelCase allowRuntimeConfig 布尔值',
+  )
+  const fm = read('../src/modules/settings/components/FullmachineTab.vue')
+  const restore = code(fm.slice(fm.indexOf('async function restoreFullMachine()'), fm.indexOf('function fmSnapshotIdFromRemoteKey')))
+  assert.ok(restore.includes('fmTargetRuntimeConfigFiles(raw)'), '还原必须在边界识别冲突')
+  assert.ok(restore.includes('if (!detected) throw e'), '其他错误仍走外层 fmFail')
+  assert.ok(
+    restore.includes("t('fullmachineRestoreOverwriteConfirm', { files })"),
+    '确认文案必须插值文件列表',
+  )
+  assert.ok(
+    restore.includes("{ danger: true, okText: t('fullmachineRestoreOverwrite') }"),
+    '危险确认 + 专用确认按钮',
+  )
+  const confirm = restore.indexOf("t('fullmachineRestoreOverwriteConfirm'")
+  const retry = restore.indexOf('downloadAndRestoreFullMachine(fmRestoreDestId.value, fmRestoreRemoteKey.value, true)')
+  assert.ok(confirm > 0 && retry > confirm, '必须先确认，确认后才带 allowRuntimeConfig=true 重试')
+  assert.ok(restore.indexOf('showFullmachineRefill(res)') > retry, '重试结果沿用原成功处理（横幅/进度/完成态）')
+})
+
+test('fullmachine restore overwrite cancellation is silent and keeps other errors on fmFail', () => {
+  const fm = read('../src/modules/settings/components/FullmachineTab.vue')
+  const restore = code(fm.slice(fm.indexOf('async function restoreFullMachine()'), fm.indexOf('function fmSnapshotIdFromRemoteKey')))
+  assert.ok(restore.includes('if (!confirmed) return'), '取消必须提前收尾')
+  const cancel = restore.slice(
+    restore.indexOf('if (!confirmed) return'),
+    restore.indexOf('downloadAndRestoreFullMachine(fmRestoreDestId.value, fmRestoreRemoteKey.value, true)'),
+  )
+  assert.equal(/toast\(|fmFail\(/.test(cancel), false, '取消不进错误态、不弹 toast')
+  assert.ok(restore.includes('fmFail(String(e))'), '其他错误仍走原 fmFail')
+})
+
+test('fullmachine runtime-config overwrite i18n keys exist in both locales with explicit data-loss wording', () => {
+  for (const path of ['../src/locales/zh-CN.ts', '../src/locales/en-US.ts']) {
+    const src = read(path)
+    for (const key of [
+      'fullmachineTargetRuntimeConfig:',
+      'fullmachineRestoreOverwriteConfirm:',
+      'fullmachineRestoreOverwrite:',
+    ]) assert.ok(src.includes(key), `${path} 缺少 ${key}`)
+    assert.ok(src.includes('{files}'), `${path} 确认文案必须用 {files} 插值文件列表`)
+    // 目标 key 只在边界判定里用到：加插值会让 IPC 转译后的 startsWith 判定失效
+    const target = src.slice(src.indexOf('fullmachineTargetRuntimeConfig:'), src.indexOf('fullmachineRestoreOverwriteConfirm:'))
+    assert.equal(/\{/.test(target), false, `${path} fullmachineTargetRuntimeConfig 不得含插值占位符`)
+    // 确认文案必须点名会被清掉的凭证密文与 data 整目录替换
+    const confirm = src.slice(src.indexOf('fullmachineRestoreOverwriteConfirm:'), src.indexOf('fullmachineRestoreOverwrite:'))
+    for (const name of ['master.key', 'credentials.enc.json', 'state.json', 'history.jsonl', 'inbox']) {
+      assert.ok(confirm.includes(name), `${path} 确认文案必须点名 ${name}`)
+    }
+    assert.ok(/data 目录|data directory/.test(confirm), `${path} 确认文案必须说明 data 目录替换`)
+  }
+})

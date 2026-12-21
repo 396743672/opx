@@ -26,6 +26,7 @@ pub async fn download_and_restore(
     dest_id: &str,
     remote_key: &str,
     current_version: &str,
+    allow_runtime_config: bool,
 ) -> Result<FullMachineRestoreResult, FullMachineError> {
     // 0. 不可信 key 双重校验（命令层也会校验；这里是 core 边界）
     let (snapshot_id, kind) = crate::services::backup_transfer::model::validate_remote_key(remote_key)
@@ -56,6 +57,7 @@ pub async fn download_and_restore(
         remote_key,
         &snapshot_id,
         current_version,
+        allow_runtime_config,
         &staging,
         &cancel,
     )
@@ -84,6 +86,7 @@ async fn restore_inner(
     remote_key: &str,
     snapshot_id: &str,
     current_version: &str,
+    allow_runtime_config: bool,
     staging: &Path,
     cancel: &CancellationToken,
 ) -> Result<FullMachineRestoreResult, FullMachineError> {
@@ -130,10 +133,11 @@ async fn restore_inner(
     emit(FullMachinePhase::Downloading, downloaded.bytes_written, downloaded.bytes_written);
     support::verify_expected(&downloaded.sha256_hex, &expected, snapshot_id)?;
 
-    // 3. [空目录校验] 目标资产根必须空（settings/web-token 按裁决放行）
+    // 3. [空目录校验] 目标资产根必须空（settings/web-token 按裁决放行；
+    //    allow_runtime_config=true 时 dns-accounts.json / destinations.json 也放行）
     emit(FullMachinePhase::VerifyingTarget, 0, 0);
     let app_root = paths::app_root();
-    target::check_target_empty(&app_root)?;
+    target::check_target_empty(&app_root, allow_runtime_config)?;
 
     // 4. [解压] 到 staging/expand，逐 entry 校验 zip slip / CRC / 符号链接
     emit(FullMachinePhase::Extracting, 0, 0);
@@ -147,7 +151,8 @@ async fn restore_inner(
     // 5. [原子替换] apps → data → config → settings.json；失败逆序回滚
     emit(FullMachinePhase::Landing, 0, 0);
     let seed_backup = staging.join("seed-backup");
-    let (restored_roots, _journal) = support::land_assets(&app_root, &expand, &seed_backup)?;
+    let (restored_roots, _journal) =
+        support::land_assets(&app_root, &expand, &seed_backup, allow_runtime_config)?;
 
     // 6. [token] 由命令层调 load_or_generate()（core 不依赖 opx-http）
     // 7. [增量扫描] 列出晚于基线 created_at 的增量 id（仅列出，不自动恢复）

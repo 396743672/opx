@@ -130,6 +130,7 @@ pub fn check_version(baseline: &str, current: &str) -> Result<(), FullMachineErr
 pub struct LandingJournal {
     moved_dirs: Vec<(PathBuf, PathBuf)>, // (expand_src, app_root_dst)
     config_files: Vec<PathBuf>,          // 已移入 config/ 的目标路径
+    config_backups: Vec<(PathBuf, PathBuf)>, // (config 中的原路径, seed_backup_dir 中的备份路径)
     settings_backup: Option<PathBuf>,    // 原 settings.json 的种子备份
     settings_existed: bool,
 }
@@ -138,14 +139,16 @@ pub struct LandingJournal {
 ///
 /// - apps/data：目标已确认空，删空目录后同盘 rename（§4.4 步骤 5）
 /// - config：目标仅允许 web-token；删旧 token → 逐个移入包内条目（不 rename 整目录）
+///   `allow_runtime_config=true` 时额外删旧 dns-accounts.json（先备份原内容供回滚）
 /// - settings.json：种子覆盖（先备份现存 → persist 覆盖），失败从备份恢复
 pub fn land_assets(
     app_root: &Path,
     expand: &Path,
     seed_backup_dir: &Path,
+    allow_runtime_config: bool,
 ) -> Result<(Vec<String>, LandingJournal), FullMachineError> {
     let mut journal = LandingJournal::default();
-    let result = land_inner(app_root, expand, seed_backup_dir, &mut journal);
+    let result = land_inner(app_root, expand, seed_backup_dir, allow_runtime_config, &mut journal);
     if result.is_err() {
         rollback_landing(app_root, &mut journal);
         // 回滚后仍需返回原始错误（可能已记录回滚告警，不伪装成功）
@@ -158,6 +161,7 @@ fn land_inner(
     app_root: &Path,
     expand: &Path,
     seed_backup_dir: &Path,
+    allow_runtime_config: bool,
     journal: &mut LandingJournal,
 ) -> Result<Vec<String>, FullMachineError> {
     let mut landed = Vec::new();
@@ -190,7 +194,28 @@ fn land_inner(
             std::fs::remove_file(&token)
                 .map_err(|e| FullMachineError::Io(format!("remove old web-token: {e}")))?;
         }
-        // 防御：删除 token 后 config 必须为空（正常已被 check_target_empty 保证）
+        // 显式放行时删旧 dns-accounts.json：原内容先备份进 seed_backup_dir 供回滚。
+        // 只处理普通文件；目录/符号链接不删也不跟随，留给下面的 leftover 检查拒绝。
+        // allow=false 时不碰它，leftover 检查照旧拒绝（既有行为）。
+        if allow_runtime_config {
+            let dns = cfg_dst.join("dns-accounts.json");
+            if let Ok(meta) = std::fs::symlink_metadata(&dns) {
+                if meta.is_file() {
+                    std::fs::create_dir_all(seed_backup_dir).map_err(|e| {
+                        FullMachineError::Io(format!("mkdir seed-backup for dns: {e}"))
+                    })?;
+                    let backup = seed_backup_dir.join("dns-accounts.json");
+                    let bytes = std::fs::read(&dns)
+                        .map_err(|e| FullMachineError::Io(format!("read old dns-accounts: {e}")))?;
+                    paths::write_file_restricted(&backup, &bytes)
+                        .map_err(|e| FullMachineError::Io(format!("backup dns-accounts: {e}")))?;
+                    journal.config_backups.push((dns.clone(), backup));
+                    std::fs::remove_file(&dns)
+                        .map_err(|e| FullMachineError::Io(format!("remove old dns-accounts: {e}")))?;
+                }
+            }
+        }
+        // 防御：删除 token（及放行时的 dns-accounts.json）后 config 必须为空（正常已被 check_target_empty 保证）
         let leftover = std::fs::read_dir(&cfg_dst)
             .map_err(|e| FullMachineError::Io(format!("read config: {e}")))?
             .next()
@@ -277,6 +302,17 @@ pub fn rollback_landing(app_root: &Path, journal: &mut LandingJournal) {
             } else {
                 std::fs::remove_file(&p)
             };
+        }
+    }
+    // config：恢复显式放行时被删除的运行时配置原内容（先于 settings 之后、资产根之前）
+    for (target, backup) in journal.config_backups.drain(..).rev() {
+        match std::fs::read(&backup) {
+            Ok(bytes) => {
+                if let Err(e) = overwrite_file_atomic(&target, &bytes) {
+                    tracing::warn!(error = %e, path = %target.display(), "回滚 dns-accounts.json 失败");
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "读取 dns-accounts 备份失败"),
         }
     }
     // data / apps：反向 rename 回 staging
@@ -375,7 +411,7 @@ mod tests {
         std::fs::write(expand.join("config/installed.json"), b"[]").unwrap();
         std::fs::write(expand.join("settings.json"), b"{\"theme\":\"new\"}").unwrap();
 
-        let (roots, _journal) = land_assets(&app, &expand, &base.join("seed-backup")).unwrap();
+        let (roots, _journal) = land_assets(&app, &expand, &base.join("seed-backup"), false).unwrap();
         assert_eq!(roots, vec!["apps", "data", "config", "settings.json"]);
         assert!(app.join("apps/nginx/a.conf").exists());
         assert!(app.join("data/springboot/app.jar").exists());
@@ -405,13 +441,81 @@ mod tests {
         std::fs::create_dir_all(expand.join("config")).unwrap();
         std::fs::write(expand.join("config/dns-accounts.json"), b"[]").unwrap();
 
-        let err = land_assets(&app, &expand, &base.join("seed-backup")).unwrap_err();
+        let err = land_assets(&app, &expand, &base.join("seed-backup"), false).unwrap_err();
         assert!(matches!(err, FullMachineError::TargetNotEmpty(_)));
         // apps/data 已 revert 回 expand
         assert!(expand.join("apps/nginx/a.conf").exists());
         assert!(expand.join("data/springboot/app.jar").exists());
         assert!(!app.join("apps").exists());
         assert!(!app.join("data").exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn land_assets_allow_true_deletes_and_backs_up_dns_accounts() {
+        let base = std::env::temp_dir().join(format!("opx_fm_dns_allow_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let app = base.join("app_root");
+        let expand = base.join("expand");
+        let original = b"[{\"id\":\"keep\",\"token\":\"t\"}]".to_vec();
+        std::fs::create_dir_all(app.join("config")).unwrap();
+        std::fs::write(app.join("config/web-token"), b"OLDTOKEN").unwrap();
+        std::fs::write(app.join("config/dns-accounts.json"), &original).unwrap();
+        std::fs::create_dir_all(expand.join("config")).unwrap();
+        std::fs::write(expand.join("config/dns-accounts.json"), b"[]").unwrap();
+        std::fs::write(expand.join("settings.json"), b"{\"theme\":\"new\"}").unwrap();
+
+        let (roots, _journal) =
+            land_assets(&app, &expand, &base.join("seed-backup"), true).unwrap();
+        assert!(roots.contains(&"config".to_string()));
+        assert!(!app.join("config/web-token").exists());
+        assert_eq!(std::fs::read_to_string(app.join("config/dns-accounts.json")).unwrap(), "[]");
+        assert_eq!(std::fs::read(base.join("seed-backup/dns-accounts.json")).unwrap(), original);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn land_assets_allow_false_still_rejects_dns_accounts() {
+        let base = std::env::temp_dir().join(format!("opx_fm_dns_deny_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let app = base.join("app_root");
+        let expand = base.join("expand");
+        std::fs::create_dir_all(app.join("config")).unwrap();
+        std::fs::write(app.join("config/dns-accounts.json"), b"[]").unwrap();
+        std::fs::create_dir_all(expand.join("config")).unwrap();
+        std::fs::write(expand.join("config/dns-accounts.json"), b"[]").unwrap();
+
+        let err = land_assets(&app, &expand, &base.join("seed-backup"), false).unwrap_err();
+        assert!(matches!(err, FullMachineError::TargetNotEmpty(_)));
+        assert_eq!(std::fs::read_to_string(app.join("config/dns-accounts.json")).unwrap(), "[]");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// 失败回滚必须把原 dns-accounts.json 内容完整写回（含敏感字段原样，不给用户造成数据丢失）。
+    #[test]
+    fn land_assets_allow_true_failure_rolls_back_dns_accounts() {
+        let base = std::env::temp_dir().join(format!("opx_fm_dns_rollback_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let app = base.join("app_root");
+        let expand = base.join("expand");
+        let original = b"[{\"id\":\"keep\",\"token\":\"original\"}]".to_vec();
+        std::fs::create_dir_all(app.join("config")).unwrap();
+        std::fs::write(app.join("config/dns-accounts.json"), &original).unwrap();
+        // 制造 config 落地失败：另一个残留文件触发 leftover 检查
+        std::fs::write(app.join("config/installed.json"), b"occupied").unwrap();
+        std::fs::create_dir_all(expand.join("apps/nginx")).unwrap();
+        std::fs::write(expand.join("apps/nginx/a.conf"), b"conf").unwrap();
+        std::fs::create_dir_all(expand.join("config")).unwrap();
+        std::fs::write(expand.join("config/dns-accounts.json"), b"[]").unwrap();
+
+        let err = land_assets(&app, &expand, &base.join("seed-backup"), true).unwrap_err();
+        assert!(matches!(err, FullMachineError::TargetNotEmpty(_)));
+        assert_eq!(std::fs::read(app.join("config/dns-accounts.json")).unwrap(), original);
+        // leftover 检查先于移入，包内条目从未移动，无需回滚
+        assert!(expand.join("config/dns-accounts.json").exists());
+        // apps 逆序回滚
+        assert!(expand.join("apps/nginx/a.conf").exists());
+        assert!(!app.join("apps").exists());
         std::fs::remove_dir_all(&base).unwrap();
     }
 }
