@@ -625,7 +625,7 @@
       <!-- ===== 备份目的地（独立数据归属：目的地配置只在此 tab 可写，软件备份/整机备份只读引用） ===== -->
       <BackupDestinationsTab v-show="activeTab === 'backupDestinations'" />
       <!-- ===== 软件备份（原「备份同步」改名；只管从远端恢复，即时动作无保存栏） ===== -->
-      <BackupSyncTab v-show="activeTab === 'backupSync'" />
+      <BackupSyncTab ref="bsTabRef" v-show="activeTab === 'backupSync'" />
       <!-- ===== 整机快照与灾难还原（独立 tab：整机命令不进 settings/watch） ===== -->
       <!-- v-show 而非 v-if：切到别的设置 tab 时不卸载，进度/结果与事件订阅保留 -->
       <FullmachineTab ref="fmTabRef" v-show="activeTab === 'fullmachine'" />
@@ -672,9 +672,21 @@ const activeTab = ref<string>(
     ? (route.query.tab as string)
     : 'general'
 )
+/** 备份类 tab 常驻挂载：切到它们时重读后端数据，避免保存后仍显示旧空态。 */
+const fmTabRef = ref<InstanceType<typeof FullmachineTab> | null>(null)
+const bsTabRef = ref<InstanceType<typeof BackupSyncTab> | null>(null)
+function refreshBackupTabData(tab: string) {
+  if (tab === 'fullmachine') {
+    void fmTabRef.value?.refresh()
+    void fmTabRef.value?.refreshDestinations()
+  }
+  if (tab === 'backupSync') void bsTabRef.value?.refreshDestinations()
+}
+
 watch(activeTab, (tab) => {
   // replace：切 Tab 不该污染浏览器历史
   router.replace({ query: { ...route.query, tab } })
+  refreshBackupTabData(tab)
 })
 
 /** 同页切 tab（供子 tab 的「去备份目的地添加」引导注入，避免只改 URL 不驱动 activeTab）。 */
@@ -685,9 +697,8 @@ function setSettingsTab(key: string) {
 }
 provide('settingsSetTab', setSettingsTab)
 
-/** 设置页被 KeepAlive 缓存：从其他主菜单回来时显式刷新整机清单，子 tab 的激活钩子不保证触发。 */
-const fmTabRef = ref<InstanceType<typeof FullmachineTab> | null>(null)
-onActivated(() => { if (activeTab.value === 'fullmachine') fmTabRef.value?.refresh() })
+/** 设置页被 KeepAlive 缓存：从其他主菜单回来时显式刷新，子 tab 的激活钩子不保证触发。 */
+onActivated(() => { refreshBackupTabData(activeTab.value) })
 
 /** 完成横幅「去填写」：跳到真实 tab（monitor / dns），横幅保留可见，便于边填边看。 */
 function onFullmachineNavigate(tab: string) {

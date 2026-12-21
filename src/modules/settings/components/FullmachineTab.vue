@@ -424,8 +424,13 @@ async function saveFullMachineSchedule() {
   }
 }
 
-onMounted(async () => {
+/** 目的地在「备份目的地」tab 写入；v-show 常驻后需在切回时重读，否则保存后仍显示空态。 */
+async function loadDestinations() {
   try { destinations.value = await listDestinations() } catch { destinations.value = [] }
+}
+
+onMounted(async () => {
+  await loadDestinations()
   unlistenFmProgress = await listen<FullMachineProgress>('fullmachine-progress', (e) => {
     const active = fmActive.value
     if (!active) return
@@ -480,7 +485,7 @@ onActivated(() => { void loadFullMachineSnapshots() })
 watch(() => route.fullPath, (path) => {
   if (path.startsWith('/settings')) void loadFullMachineSnapshots()
 })
-defineExpose({ refresh: loadFullMachineSnapshots })
+defineExpose({ refresh: loadFullMachineSnapshots, refreshDestinations: loadDestinations })
 
 onUnmounted(() => {
   unlistenFmProgress?.()
