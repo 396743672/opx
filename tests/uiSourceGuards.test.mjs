@@ -313,7 +313,7 @@ test('fullmachine section renders four states, confirms restore and takes refill
   assert.ok(section.includes('class="skeleton-list"'), '加载态骨架')
   assert.ok(section.includes("$t('fullmachineNoSnapshot')"), '空态')
   assert.ok(section.includes('class="error-state"'), '错误态就地')
-  assert.ok(section.includes('class="progress-track"'), '唯一进度条')
+  assert.ok(section.includes('class="fm-progress-track"'), '唯一进度条')
   assert.ok(section.includes('class="warn-banner'), '空目录常驻说明')
   assert.equal(/取消下载|cancelFullmachine/.test(section), false, 'MVP 不画取消按钮')
   const restore = src.slice(src.indexOf('async function restoreFullMachine()'), src.indexOf('function fmSnapshotIdFromRemoteKey'))
@@ -556,6 +556,7 @@ test('fullmachine progress and errors render next to the triggering action, not 
   assert.equal(/<!-- 进度条：唯一进度形态/.test(fm), false, '底部进度注释块已移除')
   const backup = fm.slice(fm.indexOf('fullmachineGroupBackup'), fm.indexOf('fullmachineGroupRestore'))
   assert.ok(backup.indexOf('download-progress') > backup.indexOf('createFullMachine'), '备份区进度紧跟创建按钮')
+  assert.ok(fm.includes('fm-progress-percent') && fm.includes('fm-progress-track'), '打包进度共用大号百分比与主进度条')
 })
 
 test('fullmachine upload shows per-destination progress from backup-transfer events', () => {
@@ -566,7 +567,7 @@ test('fullmachine upload shows per-destination progress from backup-transfer eve
   assert.ok(fm.includes('fmUploadRows.value = fmUploadRows.value.filter'), '完成/失败后收起进度行')
   assert.ok(fm.includes('uploadPhaseLabel(row.phase)'), '阶段文案走通用传输词条')
   assert.ok(fm.includes('fmUploadAggregate'), '总进度按字节加权')
-  assert.ok(fm.includes('fm-upload-main-track'), '总进度条为主角')
+  assert.ok(fm.includes('fm-progress-track'), '总进度条为主角')
   assert.ok(fm.includes("$t('fullmachineUploadProgress')"), '上传进度标题走 i18n')
   const backup = fm.slice(fm.indexOf('fullmachineGroupBackup'), fm.indexOf('fullmachineGroupRestore'))
   assert.ok(backup.indexOf('fm-upload-progress') > backup.indexOf('uploadFullMachine'), '进度行紧随上传按钮')

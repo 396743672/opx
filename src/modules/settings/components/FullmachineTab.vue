@@ -165,11 +165,9 @@ const fmProgressWidth = computed(() => {
 
 const fmProgressText = computed(() => {
   const p = fmProgress.value
-  if (!p) return ''
+  if (!p || p.phase === 'done') return '' // 完成事件不带字节数，避免闪出 0 B
   const done = formatBytes(Math.max(0, p.bytes_done))
-  return p.bytes_total > 0
-    ? `${done} / ${formatBytes(p.bytes_total)} · ${fmProgressWidth.value}%`
-    : `${done} · ${fmProgressWidth.value}%`
+  return p.bytes_total > 0 ? `${done} / ${formatBytes(p.bytes_total)}` : done
 })
 
 /** 进度/错误就地归属：还原类操作反馈在还原区，其余（创建/上传/删除）在备份区，不再沉到页面底部。 */
@@ -483,14 +481,15 @@ onUnmounted(() => {
         </div>
 
         <!-- 创建/上传进度：紧跟创建按钮就地展示，不落到还原区下方 -->
-        <div v-if="fmFeedbackArea === 'backup' && fmProgress" class="download-progress">
-          <div class="progress-line">
-            <span>{{ fmPhaseLabel(fmProgress.phase) }}</span>
-            <span class="progress-text tnum">{{ fmProgressText }}</span>
+        <div v-if="fmFeedbackArea === 'backup' && fmProgress" class="fm-progress-box download-progress">
+          <div class="fm-progress-head">
+            <span class="fm-progress-title"><Icon icon="mdi:package-variant-closed" /> {{ fmPhaseLabel(fmProgress.phase) }}</span>
+            <span class="fm-progress-percent tnum">{{ fmProgressWidth }}%</span>
           </div>
-          <div class="progress-track" role="progressbar" :aria-valuenow="fmProgressWidth" aria-valuemin="0" aria-valuemax="100">
+          <div class="fm-progress-track" role="progressbar" :aria-valuenow="fmProgressWidth" aria-valuemin="0" aria-valuemax="100">
             <div class="progress-fill" :style="{ width: `${fmProgressWidth}%` }" />
           </div>
+          <div v-if="fmProgressText" class="fm-progress-detail tnum">{{ fmProgressText }}</div>
         </div>
         <!-- 失败：就地提示，保留已选目的地/包；仅可重试类给重试 -->
         <div v-if="fmFeedbackArea === 'backup' && fmError" class="error-state">
@@ -602,12 +601,12 @@ onUnmounted(() => {
         </div>
 
         <!-- 上传进度：总进度条为主角，目的地明细降级为小字；完成/失败事件到达即收起 -->
-        <div v-if="fmUploadRows.length" class="fm-upload-progress" role="status" :aria-label="$t('fullmachineUploadProgress')">
-          <div class="fm-upload-head">
-            <span class="fm-upload-title"><Icon icon="mdi:cloud-upload-outline" /> {{ $t('fullmachineUploadProgress') }}</span>
-            <span class="fm-upload-percent tnum">{{ fmUploadAggregate }}%</span>
+        <div v-if="fmUploadRows.length" class="fm-progress-box fm-upload-progress" role="status" :aria-label="$t('fullmachineUploadProgress')">
+          <div class="fm-progress-head">
+            <span class="fm-progress-title"><Icon icon="mdi:cloud-upload-outline" /> {{ $t('fullmachineUploadProgress') }}</span>
+            <span class="fm-progress-percent tnum">{{ fmUploadAggregate }}%</span>
           </div>
-          <div class="fm-upload-main-track" role="progressbar" :aria-valuenow="fmUploadAggregate" aria-valuemin="0" aria-valuemax="100">
+          <div class="fm-progress-track" role="progressbar" :aria-valuenow="fmUploadAggregate" aria-valuemin="0" aria-valuemax="100">
             <div class="progress-fill" :style="{ width: `${fmUploadAggregate}%` }" />
           </div>
           <div v-for="row in fmUploadRows" :key="row.destId" class="fm-upload-row">
@@ -654,14 +653,15 @@ onUnmounted(() => {
             {{ $t('fullmachineRestore') }}
           </button>
           <!-- 还原进度/失败：紧跟还原按钮就地展示 -->
-          <div v-if="fmFeedbackArea === 'restore' && fmProgress" class="download-progress">
-            <div class="progress-line">
-              <span>{{ fmPhaseLabel(fmProgress.phase) }}</span>
-              <span class="progress-text tnum">{{ fmProgressText }}</span>
+          <div v-if="fmFeedbackArea === 'restore' && fmProgress" class="fm-progress-box download-progress">
+            <div class="fm-progress-head">
+              <span class="fm-progress-title"><Icon icon="mdi:download" /> {{ fmPhaseLabel(fmProgress.phase) }}</span>
+              <span class="fm-progress-percent tnum">{{ fmProgressWidth }}%</span>
             </div>
-            <div class="progress-track" role="progressbar" :aria-valuenow="fmProgressWidth" aria-valuemin="0" aria-valuemax="100">
+            <div class="fm-progress-track" role="progressbar" :aria-valuenow="fmProgressWidth" aria-valuemin="0" aria-valuemax="100">
               <div class="progress-fill" :style="{ width: `${fmProgressWidth}%` }" />
             </div>
+            <div v-if="fmProgressText" class="fm-progress-detail tnum">{{ fmProgressText }}</div>
           </div>
           <div v-if="fmFeedbackArea === 'restore' && fmError" class="error-state">
             <Icon icon="mdi:alert-circle-outline" />
@@ -733,12 +733,14 @@ onUnmounted(() => {
 .field select, .field input { height: 32px; min-width: 0; padding: 0 8px; font-size: 13px; color: var(--color-foreground); background: var(--color-card); border: 1px solid var(--color-border); border-radius: var(--radius-md); }
 .field input[type='datetime-local'] { padding-right: 4px; }
 .field-label { padding: 0; }
-.download-progress, .fm-upload-progress { display: flex; flex-direction: column; gap: 8px; padding: 8px 12px; border-radius: var(--radius-md); background: var(--color-muted); }
-.fm-upload-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
-.fm-upload-title { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--color-foreground); }
-.fm-upload-title svg { width: 14px; height: 14px; flex: none; }
-.fm-upload-percent { font-size: 18px; font-weight: 600; line-height: 1.1; color: var(--color-primary); }
-.fm-upload-main-track { height: 8px; border-radius: 999px; background: var(--color-border); overflow: hidden; }
+/* 四种长任务进度（打包/还原/上传）共用一套视觉：标题 + 大号百分比 + 8px 主条 + 明细 */
+.fm-progress-box { display: flex; flex-direction: column; gap: 8px; padding: 8px 12px; border-radius: var(--radius-md); background: var(--color-muted); }
+.fm-progress-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.fm-progress-title { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--color-foreground); }
+.fm-progress-title svg { width: 14px; height: 14px; flex: none; }
+.fm-progress-percent { font-size: 18px; font-weight: 600; line-height: 1.1; color: var(--color-primary); }
+.fm-progress-track { height: 8px; border-radius: 999px; background: var(--color-border); overflow: hidden; }
+.fm-progress-detail { font-size: 11px; color: var(--color-muted-foreground); }
 .fm-upload-row { display: flex; align-items: baseline; gap: 8px; font-size: 11px; color: var(--color-muted-foreground); }
 .fm-upload-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-foreground); }
 .fm-upload-phase { flex: none; }
