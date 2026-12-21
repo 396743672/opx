@@ -101,6 +101,7 @@ async fn restore_inner(
         modified_at: None,
         has_manifest: true,
         has_checksum: true,
+        manifest: None,
     };
 
     // 1. [先 sidecar] 下 .zip.sha256 → expected hex

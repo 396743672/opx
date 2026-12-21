@@ -249,6 +249,19 @@ export type ManifestSource = 'sidecar' | 'manual' | 'none'
 /** phase 只存在于 backup-restore-progress 事件，不属于 DownloadResult。 */
 export type RestorePhase = 'listing' | 'downloading' | 'verifying' | 'landing' | 'done'
 
+/** 与 Rust RemoteManifestSummary 逐字对齐（字段名=契约，不得自造）。 */
+export interface RemoteManifestSummary {
+  schema_version: number
+  installed_id: string
+  source_key: string
+  source_version: string
+  major_version: number | null
+  created_at: string
+  name: string | null
+  note: string | null
+  is_fullmachine: boolean
+}
+
 export interface RemoteBackupEntry {
   /** 后端原生完整远端键；对前端不透明，仅原样回传命令入参，绝不拼接为本地路径。 */
   key: string
@@ -261,6 +274,13 @@ export interface RemoteBackupEntry {
   modified_at: string | null
   has_manifest: boolean
   has_checksum: boolean
+  /** sidecar 解析成功才有；旧后端不返回该字段 → IPC 边界归一化为 null（九大校验边界之一）。 */
+  manifest: RemoteManifestSummary | null
+}
+
+/** 整机包分类：双条件（manifest 派生字段 或 旧数据 fullmachine/ 路径前缀）。 */
+export function isFullmachineEntry(e: Pick<RemoteBackupEntry, 'key' | 'manifest'>): boolean {
+  return e.manifest?.is_fullmachine === true || e.key.startsWith('fullmachine/')
 }
 
 /** 远端备份列表行（前端展示用）：从 RemoteBackupEntry 投影，key 保持不透明。 */

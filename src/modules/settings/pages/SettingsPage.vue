@@ -622,7 +622,9 @@
         </div>
       </div>
 
-      <!-- ===== 备份同步（独立数据归属：显式命令保存，字段不进全局 settings/watch） ===== -->
+      <!-- ===== 备份目的地（独立数据归属：目的地配置只在此 tab 可写，软件备份/整机备份只读引用） ===== -->
+      <BackupDestinationsTab v-if="activeTab === 'backupDestinations'" />
+      <!-- ===== 软件备份（原「备份同步」改名；只管从远端恢复，即时动作无保存栏） ===== -->
       <BackupSyncTab v-if="activeTab === 'backupSync'" />
       <!-- ===== 整机快照与灾难还原（独立 tab：整机命令不进 settings/watch） ===== -->
       <FullmachineTab v-if="activeTab === 'fullmachine'" />
@@ -631,7 +633,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onUnmounted, nextTick, provide } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { Icon } from '@iconify/vue'
@@ -648,6 +650,7 @@ import SwitchBtn from '@/components/SwitchBtn.vue'
 import CategoryTabs, { type CategoryTab } from '@/modules/software-manager/components/CategoryTabs.vue'
 import IntegerSettingInput from '../components/IntegerSettingInput.vue'
 import BackupSyncTab from '../components/BackupSyncTab.vue'
+import BackupDestinationsTab from '../components/BackupDestinationsTab.vue'
 import FullmachineTab from '../components/FullmachineTab.vue'
 import FullmachineRefillBanner from '../components/FullmachineRefillBanner.vue'
 import { validInteger, validIntegerChanges, webPortFor, type IntegerInputs } from '../integerSettings'
@@ -659,7 +662,8 @@ const route = useRoute()
 const router = useRouter()
 
 // Tab 分区：选中状态存 URL query —— 刷新保持、可从别处直达；非法值回落首 Tab
-const TAB_KEYS = ['general', 'monitor', 'dns', 'security', 'backupSync', 'fullmachine'] as const
+// 第 5 位 = 备份目的地（备份组之首：先配目的地，再配软件备份 / 整机备份）
+const TAB_KEYS = ['general', 'monitor', 'dns', 'security', 'backupDestinations', 'backupSync', 'fullmachine'] as const
 const activeTab = ref<string>(
   TAB_KEYS.includes(route.query.tab as (typeof TAB_KEYS)[number])
     ? (route.query.tab as string)
@@ -669,6 +673,14 @@ watch(activeTab, (tab) => {
   // replace：切 Tab 不该污染浏览器历史
   router.replace({ query: { ...route.query, tab } })
 })
+
+/** 同页切 tab（供子 tab 的「去备份目的地添加」引导注入，避免只改 URL 不驱动 activeTab）。 */
+function setSettingsTab(key: string) {
+  activeTab.value = key
+  const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+  window.scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' })
+}
+provide('settingsSetTab', setSettingsTab)
 
 /** 完成横幅「去填写」：跳到真实 tab（monitor / dns），横幅保留可见，便于边填边看。 */
 function onFullmachineNavigate(tab: string) {
@@ -688,6 +700,7 @@ const settingsTabs = computed<CategoryTab[]>(() => [
   { key: 'monitor', label: t('settingsTabMonitor'), icon: 'mdi:bell-outline' },
   { key: 'dns', label: t('settingsTabDdns'), icon: 'mdi:dns-outline' },
   { key: 'security', label: t('settingsTabSecurity'), icon: 'mdi:shield-lock-outline' },
+  { key: 'backupDestinations', label: t('backupDestinations'), icon: 'mdi:folder-network-outline' },
   { key: 'backupSync', label: t('backupSyncTab'), icon: 'mdi:cloud-upload-outline' },
   { key: 'fullmachine', label: t('fullmachineTab'), icon: 'mdi:backup-restore' },
 ])

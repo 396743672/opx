@@ -217,6 +217,7 @@ impl TransferBackend for LocalDirBackend {
                 modified_at,
                 has_manifest: path.with_extension("manifest.json").exists(),
                 has_checksum: path.with_extension("zip.sha256").exists(),
+                manifest: None,
             });
         }
         entries.sort_by(|a, b| b.snapshot_id.cmp(&a.snapshot_id));
@@ -371,6 +372,7 @@ mod tests {
         let missing = RemoteBackupEntry {
             key: "2026/12/17/20261217_093104.zip.sha256".into(),
             kind: RemoteEntryKind::ChecksumSidecar,
+            manifest: None,
             ..new.clone()
         };
         let sidecar_out = dir.path().join("staging/checksum.txt");

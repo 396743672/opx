@@ -120,7 +120,16 @@ impl TransferService {
     // ---------------- 配置 / 策略 ----------------
 
     pub async fn list_destinations(&self) -> Vec<Destination> {
-        self.inner.config.lock().await.items.clone()
+        // 软删除项（deleted_at 非空）不对外暴露：与 resolve_dest / 调度筛选的 deleted_at.is_none() 口径一致
+        self.inner
+            .config
+            .lock()
+            .await
+            .items
+            .iter()
+            .filter(|d| d.deleted_at.is_none())
+            .cloned()
+            .collect()
     }
 
     pub async fn save_destination(&self, mut dest: Destination) -> Result<Destination, TransferError> {

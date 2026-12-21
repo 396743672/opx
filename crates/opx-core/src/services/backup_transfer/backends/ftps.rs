@@ -380,6 +380,7 @@ impl TransferBackend for FtpsBackend {
                         modified_at: None, // NLST 不提供时间，MVP 不强求
                         has_manifest,
                         has_checksum,
+                        manifest: None,
                     });
                     let _ = stream.cwd(&dir).await;
                 }

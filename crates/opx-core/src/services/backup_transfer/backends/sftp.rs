@@ -303,6 +303,7 @@ impl TransferBackend for SftpBackend {
                         modified_at,
                         has_manifest,
                         has_checksum,
+                        manifest: None,
                     });
                 }
             }

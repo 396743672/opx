@@ -230,7 +230,7 @@ test('remote restore commands go through the single @/utils/ipc entry', () => {
 
 test('remote-restore section renders loading / empty / error / success states with retry gating', () => {
   const src = read('../src/modules/settings/components/BackupSyncTab.vue')
-  const section = src.slice(src.indexOf('class="remote-restore"'), src.indexOf('class="save-bar"'))
+  const section = src.slice(src.indexOf('class="remote-restore"'), src.lastIndexOf('</template>'))
   assert.ok(section.includes('class="skeleton-list"'), '加载态必须有骨架')
   assert.ok(section.includes("$t('backupTransferRemoteNoBackup')"), '空态必须有 backupTransferRemoteNoBackup')
   assert.ok(section.includes('class="error-state"'), '错误态必须就地')
@@ -243,7 +243,7 @@ test('remote-restore section renders loading / empty / error / success states wi
 
 test('manual snapshot form covers every ManualSnapshotMeta field and keeps data on failure', () => {
   const src = read('../src/modules/settings/components/BackupSyncTab.vue')
-  const form = src.slice(src.indexOf('class="manual-meta"'), src.indexOf('class="restore-actions"'))
+  const form = src.slice(src.indexOf('class="manual-meta"'), src.indexOf('</section>'))
   for (const field of ['source_key', 'source_version', 'created_at', 'name', 'note']) {
     assert.ok(form.includes(`manualForm.${field}`), `手动补录缺少字段 ${field}`)
   }
@@ -355,11 +355,171 @@ test('fullmachine is a dedicated settings tab, not embedded in the backup-sync t
   assert.match(page, /TAB_KEYS = \[[^\]]*'fullmachine'/, 'URL ?tab= 必须接受 fullmachine')
   assert.ok(page.includes("{ key: 'fullmachine', label: t('fullmachineTab')"), 'tab 标签必须走 i18n key')
   const backupSync = read('../src/modules/settings/components/BackupSyncTab.vue')
-  assert.equal(backupSync.includes('fullmachine-snapshot'), false, '备份同步 tab 不得再嵌整机区')
-  assert.equal(backupSync.includes('fullmachine'), false, '备份同步 tab 不得残留整机引用')
+  assert.equal(backupSync.includes('fullmachine-snapshot'), false, '软件备份 tab 不得再嵌整机区')
+  assert.equal(backupSync.includes('FullmachineTab'), false, '软件备份 tab 不得引用整机组件')
+  assert.equal(backupSync.includes('downloadAndRestoreFullMachine'), false, '软件备份 tab 不得调整机还原命令')
+  assert.equal(backupSync.includes('fullmachine-progress'), false, '软件备份 tab 不得订阅整机进度事件')
+  assert.equal(backupSync.includes('fm-control'), false, '软件备份 tab 不得残留整机控件类名')
   const fullmachine = read('../src/modules/settings/components/FullmachineTab.vue')
   assert.ok(fullmachine.includes('class="fullmachine-tab"'), '整机 tab 必须有独立根类')
   for (const f of ['../src/locales/zh-CN.ts', '../src/locales/en-US.ts']) {
     assert.match(read(f), /fullmachineTab:/, `${f} 缺少 tab 名词条`)
   }
+})
+
+// ---------------- 备份信息架构修复（03-ia-fix-spec：目的地独立 tab + 整机多选 + 远端可读性） ----------------
+
+test('settings page exposes 7 tabs with backupDestinations as the first backup-group tab', () => {
+  const page = read('../src/modules/settings/pages/SettingsPage.vue')
+  const keys = page.slice(page.indexOf('const TAB_KEYS'), page.indexOf('const activeTab'))
+  const order = ['general', 'monitor', 'dns', 'security', 'backupDestinations', 'backupSync', 'fullmachine']
+  let prev = -1
+  for (const k of order) {
+    const at = keys.indexOf(`'${k}'`)
+    assert.ok(at > prev, `TAB_KEYS 缺少或顺序错误：${k}`)
+    prev = at
+  }
+  assert.ok(
+    page.includes("{ key: 'backupDestinations', label: t('backupDestinations'), icon: 'mdi:folder-network-outline' }"),
+    '备份目的地 tab 标签复用 backupDestinations + mdi:folder-network-outline',
+  )
+  assert.ok(page.includes('<BackupDestinationsTab v-if="activeTab === \'backupDestinations\'" />'), '必须挂载独立备份目的地 tab')
+  assert.ok(page.includes("provide('settingsSetTab', setSettingsTab)"), '跨 tab 引导用 provide settingsSetTab')
+  assert.ok(page.includes('function setSettingsTab(key: string)'), 'provide 的实现必须同步 activeTab')
+  // 旧 key 改名只改值（locale 由后端改），页面仍传 backupSyncTab
+  assert.ok(page.includes("{ key: 'backupSync', label: t('backupSyncTab'), icon: 'mdi:cloud-upload-outline' }"))
+})
+
+test('destination management lives in BackupDestinationsTab and BackupSyncTab is slimmed to remote restore only', () => {
+  const dest = read('../src/modules/settings/components/BackupDestinationsTab.vue')
+  for (const fn of ['saveAll', 'runTest', 'onAutoUpload', 'openAdd', 'openEdit', 'remove', 'onWizardSaved', 'load']) {
+    assert.ok(dest.includes(fn), `目的地 tab 缺少搬入的函数 ${fn}`)
+  }
+  assert.ok(dest.includes('DestinationWizard'), '向导必须挂在目的地 tab')
+  for (const key of ['backupDestinationsSaveHint', 'backupDestinationsUnsaved', 'backupDestinationsSave', 'backupDestinationsSaved']) {
+    assert.ok(dest.includes(key), `目的地 tab 缺少新 key ${key}`)
+  }
+  assert.ok(dest.includes('class="save-bar"'), '保存栏只在目的地 tab')
+  assert.equal(dest.includes('remote-restore'), false, '目的地 tab 不发起恢复')
+  assert.ok(dest.includes("from './destinationKind'"), 'kind 映射走共享纯函数')
+
+  const sync = read('../src/modules/settings/components/BackupSyncTab.vue')
+  for (const banned of ['save-bar', 'onAutoUpload', 'DestinationWizard', 'openAdd', 'runTest', 'class="policy"', 'backupSyncSave']) {
+    assert.equal(sync.includes(banned), false, `软件备份 tab 不应再含 ${banned}`)
+  }
+  assert.ok(sync.includes('class="remote-restore"'), '软件备份 tab 保留从远端恢复')
+})
+
+test('fullmachine upload destination picker is a keyboard-accessible checkbox list (no native multi-select)', () => {
+  const src = read('../src/modules/settings/components/FullmachineTab.vue')
+  assert.ok(src.includes('fm-dest-picker'), '必须使用 fieldset.fm-dest-picker')
+  assert.ok(src.includes('fm-dest-options'), '必须使用 fm-dest-options 列表')
+  assert.ok(src.includes('fm-dest-option'), '每行 fm-dest-option（label 包裹 checkbox）')
+  assert.ok(src.includes('type="checkbox"'), '必须用 input[type=checkbox]')
+  assert.ok(src.includes('is-checked'), '选中态类 is-checked')
+  assert.ok(src.includes('max-height: 180px'), '多目的地时封顶滚动')
+  assert.ok(src.includes('min-height: 36px'), '行最小高度 36px')
+  assert.equal(src.includes('select multiple'), false, '禁止保留原生多选')
+  assert.equal(src.includes('[multiple]'), false, '禁止保留 multi 选择器样式')
+  assert.equal(/\bmultiple\b/.test(src), false, '不得残留 multiple 字样（除注释外）')
+  // 选中态不能用不存在的 --color-primary-soft
+  assert.equal(src.includes('--color-primary-soft'), false, '禁止引用不存在的 CSS 变量')
+  assert.ok(src.includes('color-mix(in oklch, var(--color-primary) 6%, transparent)'), '选中底色用 6% 主色 mix')
+  assert.ok(src.includes(':focus-within'), '键盘焦点可见（契约 §3.2）')
+  assert.ok(src.includes(':has(input:focus-visible)'), 'checkbox 焦点整行可见')
+  // 面板单 style scoped，无重复标签与误粘块
+  assert.equal((src.match(/<style scoped>/g) || []).length, 1, '只允许一个 style scoped')
+  assert.equal(src.includes('.backup-sync-tab'), false, '不得残留误粘的备份同步 tab 样式')
+  assert.equal(src.includes('.save-hint'), false, '不得残留 save-hint 样式')
+  // 两个「选择备份目的地」文案区分
+  assert.ok(src.includes("$t('fullmachineUploadDestLabel')"), '上传区用 fullmachineUploadDestLabel')
+  assert.ok(src.includes("$t('fullmachineRestoreDestLabel')"), '还原区用 fullmachineRestoreDestLabel')
+  assert.ok(src.includes("$t('backupTransferSelectDestination')"), '还原下拉 placeholder 保持原 key')
+  // 0 目的地引导
+  assert.ok(src.includes("$t('fullmachineDestEmptyHint')") && src.includes('goBackupDestinations'), '0 目的地给出引导与跳转')
+  assert.ok(src.includes("inject<"), '跨 tab 跳转走 inject settingsSetTab')
+  assert.ok(src.includes("from './destinationKind'"), 'kind 映射走共享纯函数')
+})
+
+test('fullmachine redacted chip shows wording instead of a bare count and keeps field names in title', () => {
+  const src = read('../src/modules/settings/components/FullmachineTab.vue')
+  assert.ok(src.includes("$t('fullmachineRedactedCount', { n: s.redacted_fields.length })"), 'n>0 显示已移除敏感项 n 项')
+  assert.ok(src.includes("$t('fullmachineRedactedNone')"), '0 显示不含密钥')
+  assert.ok(src.includes('function redactedLabel('), 'aria-label 走 redactedLabel 纯函数')
+  assert.ok(src.includes(':title="s.redacted_fields.join(\', \')"'), 'title 保留字段名列表')
+})
+
+test('remote list renders manifest-derived software label, three-state badge and sidecar time', () => {
+  const src = read('../src/modules/settings/components/BackupSyncTab.vue')
+  assert.ok(src.includes('function softwareLabel('), '行主标题走 softwareLabel')
+  assert.ok(src.includes('function softwareDisplayName('), '显示名解析函数')
+  assert.ok(src.includes('m.source_key') && src.includes('m.source_version'), '字段绑定用嵌套 manifest 的 source_key/source_version')
+  assert.ok(src.includes("t('backupTransferSoftwareUnknown')"), '回退显示未知软件')
+  assert.ok(src.includes("t('fullmachineTab')"), '整机 manifest 显示整机备份（隔离后不可见，但映射保留）')
+  assert.ok(src.includes('manifest?.created_at ?? e.modified_at'), '时间优先 sidecar 创建时间')
+  assert.ok(src.includes('e.manifest ?? null'), 'IPC 边界归一化 manifest')
+  assert.ok(src.includes("$t('backupTransferMetaSourceSidecar')"), '有 manifest 徽标')
+  assert.ok(src.includes("$t('backupTransferMetaSourceUnreadable')"), '有文件读不出徽标')
+  assert.ok(src.includes("$t('backupTransferMetaSourceNone')"), '无元数据徽标')
+  assert.ok(src.includes('chip-warn'), '无 manifest 徽标区分样式')
+  assert.ok(src.includes('shortName('), '快照名 chip 省略号')
+  assert.ok(src.includes("$t('backupTransferRestoreSourceDest')"), '目的地下拉 label 用新 key')
+})
+
+test('remote list isolates fullmachine packages and auto-matches installed instances by key+version', () => {
+  const src = read('../src/modules/settings/components/BackupSyncTab.vue')
+  assert.ok(src.includes('isFullmachineEntry'), '软件备份列表过滤整机包')
+  assert.ok(src.includes('.filter((e) => !isFullmachineEntry(e))'), '排除整机包')
+  const fm = read('../src/modules/settings/components/FullmachineTab.vue')
+  assert.ok(fm.includes('isFullmachineEntry'), '整机列表只留整机包')
+  const model = read('../src/models/backupTransfer.ts')
+  assert.ok(model.includes('export interface RemoteManifestSummary'), 'TS 模型增量')
+  for (const f of ['schema_version', 'installed_id', 'source_key', 'source_version', 'major_version', 'created_at', 'is_fullmachine']) {
+    assert.ok(model.includes(`${f}:`), `RemoteManifestSummary 缺字段 ${f}`)
+  }
+  assert.ok(model.includes('manifest: RemoteManifestSummary | null'), 'RemoteBackupEntry.manifest 可空')
+  assert.ok(model.includes('export function isFullmachineEntry('), '整机分类双条件纯函数')
+
+  assert.ok(src.includes('function pickAutoTarget('), '自动匹配纯函数')
+  assert.ok(src.includes('function versionDiffHint('), '版本差异提示纯函数')
+  assert.ok(src.includes('applyAutoMatch()'), '自动匹配落地')
+  assert.ok(src.includes('const targetTouched = ref(false)'), '手选保护标记')
+  assert.ok(src.includes('function onTargetChange()'), '手改只挂标记')
+  assert.ok(src.includes("t('backupTransferVersionDiffHint'"), '异版本提示文案 key')
+  assert.ok(src.includes("t('backupTransferAutoMatched')"), '自动匹配成功提示 key')
+  assert.ok(src.includes('role="status"'), '匹配提示可被读屏播报')
+  assert.ok(src.includes('watch(') && src.includes('() => restoreRemoteKey.value'), '换行用 watch 重置并重算')
+  assert.ok(src.includes('if (!targetTouched.value) applyAutoMatch()'), '手改后刷新不覆盖')
+  assert.ok(src.includes("$t('fullmachineDestEmptyHint')") && src.includes('goBackupDestinations'), '0 目的地引导')
+})
+
+test('deep link from upload dialog lands on backupDestinations and old save keys lose all consumers', () => {
+  const dlg = read('../src/modules/software-manager/components/UploadTargetDialog.vue')
+  assert.ok(dlg.includes("tab: 'backupDestinations'"), '管理目的地必须落在备份目的地 tab')
+  assert.equal(dlg.includes("tab: 'backupSync'"), false, '不得再跳软件备份 tab')
+
+  const files = [
+    '../src/modules/settings/pages/SettingsPage.vue',
+    '../src/modules/settings/components/BackupDestinationsTab.vue',
+    '../src/modules/settings/components/BackupSyncTab.vue',
+    '../src/modules/settings/components/FullmachineTab.vue',
+    '../src/modules/settings/components/DestinationWizard.vue',
+    '../src/modules/software-manager/components/UploadTargetDialog.vue',
+  ]
+  for (const f of files) {
+    const src = read(f)
+    for (const dead of ['backupSyncSaveHint', 'backupSyncSave', 'backupSyncSaved', 'backupSyncUnsaved']) {
+      assert.equal(src.includes(dead), false, `${f} 仍引用将被删除的旧 key ${dead}`)
+    }
+  }
+  const fm = read('../src/modules/settings/components/FullmachineTab.vue')
+  assert.ok(fm.includes("$t('save')"), '定时整机基线保存按钮复用通用 save key')
+  assert.ok(fm.includes("toast(t('fullmachineScheduleSaved'), 'ok')"), '定时保存成功提示走 fullmachineScheduleSaved')
+})
+
+test('duplicate kindLabelKey mapping is extracted to one pure module', () => {
+  const shared = read('../src/modules/settings/components/destinationKind.ts')
+  assert.ok(shared.includes('export function kindLabelKey('), '导出纯函数')
+  assert.ok(shared.includes('backupTransferKind'), '映射到既有 key 前缀')
+  assert.equal(shared.includes('ref('), false, '不得带状态')
 })

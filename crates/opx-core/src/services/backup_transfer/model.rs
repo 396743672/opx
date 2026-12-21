@@ -382,6 +382,34 @@ pub struct RemoteBackupEntry {
     pub modified_at: Option<String>,
     pub has_manifest: bool,
     pub has_checksum: bool,
+    /// sidecar 解析成功才有；`has_manifest == true` 且本字段为 None = 「有文件但读不出」。
+    /// 加法变更：旧 JSON 缺该字段反序列化为 `None`（IA-fix §1.2）。
+    #[serde(default)]
+    pub manifest: Option<RemoteManifestSummary>,
+}
+
+/// 从 `<snapshot_id>.manifest.json` sidecar 读出的最小摘要（供列表展示与实例匹配）。
+/// 仅展示/分类用：**绝不参与本地落点**（落点永远只由已校验的 snapshot_id 构造）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteManifestSummary {
+    /// sidecar 的 schema_version（产出本结构前已校验 == 1）
+    pub schema_version: u32,
+    /// 上传时的来源实例 id；整机包恒为 `__fullmachine__`。仅溯源/分类，不参与落点
+    pub installed_id: String,
+    /// 来源软件 key（整机包恒为 `fullmachine`）；与 InstalledSoftware.key 同源，用于匹配
+    pub source_key: String,
+    /// 来源软件版本（与快照 source_version 逐字一致）
+    pub source_version: String,
+    /// 由 source_version 解析的主版本号；解析不出为 None
+    pub major_version: Option<u32>,
+    /// 快照创建时间（RFC3339，来自 sidecar，**优先于文件 mtime**）
+    pub created_at: String,
+    /// 快照名（用户命名，可空）
+    pub name: Option<String>,
+    /// 备注（可空）
+    pub note: Option<String>,
+    /// 派生分类：installed_id == "__fullmachine__" 或 source_key == "fullmachine"
+    pub is_fullmachine: bool,
 }
 
 impl RemoteBackupEntry {
@@ -394,6 +422,8 @@ impl RemoteBackupEntry {
         e.size_bytes = 0;
         e.has_manifest = false;
         e.has_checksum = false;
+        // 派生条目 clone 自父条目：显式清零，避免「sidecar 条目也声称有 manifest」
+        e.manifest = None;
         e
     }
 
@@ -406,6 +436,8 @@ impl RemoteBackupEntry {
         e.size_bytes = 0;
         e.has_manifest = false;
         e.has_checksum = false;
+        // 派生条目 clone 自父条目：显式清零（同上）
+        e.manifest = None;
         e
     }
 }
@@ -669,6 +701,7 @@ mod tests {
             modified_at: None,
             has_manifest: true,
             has_checksum: true,
+            manifest: None,
         };
         assert_eq!(
             e.checksum_entry().key,
@@ -682,5 +715,77 @@ mod tests {
             validate_remote_key(&e.manifest_entry().key).unwrap().1,
             RemoteEntryKind::ManifestSidecar
         );
+    }
+
+    #[test]
+    fn sidecar_entries_drop_parent_manifest() {
+        // 派生条目 clone 自父条目：必须显式清零 manifest，否则「sidecar 条目也声称有 manifest」
+        let mut e = RemoteBackupEntry {
+            key: "2026/12/17/20261217_093104.zip".into(),
+            snapshot_id: "20261217_093104".into(),
+            filename: "20261217_093104.zip".into(),
+            kind: RemoteEntryKind::SnapshotZip,
+            size_bytes: 10,
+            modified_at: None,
+            has_manifest: true,
+            has_checksum: true,
+            manifest: None,
+        };
+        e.manifest = Some(RemoteManifestSummary {
+            schema_version: 1,
+            installed_id: "inst-1".into(),
+            source_key: "nginx".into(),
+            source_version: "1.24".into(),
+            major_version: Some(1),
+            created_at: "2026-12-17T09:31:04+08:00".into(),
+            name: None,
+            note: None,
+            is_fullmachine: false,
+        });
+        assert!(e.checksum_entry().manifest.is_none());
+        assert!(e.manifest_entry().manifest.is_none());
+        // 父条目本身不受影响（clone，不是移动）
+        assert!(e.manifest.is_some());
+    }
+
+    #[test]
+    fn old_json_without_manifest_field_deserializes_to_none() {
+        // 旧 JSON 夹具无 manifest 字段 → 按 None 兼容（§1.2 序列化兼容性，T-12）
+        let raw = r#"{"key":"2026/12/17/20261217_093104.zip","snapshot_id":"20261217_093104","filename":"20261217_093104.zip","kind":"snapshot_zip","size_bytes":10,"modified_at":null,"has_manifest":true,"has_checksum":true}"#;
+        let e: RemoteBackupEntry = serde_json::from_str(raw).unwrap();
+        assert!(e.manifest.is_none());
+        assert_eq!(e.snapshot_id, "20261217_093104");
+        assert!(e.has_manifest);
+    }
+
+    #[test]
+    fn manifest_summary_serde_uses_contract_field_names() {
+        let s = RemoteManifestSummary {
+            schema_version: 1,
+            installed_id: "inst-1".into(),
+            source_key: "mysql".into(),
+            source_version: "8.4.11".into(),
+            major_version: Some(8),
+            created_at: "2026-12-17T09:31:04+08:00".into(),
+            name: Some("before upgrade".into()),
+            note: None,
+            is_fullmachine: false,
+        };
+        let v: serde_json::Value = serde_json::to_value(&s).unwrap();
+        for k in [
+            "schema_version",
+            "installed_id",
+            "source_key",
+            "source_version",
+            "major_version",
+            "created_at",
+            "name",
+            "note",
+            "is_fullmachine",
+        ] {
+            assert!(v.get(k).is_some(), "契约字段缺失: {k}");
+        }
+        assert_eq!(v.as_object().unwrap().len(), 9, "字段数必须与契约一致");
+        assert_eq!(serde_json::from_value::<RemoteManifestSummary>(v).unwrap(), s);
     }
 }

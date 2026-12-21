@@ -933,6 +933,7 @@ impl BaiduBackend {
                 modified_at,
                 has_manifest: all.contains(&manifest_path),
                 has_checksum: all.contains(&checksum_path),
+                manifest: None,
             });
         }
         entries.sort_by(|a, b| b.snapshot_id.cmp(&a.snapshot_id));

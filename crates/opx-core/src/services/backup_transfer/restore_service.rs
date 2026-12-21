@@ -21,23 +21,35 @@ use super::model::{
     validate_remote_key, Destination, DownloadResult, ManualSnapshotMeta, ManifestSource,
     RemoteBackupEntry, RemoteEntryKind, Secret,
 };
+use super::restore_enrich::enrich_manifests;
 use super::restore_support::{
     checksum_or_missing, cleanup_staging, completed, ensure_installed, parse_manifest_sidecar,
     phase, resolve_cred, resolve_dest, spawn_progress, stop_progress, verify_digest,
 };
 use super::service::{snapshot_zip_path, TransferService};
 
-/// 命令 `list_remote_backups`：列远端 `<snapshot_id>.zip`。
+/// 命令 `list_remote_backups`：列远端 `<snapshot_id>.zip`（含 sidecar 摘要补读）。
+///
+/// 错误语义严格分两段（IA-fix §1.4）：段 1 列远端失败照旧上抛；段 2 补读 sidecar
+/// **永不返回 Err**（读不到只是该行 `manifest = None`）。
 pub async fn list_remote_backups(
     svc: &TransferService,
     dest_id: &str,
 ) -> Result<Vec<RemoteBackupEntry>, TransferError> {
+    // 段 1（原样保留，错误照旧上抛）：列远端
     let dest = resolve_dest(svc, dest_id).await?;
     let backend = svc.inner.backends.get(&dest.kind)?;
     let cred = resolve_cred(svc, &dest)?;
-    tokio::time::timeout(Duration::from_secs(15), backend.list_remote(&dest, cred.as_ref()))
-        .await
-        .map_err(|_| TransferError::Timeout)?
+    let mut entries = tokio::time::timeout(
+        Duration::from_secs(15),
+        backend.list_remote(&dest, cred.as_ref()),
+    )
+    .await
+    .map_err(|_| TransferError::Timeout)??;
+
+    // 段 2（新增，绝不 Err）：补读 sidecar 摘要供列表展示与实例匹配
+    enrich_manifests(backend.as_ref(), &dest, cred.as_ref(), &mut entries).await;
+    Ok(entries)
 }
 
 /// 命令 `download_remote_backup` 的 core 实现：校验顺序钉死，失败绝不落半截 zip。
@@ -135,6 +147,7 @@ async fn download_inner(
         modified_at: None,
         has_manifest: true,
         has_checksum: true,
+        manifest: None,
     };
 
     // 1. 先取校验 sidecar（缺失即拒绝，无校验基线）

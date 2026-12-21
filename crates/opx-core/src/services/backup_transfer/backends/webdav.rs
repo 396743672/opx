@@ -284,6 +284,7 @@ impl TransferBackend for WebdavBackend {
                 modified_at: None, // WebDAV 服务端最后修改时间格式各异，MVP 不强求
                 has_manifest: manifest_key.is_some_and(|k| all.contains(&k)),
                 has_checksum: all.contains(&checksum_key),
+                manifest: None,
             });
         }
         entries.sort_by(|a, b| b.snapshot_id.cmp(&a.snapshot_id));

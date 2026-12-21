@@ -142,7 +142,7 @@ async function load() {
 
 function manage() {
   emit('close')
-  void router.push({ path: '/settings', query: { tab: 'backupSync' } })
+  void router.push({ path: '/settings', query: { tab: 'backupDestinations' } })
 }
 
 async function submit() {

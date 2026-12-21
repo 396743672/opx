@@ -1,10 +1,12 @@
 <script setup lang="ts">
 // 整机快照与灾难还原（01-spec §7.3 / 02-ui-design §3）：从设置页独立 tab 进入。
 // 立即执行命令，不进全局 settings watch / save-bar；目的地列表自身加载。
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, inject, onMounted, onUnmounted, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { Icon } from '@iconify/vue'
 import { useI18n } from 'vue-i18n'
 import SwitchBtn from '@/components/SwitchBtn.vue'
+import { kindLabelKey } from './destinationKind'
 import { listen, isDesktop, type UnlistenFn } from '@/utils/transport'
 import { translateError } from '@/utils/i18nError'
 import { formatBytes } from '@/utils/format'
@@ -17,6 +19,7 @@ import {
   listFullMachineSnapshots, setFullMachineSchedule, uploadFullMachineSnapshot,
 } from '@/api/fullmachine'
 import { listDestinations, listRemoteBackups } from '@/api/backupTransfer'
+import { isFullmachineEntry } from '@/models/backupTransfer'
 import type {
   FullMachineCompleted, FullMachinePhase, FullMachineProgress,
   FullMachineRestoreResult, FullMachineSchedule, FullMachineSnapshotMeta,
@@ -24,6 +27,10 @@ import type {
 import type { Destination, RemoteBackupEntry } from '@/models/backupTransfer'
 
 const { t } = useI18n()
+const route = useRoute()
+const router = useRouter()
+/** 跨 tab 引导：SettingsPage provide 的 setTab；脱离父级时降级 router.push */
+const settingsSetTab = inject<((key: string) => void) | null>('settingsSetTab', null)
 const destinations = ref<Destination[]>([])
 
 type FmBusy = 'creating' | 'uploading' | 'restoring'
@@ -80,9 +87,25 @@ function formatFmSize(n: number): string {
   return n > 0 ? formatBytes(n) : '—'
 }
 
-/** 远端整机包：只列 fullmachine/ 前缀的 snapshot_zip（§5.2），key 对前端不透明。 */
+/** 脱敏字段 chip 的可读文案：0 → 不含密钥；n>0 → 已移除敏感项 n 项。 */
+function redactedLabel(s: FullMachineSnapshotMeta): string {
+  return s.redacted_fields.length
+    ? t('fullmachineRedactedCount', { n: s.redacted_fields.length })
+    : t('fullmachineRedactedNone')
+}
+
+/** 跨 tab 跳「备份目的地」：优先父级注入的 setTab（同页切换同步 activeTab），否则改 URL query。 */
+function goBackupDestinations() {
+  if (settingsSetTab) {
+    settingsSetTab('backupDestinations')
+    return
+  }
+  void router.push({ path: '/settings', query: { ...route.query, tab: 'backupDestinations' } })
+}
+
+/** 远端整机包：snapshot_zip 且属于整机（manifest 派生字段 或 旧 fullmachine/ 前缀双条件）。 */
 const fmRemoteRows = computed(() => fmRemoteEntries.value.filter(
-  (e) => e.kind === 'snapshot_zip' && e.key.startsWith('fullmachine/'),
+  (e) => e.kind === 'snapshot_zip' && isFullmachineEntry(e),
 ))
 
 /** 总量未知时对数字节推进、封顶 95%；只有 done / completed(Succeeded) 才 100%，不除零。 */
@@ -266,7 +289,7 @@ async function saveFullMachineSchedule() {
   try {
     // keep_count / dest_ids 原样透传，不露出、不置空（02-ui-design §5）
     fmSchedule.value = await setFullMachineSchedule({ ...fmSchedule.value, interval_hours: Math.floor(hours), version: 1 })
-    toast(t('backupSyncSaved'), 'ok')
+    toast(t('fullmachineScheduleSaved'), 'ok')
   } catch (e) {
     fmScheduleError.value = translate(String(e))
   } finally {
@@ -350,8 +373,11 @@ onUnmounted(() => {
               <span class="dest-name">{{ s.name || s.id }}</span>
               <span v-if="s.name" class="mono dest-id" :title="s.id">{{ s.id }}</span>
               <span class="kind-chip">OPX {{ s.opx_version }}</span>
-              <span class="kind-chip" :title="s.redacted_fields.join(', ')">
-                <Icon icon="mdi:shield-lock-outline" /> {{ s.redacted_fields.length }}
+              <span class="kind-chip" :title="s.redacted_fields.join(', ')" :aria-label="redactedLabel(s)">
+                <Icon icon="mdi:shield-lock-outline" />
+                {{ s.redacted_fields.length
+                  ? $t('fullmachineRedactedCount', { n: s.redacted_fields.length })
+                  : $t('fullmachineRedactedNone') }}
               </span>
             </div>
             <div class="dest-meta">
@@ -375,12 +401,35 @@ onUnmounted(() => {
         </div>
 
         <div class="fm-control">
-          <label class="field">
-            <span>{{ $t('backupTransferSelectDestination') }}</span>
-            <select v-model="fmUploadDestIds" multiple size="2" :disabled="fmState !== 'idle'">
-              <option v-for="d in destinations" :key="d.id" :value="d.id">{{ d.name }}</option>
-            </select>
-          </label>
+          <fieldset class="fm-dest-picker" :disabled="fmState !== 'idle'">
+            <legend class="field-label">
+              {{ $t('fullmachineUploadDestLabel') }}
+              <span v-if="fmUploadDestIds.length" class="kind-chip tnum">{{ fmUploadDestIds.length }}</span>
+            </legend>
+
+            <p v-if="destinations.length === 0" class="section-desc fm-dest-empty">
+              {{ $t('fullmachineDestEmptyHint') }}
+              <button class="btn btn-sm" type="button" @click="goBackupDestinations">{{ $t('addDestination') }}</button>
+            </p>
+
+            <div v-else class="fm-dest-options" role="group" :aria-label="$t('fullmachineUploadDestLabel')">
+              <label
+                v-for="d in destinations"
+                :key="d.id"
+                class="fm-dest-option"
+                :class="{ 'is-checked': fmUploadDestIds.includes(d.id) }"
+              >
+                <input
+                  v-model="fmUploadDestIds"
+                  type="checkbox"
+                  :value="d.id"
+                  :disabled="fmState !== 'idle'"
+                />
+                <span class="fm-dest-name" :title="d.name">{{ d.name }}</span>
+                <span class="kind-chip">{{ $t(kindLabelKey(d.kind)) }}</span>
+              </label>
+            </div>
+          </fieldset>
           <button class="btn" :disabled="fmState !== 'idle' || !fmUploadSnapshotId || !fmUploadDestIds.length" @click="uploadFullMachine">
             <Icon v-if="fmState === 'uploading'" icon="mdi:refresh" class="spinning" />
             <Icon v-else icon="mdi:cloud-upload-outline" />
@@ -392,7 +441,7 @@ onUnmounted(() => {
         <div class="fm-control">
           <div class="restore-selects">
             <label class="field">
-              <span>{{ $t('backupTransferSelectDestination') }}</span>
+              <span>{{ $t('fullmachineRestoreDestLabel') }}</span>
               <select v-model="fmRestoreDestId" :disabled="fmState !== 'idle'" @change="onFmRestoreDestChange">
                 <option value="">{{ $t('backupTransferSelectDestination') }}</option>
                 <option v-for="d in destinations" :key="d.id" :value="d.id">{{ d.name }}</option>
@@ -461,7 +510,7 @@ onUnmounted(() => {
         <div class="restore-actions">
           <button class="btn btn-sm" :disabled="fmScheduleSaving" @click="saveFullMachineSchedule">
             <Icon v-if="fmScheduleSaving" icon="mdi:refresh" class="spinning" />
-            {{ $t('backupSyncSave') }}
+            {{ $t('save') }}
           </button>
         </div>
       </details>
@@ -471,10 +520,13 @@ onUnmounted(() => {
 
 <style scoped>
 .fullmachine-tab { display: flex; flex-direction: column; gap: 12px; padding: 12px 20px 20px; container-type: inline-size; }
-<style scoped>
-.backup-sync-tab { display: flex; flex-direction: column; gap: 12px; padding: 12px 20px 20px; container-type: inline-size; }
-.save-hint { display: flex; align-items: center; gap: 8px; padding: 8px 12px; font-size: 12px; border-radius: var(--radius-md); background: var(--color-muted); color: var(--color-muted-foreground); }
-.save-hint svg { width: 14px; height: 14px; flex: none; }
+.fullmachine-snapshot { display: flex; flex-direction: column; gap: 12px; padding-top: 12px; border-top: 1px solid var(--color-border); }
+.section-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.section-title { font-size: 15px; font-weight: 500; color: var(--color-foreground); }
+.section-desc { font-size: 12px; color: var(--color-muted-foreground); margin-top: 2px; }
+.empty-state, .error-state { display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 24px 0; font-size: 13px; color: var(--color-muted-foreground); text-align: center; }
+.error-state { color: var(--color-destructive); }
+.error-state svg { width: 20px; height: 20px; }
 .warn-banner { display: flex; align-items: flex-start; gap: 8px; padding: 8px 12px; font-size: 12px; line-height: 1.5; border-radius: var(--radius-md); background: color-mix(in oklch, var(--color-warning) 12%, transparent); color: var(--color-warning); }
 .warn-banner svg { width: 16px; height: 16px; flex: none; }
 .dest-row { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: flex-start; padding: 12px 0; min-height: 44px; }
@@ -482,10 +534,10 @@ onUnmounted(() => {
 .dest-main { flex: 1 1 280px; min-width: 0; }
 .dest-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .dest-name { font-size: 13px; color: var(--color-foreground); }
+.kind-chip { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; padding: 2px 8px; border-radius: var(--radius-sm); background: color-mix(in oklch, var(--color-primary) 12%, transparent); color: var(--color-primary); white-space: nowrap; }
+.kind-chip svg { width: 12px; height: 12px; flex: none; }
 .dest-meta { display: flex; gap: 4px 12px; flex-wrap: wrap; margin-top: 4px; font-size: 11px; color: var(--color-muted-foreground); }
 .test-error { font-size: 11px; color: var(--color-destructive); overflow-wrap: anywhere; max-width: 280px; }
-.error-state { color: var(--color-destructive); }
-.error-state svg { width: 20px; height: 20px; }
 .skeleton-list { display: flex; flex-direction: column; }
 .skeleton-row { display: flex; align-items: center; gap: 12px; padding: 12px 0; border-bottom: 1px solid var(--color-border); }
 .sk-badge, .sk-lines, .sk-switch { display: block; background: var(--color-muted); border-radius: var(--radius-sm); animation: pulse 1.2s ease-in-out infinite; }
@@ -499,20 +551,31 @@ onUnmounted(() => {
 .field { display: flex; flex-direction: column; gap: 4px; min-width: 0; font-size: 12px; color: var(--color-muted-foreground); }
 .field select, .field input { height: 32px; min-width: 0; padding: 0 8px; font-size: 13px; color: var(--color-foreground); background: var(--color-card); border: 1px solid var(--color-border); border-radius: var(--radius-md); }
 .field input[type='datetime-local'] { padding-right: 4px; }
+.field-label { padding: 0; }
 .download-progress { display: flex; flex-direction: column; gap: 8px; padding: 8px 12px; border-radius: var(--radius-md); background: var(--color-muted); }
 .progress-line { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 12px; color: var(--color-muted-foreground); }
 .progress-track { height: 4px; flex: 1; border-radius: 999px; background: var(--color-border); overflow: hidden; }
 .progress-fill { height: 100%; border-radius: 999px; background: var(--color-primary); transition: width 150ms ease; }
-.field-error { font-size: 11px; color: var(--color-destructive); overflow-wrap: anywhere; }
-.fullmachine-snapshot { display: flex; flex-direction: column; gap: 12px; padding-top: 12px; border-top: 1px solid var(--color-border); }
 .fullmachine-snapshot .dest-row.selected { background: color-mix(in oklch, var(--color-primary) 6%, transparent); border-radius: var(--radius-md); }
 .fullmachine-snapshot .dest-row input[type='radio'] { flex: none; width: 16px; height: 16px; accent-color: var(--color-primary); }
-.fullmachine-snapshot .dest-title .kind-chip svg { width: 12px; height: 12px; flex: none; }
 .dest-id { font-size: 11px; color: var(--color-muted-foreground); }
 .roots { overflow-wrap: anywhere; }
 .fm-controls { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; align-items: start; }
 .fm-control { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
-.fm-control select[multiple] { height: auto; min-height: 64px; padding: 4px 8px; }
+.btn-sm { height: 28px; padding: 0 8px; font-size: 12px; }
+/* 上传目的地多选：fieldset + checkbox 列表（原生键盘/读屏语义；选中态不靠颜色单一信号） */
+.fm-dest-picker { border: 0; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.fm-dest-picker .field-label { display: flex; align-items: center; gap: 8px; padding: 0; font-size: 12px; color: var(--color-muted-foreground); }
+.fm-dest-options { display: flex; flex-direction: column; gap: 4px; max-height: 180px; overflow-y: auto; padding-right: 2px; }
+.fm-dest-option { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 8px; border: 1px solid var(--color-border); border-radius: var(--radius-md); background: var(--color-card); font-size: 13px; color: var(--color-foreground); cursor: pointer; }
+.fm-dest-option:hover { border-color: color-mix(in oklch, var(--color-primary) 40%, var(--color-border)); }
+.fm-dest-option.is-checked { border-color: var(--color-primary); background: color-mix(in oklch, var(--color-primary) 6%, transparent); }
+.fm-dest-option input[type='checkbox'] { flex: 0 0 16px; width: 16px; height: 16px; margin: 0; accent-color: var(--color-primary); }
+.fm-dest-option:focus-within { outline: 2px solid var(--color-primary); outline-offset: 2px; }
+.fm-dest-option:has(input:focus-visible) { outline: 2px solid var(--color-primary); outline-offset: 2px; }
+.fm-dest-picker:disabled .fm-dest-option, .fm-dest-option.is-disabled { cursor: not-allowed; opacity: 0.6; }
+.fm-dest-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fm-dest-empty { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0; }
 .fullmachine-snapshot .restore-selects { grid-template-columns: 1fr; }
 .fm-notice { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--color-success); overflow-wrap: anywhere; }
 .fm-notice svg { width: 12px; height: 12px; flex: none; }
@@ -520,6 +583,8 @@ onUnmounted(() => {
 .fm-schedule-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: end; margin-top: 8px; }
 .fm-schedule-grid .field input { width: 100%; }
 .fm-schedule .section-desc { margin-top: 4px; }
+.restore-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.restore-actions svg { width: 14px; height: 14px; }
 @container (max-width: 760px) {
   .fm-controls, .fm-schedule-grid { grid-template-columns: 1fr; }
 }

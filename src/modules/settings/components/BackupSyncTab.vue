@@ -1,90 +1,5 @@
 <template>
   <div class="backup-sync-tab">
-    <!-- 两套保存心智的视觉区分：本 tab 固定提示 + 底部保存按钮，字段不进全局 settings/watch -->
-    <div class="save-hint">
-      <Icon icon="mdi:information-outline" />
-      <span>{{ $t('backupSyncSaveHint') }}</span>
-    </div>
-
-    <div v-if="degraded" class="warn-banner">
-      <Icon icon="mdi:alert-outline" />
-      <span>{{ $t('credentialDegradedBanner') }}</span>
-    </div>
-
-    <div class="section-head">
-      <div>
-        <h3 class="section-title">{{ $t('backupDestinations') }}</h3>
-        <p class="section-desc">{{ $t('backupDestinationsDesc') }}</p>
-      </div>
-      <button v-if="isDesktop" class="btn primary" @click="openAdd">
-        <Icon icon="mdi:plus" /> {{ $t('addDestination') }}
-      </button>
-      <span v-else class="desktop-only">{{ $t('backupTransferDesktopOnly') }}</span>
-    </div>
-
-    <div v-if="loading" class="skeleton-list" aria-hidden="true">
-      <div v-for="n in 3" :key="n" class="skeleton-row">
-        <span class="sk-badge" /><span class="sk-lines" /><span class="sk-switch" />
-      </div>
-    </div>
-    <div v-else-if="loadError" class="error-state">
-      <Icon icon="mdi:alert-circle-outline" />
-      <span>{{ loadError }}</span>
-      <button class="btn" @click="load"><Icon icon="mdi:refresh" /> {{ $t('backupTransferRefresh') }}</button>
-    </div>
-    <div v-else-if="destinations.length === 0" class="empty-state">
-      <p>{{ $t('noDestinations') }}</p>
-      <button v-if="isDesktop" class="btn primary" @click="openAdd"><Icon icon="mdi:plus" /> {{ $t('addDestination') }}</button>
-    </div>
-    <div v-else class="dest-list divide-y divide-border">
-      <div v-for="d in destinations" :key="d.id" class="dest-row" :class="{ dimmed: !d.enabled }">
-        <div class="dest-main">
-          <div class="dest-title">
-            <span class="dest-name">{{ d.name }}</span>
-            <span class="kind-chip">{{ $t(kindLabelKey(d.kind)) }}</span>
-            <span v-if="d.cloud_provider" class="kind-chip">{{ d.cloud_provider === 'baidu' ? $t('backupTransferKindBaidu') : d.cloud_provider }}</span>
-          </div>
-          <div class="dest-meta">
-            <span class="mono address" :title="addressOf(d)">{{ addressOf(d) }}</span>
-            <span class="instances" :title="instanceNames(d)">{{ instanceSummary(d) }}</span>
-            <span>{{ $t('keepCount', { n: d.keep_count }) }}</span>
-          </div>
-        </div>
-
-        <div class="dest-side">
-          <div class="status-line">
-            <span class="dot" :class="credClass(d)" />
-            <span>{{ $t(credLabelKey(d)) }}</span>
-            <span class="sep">·</span>
-            <span class="dot" :class="testClass(d)" />
-            <span>{{ testLabel(d) }}</span>
-          </div>
-          <div v-if="testError(d)" class="test-error">{{ testError(d) }}</div>
-          <div class="row-actions">
-            <label class="auto-switch">
-              <SwitchBtn v-if="isDesktop" :model-value="d.auto_upload" @update:model-value="(v) => onAutoUpload(d, v)" />
-              <span class="readonly-switch" :class="{ on: d.auto_upload }" aria-hidden="true" v-else />
-              <span>{{ d.auto_upload ? $t('autoUpload') : $t('manualOnly') }}</span>
-            </label>
-            <button v-if="isDesktop" class="btn btn-sm" :disabled="!!testing[d.id]" @click="runTest(d)">
-              <Icon v-if="!testing[d.id]" icon="mdi:link-variant" />
-              <Icon v-else icon="mdi:refresh" class="spinning" />
-              {{ $t('testConnection') }}
-            </button>
-            <button v-if="isDesktop" class="btn btn-sm" @click="openEdit(d)"><Icon icon="mdi:pencil" /> {{ $t('editDestination') }}</button>
-            <button v-if="isDesktop" class="btn btn-sm danger" @click="remove(d)"><Icon icon="mdi:delete-outline" /> {{ $t('deleteDestination') }}</button>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <details class="policy">
-      <summary>{{ $t('backupTransferPolicy') }}</summary>
-      <div v-if="policy" class="policy-grid">
-        <div v-for="p in policyRows" :key="p.key"><span>{{ p.key }}</span><code>{{ p.value }}</code></div>
-      </div>
-    </details>
-
     <!-- 从远端恢复（04 Spec D2）：整区桌面独占；下载是即时动作，不进 destinations.json、不进保存心智 -->
     <section v-if="isDesktop" class="remote-restore">
       <div class="section-head">
@@ -94,80 +9,121 @@
         </div>
       </div>
 
-      <div class="restore-selects">
-        <label class="field">
-          <span>{{ $t('backupTransferSelectDestination') }}</span>
-          <select v-model="restoreDestId" :disabled="downloading" @change="onRestoreDestChange">
-            <option value="">{{ $t('backupTransferSelectDestination') }}</option>
-            <option v-for="d in destinations" :key="d.id" :value="d.id">{{ d.name }}</option>
-          </select>
-        </label>
-        <label class="field">
-          <span>{{ $t('backupTransferSelectRemoteBackup') }}</span>
-          <select v-model="restoreRemoteKey" :disabled="downloading || remoteLoading || !restoreDestId">
-            <option value="">{{ $t('backupTransferSelectRemoteBackup') }}</option>
-            <option v-for="r in remoteRows" :key="r.key" :value="r.key">{{ r.filename }}</option>
-          </select>
-        </label>
-        <label class="field">
-          <span>{{ $t('backupTransferSelectTargetInstance') }}</span>
-          <select v-model="targetInstalledId" :disabled="downloading">
-            <option value="">{{ $t('backupTransferSelectTargetInstance') }}</option>
-            <option v-for="i in instances" :key="i.id" :value="i.id">{{ i.name }} · {{ i.version }}</option>
-          </select>
-        </label>
+      <!-- 0 个目的地：指路「备份目的地」tab，不给空下拉 -->
+      <div v-if="destinations.length === 0" class="empty-state">
+        <p>{{ $t('fullmachineDestEmptyHint') }}</p>
+        <button class="btn" type="button" @click="goBackupDestinations">{{ $t('addDestination') }}</button>
       </div>
 
-      <!-- 加载：骨架，形状对齐 .dest-row（一个页面一种加载处理） -->
-      <div v-if="remoteLoading" class="skeleton-list" aria-hidden="true">
-        <div v-for="n in 3" :key="n" class="skeleton-row">
-          <span class="sk-badge" /><span class="sk-lines" /><span class="sk-switch" />
+      <template v-else>
+        <div class="restore-field">
+          <label class="field">
+            <span>{{ $t('backupTransferRestoreSourceDest') }}</span>
+            <select v-model="restoreDestId" :disabled="downloading" @change="onRestoreDestChange">
+              <option value="">{{ $t('backupTransferSelectDestination') }}</option>
+              <option v-for="d in destinations" :key="d.id" :value="d.id">{{ d.name }}</option>
+            </select>
+          </label>
         </div>
-      </div>
 
-      <!-- 错误：就地保留已选项；仅可重试类（Unreachable/Timeout）给「重试」 -->
-      <div v-else-if="remoteError" class="error-state">
-        <Icon icon="mdi:alert-circle-outline" />
-        <span>{{ remoteError }}</span>
-        <button v-if="remoteRetryable" class="btn" @click="loadRemoteBackups">
-          <Icon icon="mdi:refresh" /> {{ $t('backupTransferRetry') }}
-        </button>
-      </div>
-
-      <!-- 未选目的地：不谎报「无备份」 -->
-      <div v-else-if="!restoreDestId" class="empty-state">
-        <p>{{ $t('backupTransferSelectDestination') }}</p>
-      </div>
-
-      <!-- 空：不显示裸空列表，主按钮禁用 -->
-      <div v-else-if="remoteRows.length === 0" class="empty-state">
-        <p>{{ $t('backupTransferRemoteNoBackup') }}</p>
-        <button class="btn" @click="loadRemoteBackups"><Icon icon="mdi:refresh" /> {{ $t('backupTransferRefresh') }}</button>
-      </div>
-
-      <!-- 远端备份列表：只列 snapshot_zip；key 不透明，仅作命令入参 -->
-      <div v-else class="dest-list divide-y divide-border">
-        <label
-          v-for="r in remoteRows"
-          :key="r.key"
-          class="dest-row remote-row"
-          :class="{ selected: r.key === restoreRemoteKey }"
-        >
-          <input v-model="restoreRemoteKey" type="radio" name="remote-backup" :value="r.key" :disabled="downloading" />
-          <div class="dest-main">
-            <div class="dest-title">
-              <span class="mono filename" :title="r.key">{{ r.filename }}</span>
-              <span class="kind-chip">{{ r.has_manifest ? $t('backupTransferMetaSourceSidecar') : $t('backupTransferManualMetaTitle') }}</span>
-            </div>
-            <div class="dest-meta">
-              <span class="mono">{{ r.snapshot_id }}</span>
-              <span class="tnum">{{ r.timeLabel }}</span>
-              <span class="tnum">{{ r.sizeLabel }}</span>
-            </div>
-            <div v-if="!r.has_checksum" class="test-error">{{ $t('backupTransferChecksumMissing') }}</div>
+        <!-- 加载：骨架，形状对齐 .dest-row（一个页面一种加载处理） -->
+        <div v-if="remoteLoading" class="skeleton-list" aria-hidden="true">
+          <div v-for="n in 3" :key="n" class="skeleton-row">
+            <span class="sk-badge" /><span class="sk-lines" /><span class="sk-switch" />
           </div>
-        </label>
-      </div>
+        </div>
+
+        <!-- 错误：就地保留已选项；仅可重试类（Unreachable/Timeout）给「重试」 -->
+        <div v-else-if="remoteError" class="error-state">
+          <Icon icon="mdi:alert-circle-outline" />
+          <span>{{ remoteError }}</span>
+          <button v-if="remoteRetryable" class="btn" @click="loadRemoteBackups">
+            <Icon icon="mdi:refresh" /> {{ $t('backupTransferRetry') }}
+          </button>
+        </div>
+
+        <!-- 未选目的地：不谎报「无备份」 -->
+        <div v-else-if="!restoreDestId" class="empty-state">
+          <p>{{ $t('backupTransferSelectDestination') }}</p>
+        </div>
+
+        <!-- 空：不显示裸空列表，主按钮禁用 -->
+        <div v-else-if="remoteRows.length === 0" class="empty-state">
+          <p>{{ $t('backupTransferRemoteNoBackup') }}</p>
+          <button class="btn" @click="loadRemoteBackups"><Icon icon="mdi:refresh" /> {{ $t('backupTransferRefresh') }}</button>
+        </div>
+
+        <!-- 远端备份列表：只列软件备份的 snapshot_zip（整机包由 isFullmachineEntry 隔离）；key 不透明，仅作命令入参 -->
+        <div v-else class="dest-list divide-y divide-border">
+          <label
+            v-for="r in remoteRows"
+            :key="r.key"
+            class="dest-row remote-row"
+            :class="{ selected: r.key === restoreRemoteKey }"
+          >
+            <input
+              v-model="restoreRemoteKey"
+              type="radio"
+              name="remote-backup"
+              :value="r.key"
+              :disabled="downloading"
+            />
+            <div class="dest-main">
+              <div class="dest-title">
+                <!-- 主标题：有 manifest → 软件显示名 + 版本；无 manifest（旧备份）→ 退回文件名 -->
+                <span v-if="r.manifest" class="dest-name">{{ softwareLabel(r, instances) }}</span>
+                <span v-else class="mono filename" :title="r.key">{{ r.filename }}</span>
+
+                <!-- 来源徽标（三态互斥）：「无法读取」≠「无元数据」 -->
+                <span class="kind-chip" :class="{ 'chip-warn': !r.manifest }">
+                  {{ r.manifest
+                    ? $t('backupTransferMetaSourceSidecar')
+                    : r.has_manifest
+                      ? $t('backupTransferMetaSourceUnreadable')
+                      : $t('backupTransferMetaSourceNone') }}
+                </span>
+
+                <!-- 可选 chip：用户自取的快照名（manifest.name 非空才有） -->
+                <span v-if="r.manifest?.name" class="kind-chip" :title="r.manifest.name">{{ shortName(r.manifest.name) }}</span>
+              </div>
+              <div class="dest-meta">
+                <span v-if="r.manifest" class="mono" :title="r.key">{{ r.filename }}</span>
+                <span class="mono">{{ r.snapshot_id }}</span>
+                <span class="tnum">{{ r.timeLabel }}</span>
+                <span class="tnum">{{ r.sizeLabel }}</span>
+              </div>
+              <div v-if="!r.has_checksum" class="test-error">{{ $t('backupTransferChecksumMissing') }}</div>
+            </div>
+          </label>
+        </div>
+
+        <!-- 恢复到实例：承接选中行，自动匹配（仅 key+version 全等），手改后不再覆盖 -->
+        <div class="restore-target">
+          <label class="field">
+            <span>{{ $t('backupTransferSelectTargetInstance') }}</span>
+            <select v-model="targetInstalledId" :disabled="downloading" @change="onTargetChange">
+              <option value="">{{ $t('backupTransferSelectTargetInstance') }}</option>
+              <option v-for="i in instances" :key="i.id" :value="i.id">{{ i.name }} · {{ i.version }}</option>
+            </select>
+          </label>
+          <p v-if="matchHint" class="match-hint" :class="matchHint.tone" role="status">
+            <Icon :icon="matchHint.icon" />
+            <span>{{ matchHint.text }}</span>
+          </p>
+        </div>
+
+        <div class="restore-actions">
+          <button
+            class="btn primary"
+            :disabled="!restoreDestId || !restoreRemoteKey || !targetInstalledId || downloading || manualVisible"
+            @click="startDownload"
+          >
+            <Icon v-if="downloading" icon="mdi:refresh" class="spinning" />
+            <Icon v-else icon="mdi:download" />
+            {{ $t('backupTransferDownload') }}
+          </button>
+        </div>
+      </template>
 
       <!-- 下载中：进度条为唯一进度形态（不弹 Toast、不画取消按钮） -->
       <div v-if="progress && (downloading || restoreResult)" class="download-progress">
@@ -253,92 +209,47 @@
           </button>
         </div>
       </div>
-
-      <div class="restore-actions">
-        <button
-          class="btn primary"
-          :disabled="!restoreDestId || !restoreRemoteKey || !targetInstalledId || downloading || manualVisible"
-          @click="startDownload"
-        >
-          <Icon v-if="downloading" icon="mdi:refresh" class="spinning" />
-          <Icon v-else icon="mdi:download" />
-          {{ $t('backupTransferDownload') }}
-        </button>
-      </div>
     </section>
-
-    <!-- 整机快照与灾难还原（桌面独占）：立即执行命令，不进 dirtyIds / 全局 settings watch / save-bar -->
-
-    <div v-if="isDesktop" class="save-bar">
-      <span v-if="dirtyIds.length" class="unsaved"><Icon icon="mdi:circle-outline" /> {{ $t('backupSyncUnsaved') }}</span>
-      <span class="spacer" />
-      <button class="btn primary" :disabled="saving || dirtyIds.length === 0" @click="saveAll">
-        <Icon v-if="saving" icon="mdi:refresh" class="spinning" />
-        {{ $t('backupSyncSave') }}
-      </button>
-    </div>
-
-    <DestinationWizard
-      v-if="wizardVisible"
-      :dest="editingDest"
-      :instances="instances"
-      :degraded="degraded"
-      :has-credential="!!(editingDest && credStatus[editingDest.id]?.has_secret)"
-      @close="wizardVisible = false"
-      @saved="onWizardSaved"
-      @persisted="onWizardPersisted"
-      @degraded="onCredentialDegraded"
-    />
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, inject, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { Icon } from '@iconify/vue'
 import { useI18n } from 'vue-i18n'
-import SwitchBtn from '@/components/SwitchBtn.vue'
-import DestinationWizard from './DestinationWizard.vue'
 import { invoke } from '@/utils/ipc'
 import { listen, isDesktop, type UnlistenFn } from '@/utils/transport'
 import { translateError } from '@/utils/i18nError'
 import { formatBytes } from '@/utils/format'
 import { i18n } from '@/utils/i18n'
-import { confirmAsync } from '@/composables/useConfirm'
 import { toast } from '@/composables/useToast'
 import {
-  deleteDestination, downloadRemoteBackup, getCredentialStatus, getTransferPolicy,
-  importRemoteManifest, listDestinations, listRemoteBackups,
-  saveDestination, setAutoUpload, testDestination,
+  downloadRemoteBackup, importRemoteManifest, listDestinations, listRemoteBackups,
 } from '@/api/backupTransfer'
+import { isFullmachineEntry } from '@/models/backupTransfer'
 import type { InstalledSoftware } from '@/models/software'
 import type {
-  BackendKind, BackupRestoreCompletedEvent, BackupRestoreProgressEvent,
-  CredentialDegradedEvent, CredentialStatus, Destination, DestinationKind,
+  BackupRestoreCompletedEvent, BackupRestoreProgressEvent, Destination,
   DownloadResult, ManifestSource, ManualSnapshotMeta, RemoteBackupEntry,
-  RemoteBackupRow, RestorePhase, TestResult, TransferPolicy,
+  RemoteBackupRow, RemoteManifestSummary, RestorePhase,
 } from '@/models/backupTransfer'
 
 const { t } = useI18n()
+const route = useRoute()
+const router = useRouter()
+/** 跨 tab 引导：SettingsPage provide 的 setTab；脱离父级（测试/独立挂载）时降级 router.push */
+const settingsSetTab = inject<((key: string) => void) | null>('settingsSetTab', null)
+
 const destinations = ref<Destination[]>([])
-const credStatus = reactive<Record<string, CredentialStatus>>({})
-const originalAutoUpload = reactive<Record<string, boolean>>({})
-const testResults = reactive<Record<string, TestResult>>({})
-const testing = reactive<Record<string, boolean>>({})
-const dirtyIds = ref<string[]>([])
-const loading = ref(false)
-const loadError = ref('')
-const saving = ref(false)
-const degraded = ref(false)
-const wizardVisible = ref(false)
-const editingDest = ref<Destination | null>(null)
 const instances = ref<InstalledSoftware[]>([])
-const policy = ref<TransferPolicy | null>(null)
-let unlistenDegraded: UnlistenFn | null = null
 
 // ---------------- 从远端恢复（04 Spec §3.5 / §4.10） ----------------
 const restoreDestId = ref('')
 const restoreRemoteKey = ref('')
 const targetInstalledId = ref('')
+/** 用户手动改过「恢复到实例」→ 不再被自动匹配覆盖（仅设备交互触发） */
+const targetTouched = ref(false)
 const remoteEntries = ref<RemoteBackupEntry[]>([])
 const remoteLoading = ref(false)
 const remoteError = ref('')
@@ -362,10 +273,17 @@ const manualErrors = reactive({ source_key: '', source_version: '', created_at: 
 let unlistenProgress: UnlistenFn | null = null
 let unlistenCompleted: UnlistenFn | null = null
 
-// ---------------- 整机快照与灾难还原（01-spec §7.3 / 02-ui-design §3） ----------------
-
 function translate(code: string | null | undefined): string {
   return translateError(code, t, i18n.global.te as (k: string) => boolean)
+}
+
+/** 跨 tab 跳「备份目的地」：优先父级注入的 setTab（同页切换同步 activeTab），否则改 URL query。 */
+function goBackupDestinations() {
+  if (settingsSetTab) {
+    settingsSetTab('backupDestinations')
+    return
+  }
+  void router.push({ path: '/settings', query: { ...route.query, tab: 'backupDestinations' } })
 }
 
 /** 5 个 phase 中只有 3 个有新 key；verifying/done 复用既有 key（交付总监裁决，契约仍 20 个 key）。 */
@@ -390,60 +308,72 @@ function formatSize(n: number): string {
   return n > 0 ? formatBytes(n) : '—'
 }
 
-function kindLabelKey(kind: DestinationKind): string {
-  return `backupTransferKind${kind === 'local_dir' ? 'LocalDir' : kind === 'cloud_api' ? 'CloudApi' : kind.charAt(0).toUpperCase() + kind.slice(1)}`
-}
-function addressOf(d: Destination): string {
-  if (d.kind === 'local_dir') return d.remote_base
-  if (d.kind === 'sftp' || d.kind === 'ftps') return `${d.host ?? ''}${d.port ? `:${d.port}` : ''} · ${d.remote_base}`
-  return d.remote_base
-}
-function credClass(d: Destination): string {
-  const s = credStatus[d.id]
-  if (!s?.has_secret) return 'muted'
-  return s.backend === 'OsKeyring' ? 'good' : 'warn'
-}
-function credLabelKey(d: Destination): string {
-  const s = credStatus[d.id]
-  if (!s?.has_secret) return 'credentialMissing'
-  return s.backend === 'OsKeyring' ? 'credentialOsKeyring' : 'credentialLocalEncrypted'
-}
-function testClass(d: Destination): string {
-  const r = testResults[d.id]
-  return !r ? 'muted' : r.ok ? 'good' : 'bad'
-}
-function testLabel(d: Destination): string {
-  const r = testResults[d.id]
-  return !r ? t('notTested') : r.ok ? t('connected', { ms: r.latency_ms }) : t('backupTransferStatusFailed')
-}
-function testError(d: Destination): string {
-  const r = testResults[d.id]
-  return r && !r.ok ? translate(r.error_code) : ''
-}
-function instanceNames(d: Destination): string {
-  const sep = i18n.global.locale.value === 'zh-CN' ? '、' : ', '
-  return d.installed_ids.length
-    ? d.installed_ids.map((id) => instances.value.find((i) => i.id === id)?.name ?? id).join(sep)
-    : t('allInstances')
-}
-function instanceSummary(d: Destination): string {
-  if (!d.installed_ids.length) return t('allInstances')
-  const sep = i18n.global.locale.value === 'zh-CN' ? '：' : ': '
-  return `${t('backupTransferInstanceCount', { n: d.installed_ids.length })}${sep}${instanceNames(d)}`
+/** 已在装实例里同 key 的 name → 退回 source_key → 未知软件；整机包恒显「整机备份」。 */
+function softwareDisplayName(m: RemoteManifestSummary | null, list: InstalledSoftware[]): string {
+  if (!m) return ''
+  if (m.is_fullmachine) return t('fullmachineTab')
+  const same = list.find((i) => i.key === m.source_key)
+  return same?.name ?? (m.source_key || t('backupTransferSoftwareUnknown'))
 }
 
-const policyRows = computed(() => policy.value
-  ? Object.entries(policy.value).map(([key, value]) => ({ key, value: String(value) }))
-  : [])
+/** 行主标题：有 manifest 显示「软件名 版本」；无 manifest 退回文件名。 */
+function softwareLabel(row: RemoteBackupRow, list: InstalledSoftware[]): string {
+  const m = row.manifest
+  if (!m) return row.filename
+  const name = softwareDisplayName(m, list)
+  return m.source_version ? `${name} ${m.source_version}` : name
+}
 
-/** 只列 snapshot_zip 行；sidecar 行由 has_manifest/has_checksum 表达，不单独渲染（§3.5）。 */
+/** 快照名最长 24 字省略号（title 保留全量）。 */
+function shortName(name: string): string {
+  return name.length > 24 ? `${name.slice(0, 24)}…` : name
+}
+
+/** 同 key + 同版本才算「确定是这个软件的这份快照」；多个同版本取 instances 数组第一个。 */
+function pickAutoTarget(row: RemoteBackupRow | undefined, list: InstalledSoftware[]): string | null {
+  const m = row?.manifest
+  if (!m || m.is_fullmachine) return null
+  const sameKey = list.filter((i) => i.key === m.source_key)
+  const exact = sameKey.filter((i) => i.version === m.source_version)
+  return exact.length ? exact[0].id : null
+}
+
+/** 同 key 有别的版本可装、但没有同版本 → 版本差异提示（不预选，不报错）。 */
+function versionDiffHint(row: RemoteBackupRow | undefined, list: InstalledSoftware[]): string {
+  const m = row?.manifest
+  if (!m || m.is_fullmachine) return ''
+  const sameKey = list.filter((i) => i.key === m.source_key)
+  if (!sameKey.length || pickAutoTarget(row, list)) return ''
+  return t('backupTransferVersionDiffHint', { name: sameKey[0].name, version: sameKey[0].version })
+}
+
+/** 只列软件备份的 snapshot_zip 行；整机包隔离；sidecar 行由 has_manifest/manifest 表达，不单独渲染。 */
 const remoteRows = computed<RemoteBackupRow[]>(() => remoteEntries.value
   .filter((e) => e.kind === 'snapshot_zip')
-  .map((e) => ({
-    ...e,
-    sizeLabel: formatSize(e.size_bytes),
-    timeLabel: e.modified_at ? formatTime(e.modified_at) : '—',
-  })))
+  .filter((e) => !isFullmachineEntry(e))
+  .map((e) => {
+    const manifest = e.manifest ?? null // 旧后端/缺字段 → null（IPC 边界归一化）
+    const at = manifest?.created_at ?? e.modified_at ?? null
+    return {
+      ...e,
+      manifest,
+      sizeLabel: e.size_bytes > 0 ? formatSize(e.size_bytes) : '—',
+      timeLabel: at ? formatTime(at) : '—',
+    }
+  }))
+
+const pickedRow = computed(() => remoteRows.value.find((r) => r.key === restoreRemoteKey.value))
+
+/** 匹配提示：自动命中 → ok；同 key 异版本 → warn；其余不渲染（不用红色错误态）。 */
+const matchHint = computed<{ tone: 'ok' | 'warn'; icon: string; text: string } | null>(() => {
+  const row = pickedRow.value
+  if (!row || targetTouched.value) return null
+  if (pickAutoTarget(row, instances.value)) {
+    return { tone: 'ok', icon: 'mdi:link-variant', text: t('backupTransferAutoMatched') }
+  }
+  const diff = versionDiffHint(row, instances.value)
+  return diff ? { tone: 'warn', icon: 'mdi:alert-outline', text: diff } : null
+})
 
 const progressWidth = computed(() => {
   const p = progress.value
@@ -476,137 +406,36 @@ const manualMajorVersion = computed(() => {
   return m ? Number(m[0]) : null
 })
 
-function markDirty(id: string) {
-  if (!dirtyIds.value.includes(id)) dirtyIds.value = [...dirtyIds.value, id]
-}
-
-async function load() {
-  loading.value = true
-  loadError.value = ''
-  try {
-    destinations.value = await listDestinations()
-    for (const d of destinations.value) {
-      if (!d.id) continue
-      originalAutoUpload[d.id] = d.auto_upload
-      try {
-        credStatus[d.id] = await getCredentialStatus(d.id)
-        if (credStatus[d.id].backend === 'LocalEncrypted') degraded.value = true
-      } catch {
-        credStatus[d.id] = { backend: null, has_secret: false }
-      }
-    }
-  } catch (e) {
-    loadError.value = translate(String(e))
-    // 失败保留旧数据，不清空列表
-  } finally {
-    loading.value = false
-  }
-}
-
-function onCredentialDegraded(backend: BackendKind) {
-  degraded.value = true
-  if (backend === 'LocalEncrypted') {
-    for (const d of destinations.value) {
-      if (credStatus[d.id]) credStatus[d.id] = { ...credStatus[d.id], backend: 'LocalEncrypted' }
-    }
-  }
-}
-
-function openAdd() {
-  editingDest.value = null
-  wizardVisible.value = true
-}
-function openEdit(d: Destination) {
-  editingDest.value = d
-  wizardVisible.value = true
-}
-function onWizardSaved(dest: Destination, backend: BackendKind | null) {
-  const idx = destinations.value.findIndex((x) => x.id === dest.id)
-  if (idx >= 0) destinations.value.splice(idx, 1, dest)
-  else destinations.value = [...destinations.value, dest]
-  dirtyIds.value = dirtyIds.value.filter((id) => id !== dest.id)
-  if (dest.id) credStatus[dest.id] = {
-    backend: backend ?? dest.credential_backend_hint,
-    has_secret: credStatus[dest.id]?.has_secret ?? false,
-  }
-  wizardVisible.value = false
-  toast(t('backupTransferDestSaved'), 'ok')
-}
-
-// 向导里点「测试连接」会先把草稿落盘（test 命令只认已保存配置）：
-// 同步进列表，避免测完直接关掉向导后列表与磁盘不一致。
-function onWizardPersisted(dest: Destination) {
-  const idx = destinations.value.findIndex((x) => x.id === dest.id)
-  if (idx >= 0) destinations.value.splice(idx, 1, dest)
-  else destinations.value = [...destinations.value, dest]
-}
-
-function onAutoUpload(d: Destination, enabled: boolean) {
-  d.auto_upload = enabled
-  markDirty(d.id)
-}
-
-async function runTest(d: Destination) {
-  testing[d.id] = true
-  try {
-    testResults[d.id] = await testDestination(d.id)
-  } catch (e) {
-    testResults[d.id] = { ok: false, latency_ms: 0, error_code: String(e) }
-  } finally {
-    testing[d.id] = false
-  }
-}
-
-async function remove(d: Destination) {
-  if (!(await confirmAsync(t('deleteDestinationConfirm', { name: d.name }), { danger: true }))) return
-  try {
-    await deleteDestination(d.id)
-    destinations.value = destinations.value.filter((x) => x.id !== d.id)
-    dirtyIds.value = dirtyIds.value.filter((id) => id !== d.id)
-    toast(t('backupTransferDestDeleted'), 'ok')
-  } catch (e) {
-    // 失败时该行保留（ui-judgment §二）
-    toast(translate(String(e)), 'err')
-  }
-}
-
-async function saveAll() {
-  if (saving.value || dirtyIds.value.length === 0) return
-  saving.value = true
-  const failed: string[] = []
-  for (const id of dirtyIds.value.slice()) {
-    const d = destinations.value.find((x) => x.id === id)
-    if (!d) continue
-    // 自动上传目标必须带显式实例集（后端按成员语义 disable）：空集保存前展开为当前全部实例
-    if (d.auto_upload && d.installed_ids.length === 0) {
-      const all = instances.value.map((i) => i.id)
-      if (!all.length) {
-        failed.push(t('backupTransferAutoUploadNeedsInstances'))
-        continue
-      }
-      d.installed_ids = all
-    }
-    try {
-      await saveDestination({ ...d })
-      // 自动上传是 Destination 字段，显式保存时才写入；按实例下发用 §7 set_auto_upload
-      if (d.auto_upload !== originalAutoUpload[id]) {
-        for (const installedId of d.installed_ids) {
-          await setAutoUpload(installedId, [d.id], d.auto_upload)
-        }
-        originalAutoUpload[id] = d.auto_upload
-      }
-      dirtyIds.value = dirtyIds.value.filter((x) => x !== id)
-    } catch (e) {
-      failed.push(translate(String(e)))
-      // 保留未保存项与表单内容，不静默回滚
-    }
-  }
-  saving.value = false
-  if (failed.length) toast(failed.join(' · '), 'err')
-  else toast(t('backupSyncSaved'), 'ok')
-}
-
 // ---------------- 从远端恢复：交互链路 ----------------
+
+/** 用户手动改「恢复到实例」→ 打上手动标记（程序赋值不会触发 change）。 */
+function onTargetChange() {
+  targetTouched.value = true
+}
+
+/** 用户换了一条远端备份行 → 新上下文：清手动标记 + 清空旧目标 + 重新自动匹配。 */
+watch(
+  () => restoreRemoteKey.value,
+  () => {
+    targetTouched.value = false
+    targetInstalledId.value = ''
+    applyAutoMatch()
+  },
+)
+
+/** 列表/实例异步到达时补算，绝不覆盖用户手选（AC-08）。 */
+watch(
+  [() => remoteEntries.value, () => instances.value],
+  () => {
+    if (!targetTouched.value) applyAutoMatch()
+  },
+)
+
+function applyAutoMatch() {
+  const hit = pickAutoTarget(pickedRow.value, instances.value)
+  if (hit) targetInstalledId.value = hit
+  else if (!targetTouched.value) targetInstalledId.value = ''
+}
 
 /** 经函数读取，避免 TS 把 ref.value 在 await 前收窄为 null（事件回调在别处赋值）。 */
 function lastCompletedErrorCode(): string | null | undefined {
@@ -646,6 +475,8 @@ async function loadRemoteBackups() {
 
 function onRestoreDestChange() {
   restoreRemoteKey.value = ''
+  targetTouched.value = false
+  targetInstalledId.value = ''
   remoteError.value = ''
   remoteRetryable.value = false
   restoreResult.value = null
@@ -785,18 +616,7 @@ async function submitManual() {
   }
 }
 
-// ---------------- 整机快照：清单 / 操作 / 进度 / 定时 ----------------
-
-
 onMounted(async () => {
-  unlistenDegraded = await listen<CredentialDegradedEvent>('backup-credential-degraded', (e) => {
-    degraded.value = true
-    const d = destinations.value.find((x) => x.id === e.payload.destination_id)
-    if (d) {
-      credStatus[d.id] = { ...(credStatus[d.id] ?? { has_secret: true }), backend: e.payload.backend }
-      testResults[d.id] = { ok: false, latency_ms: 0, error_code: e.payload.reason }
-    }
-  })
   // 远程恢复事件走 @/utils/transport 的 listen；payload 不经过 ipc.ts 转译
   unlistenProgress = await listen<BackupRestoreProgressEvent>('backup-restore-progress', (e) => {
     const active = activeRestore.value
@@ -808,23 +628,20 @@ onMounted(async () => {
     if (!active || e.payload.dest_id !== active.destId || e.payload.snapshot_id !== active.snapshotId) return
     completedEvent.value = e.payload // 保留裸 i18n:key 供可重试判定
   })
-  // 整机事件走 @/utils/transport；payload 不经过 ipc.ts 转译，错误码保留裸 i18n:key。
-  await load()
+  // 只读引用目的地与实例（写配置在「备份目的地」tab，不建共享 store）
+  try {
+    destinations.value = await listDestinations()
+  } catch {
+    destinations.value = []
+  }
   try {
     instances.value = await invoke<InstalledSoftware[]>('list_installed_software')
   } catch {
     instances.value = []
   }
-  try {
-    policy.value = await getTransferPolicy()
-  } catch {
-    policy.value = null
-  }
 })
 
 onUnmounted(() => {
-  unlistenDegraded?.()
-  unlistenDegraded = null
   unlistenProgress?.()
   unlistenProgress = null
   unlistenCompleted?.()
@@ -834,37 +651,18 @@ onUnmounted(() => {
 
 <style scoped>
 .backup-sync-tab { display: flex; flex-direction: column; gap: 12px; padding: 12px 20px 20px; container-type: inline-size; }
-.save-hint { display: flex; align-items: center; gap: 8px; padding: 8px 12px; font-size: 12px; border-radius: var(--radius-md); background: var(--color-muted); color: var(--color-muted-foreground); }
-.save-hint svg { width: 14px; height: 14px; flex: none; }
-.warn-banner { display: flex; align-items: flex-start; gap: 8px; padding: 8px 12px; font-size: 12px; line-height: 1.5; border-radius: var(--radius-md); background: color-mix(in oklch, var(--color-warning) 12%, transparent); color: var(--color-warning); }
-.warn-banner svg { width: 16px; height: 16px; flex: none; }
 .section-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
 .section-title { font-size: 15px; font-weight: 500; color: var(--color-foreground); }
 .section-desc { font-size: 12px; color: var(--color-muted-foreground); margin-top: 2px; }
-.desktop-only { font-size: 12px; color: var(--color-muted-foreground); }
 .dest-row { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: flex-start; padding: 12px 0; min-height: 44px; }
-.dest-row.dimmed { opacity: 0.82; }
 .dest-main { flex: 1 1 280px; min-width: 0; }
 .dest-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.dest-name { font-size: 13px; color: var(--color-foreground); }
+.dest-name { font-size: 13px; color: var(--color-foreground); overflow-wrap: anywhere; }
 .kind-chip { font-size: 11px; padding: 2px 8px; border-radius: var(--radius-sm); background: color-mix(in oklch, var(--color-primary) 12%, transparent); color: var(--color-primary); white-space: nowrap; }
+.kind-chip.chip-warn { background: color-mix(in oklch, var(--color-warning) 12%, transparent); color: var(--color-warning); }
 .dest-meta { display: flex; gap: 4px 12px; flex-wrap: wrap; margin-top: 4px; font-size: 11px; color: var(--color-muted-foreground); }
 .dest-meta > span { min-width: 0; }
-.address { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.instances { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dest-side { display: flex; flex-direction: column; gap: 8px; align-items: flex-end; flex: 0 1 auto; min-width: 0; max-width: 100%; }
-.status-line { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 4px 8px; font-size: 11px; color: var(--color-muted-foreground); }
-.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--color-border); }
-.dot.good { background: var(--color-success); }
-.dot.warn { background: var(--color-warning); }
-.dot.bad { background: var(--color-destructive); }
-.sep { color: var(--color-border); }
 .test-error { font-size: 11px; color: var(--color-destructive); overflow-wrap: anywhere; max-width: 280px; }
-.row-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
-.auto-switch { display: inline-flex; align-items: center; gap: 8px; font-size: 11px; color: var(--color-muted-foreground); }
-.readonly-switch { width: 36px; height: 20px; border-radius: 999px; background: var(--color-border); }
-.readonly-switch.on { background: var(--color-primary); }
-.btn-sm { height: 28px; padding: 0 8px; font-size: 12px; }
 .empty-state, .error-state { display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 24px 0; font-size: 13px; color: var(--color-muted-foreground); text-align: center; }
 .error-state { color: var(--color-destructive); }
 .error-state svg { width: 20px; height: 20px; }
@@ -875,14 +673,9 @@ onUnmounted(() => {
 .sk-lines { width: 55%; height: 28px; }
 .sk-switch { margin-left: auto; width: 36px; height: 20px; border-radius: 999px; }
 @keyframes pulse { 50% { opacity: 0.5; } }
-.policy { font-size: 12px; color: var(--color-muted-foreground); }
-.policy summary { cursor: pointer; }
-.policy-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 16px; margin-top: 8px; }
-.policy-grid > div { display: flex; justify-content: space-between; gap: 8px; }
-.policy-grid code { font-family: var(--font-mono); color: var(--color-foreground); }
 /* 从远端恢复：布局/表单骨架复用既有语义类，零新增设计语言 */
-.remote-restore { display: flex; flex-direction: column; gap: 12px; padding-top: 12px; border-top: 1px solid var(--color-border); }
-.restore-selects { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.remote-restore { display: flex; flex-direction: column; gap: 12px; }
+.restore-field, .restore-target { display: flex; flex-direction: column; gap: 6px; max-width: 360px; }
 .field { display: flex; flex-direction: column; gap: 4px; min-width: 0; font-size: 12px; color: var(--color-muted-foreground); }
 .field select, .field input { height: 32px; min-width: 0; padding: 0 8px; font-size: 13px; color: var(--color-foreground); background: var(--color-card); border: 1px solid var(--color-border); border-radius: var(--radius-md); }
 .field input[type='datetime-local'] { padding-right: 4px; }
@@ -890,6 +683,10 @@ onUnmounted(() => {
 .remote-row.selected { background: color-mix(in oklch, var(--color-primary) 6%, transparent); border-radius: var(--radius-md); }
 .remote-row input[type='radio'] { flex: none; width: 16px; height: 16px; accent-color: var(--color-primary); }
 .filename { font-size: 13px; color: var(--color-foreground); overflow-wrap: anywhere; }
+.match-hint { display: flex; align-items: flex-start; gap: 6px; margin: 0; font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
+.match-hint svg { width: 14px; height: 14px; flex: none; margin-top: 1px; }
+.match-hint.ok { color: var(--color-success); }
+.match-hint.warn { color: var(--color-warning); }
 .download-progress { display: flex; flex-direction: column; gap: 8px; padding: 8px 12px; border-radius: var(--radius-md); background: var(--color-muted); }
 .progress-line { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 12px; color: var(--color-muted-foreground); }
 .progress-track { height: 4px; flex: 1; border-radius: 999px; background: var(--color-border); overflow: hidden; }
@@ -901,16 +698,13 @@ onUnmounted(() => {
 .manual-error { max-width: 100%; }
 .restore-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
 .restore-actions svg { width: 14px; height: 14px; }
-.save-bar { display: flex; align-items: center; gap: 12px; padding-top: 12px; border-top: 1px solid var(--color-border); }
-.unsaved { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: var(--color-warning); }
-.unsaved svg { width: 12px; height: 12px; }
-.spacer { flex: 1; }
-/* 窄容器（含英文长文案）下右侧操作区换行到下方并左对齐，避免状态与按钮被裁切 */
+/* 窄容器（含英文长文案）下动作区换行并左对齐 */
 @container (max-width: 760px) {
-  .dest-side { align-items: flex-start; }
-  .status-line, .row-actions { justify-content: flex-start; }
+  .manual-fields { grid-template-columns: 1fr; }
   .test-error { max-width: 100%; }
-  .restore-selects, .manual-fields { grid-template-columns: 1fr; }
 }
-/* 整机快照：沿用屏 E 语义类与四组刻度，零新增 token */
+@media (prefers-reduced-motion: reduce) {
+  .sk-badge, .sk-lines, .sk-switch { animation: none; }
+  .progress-fill { transition: none; }
+}
 </style>

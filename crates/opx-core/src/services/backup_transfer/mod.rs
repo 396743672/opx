@@ -14,6 +14,7 @@ pub mod integrity;
 pub mod model;
 pub mod path_template;
 pub mod policy;
+pub mod restore_enrich;
 pub mod restore_service;
 pub mod restore_support;
 pub mod runner;
