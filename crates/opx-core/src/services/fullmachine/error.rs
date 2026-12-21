@@ -40,6 +40,8 @@ pub enum FullMachineError {
     Io(String),
     /// 定时配置越界（启动加载即失败）
     InvalidPolicy(String),
+    /// 该基线有上传任务在途（Queued/Running），暂不能删除
+    InUse(String),
 }
 
 impl FullMachineError {
@@ -65,6 +67,7 @@ impl FullMachineError {
             FullMachineError::Timeout => "fullmachineUnreachable",
             FullMachineError::Io(_) => "fullmachineIo",
             FullMachineError::InvalidPolicy(_) => "fullmachineInvalidPolicy",
+            FullMachineError::InUse(_) => "fullmachineInUse",
         }
     }
 
@@ -100,6 +103,7 @@ impl FullMachineError {
             FullMachineError::Timeout => "timeout".into(),
             FullMachineError::Io(s) => format!("io: {s}"),
             FullMachineError::InvalidPolicy(s) => format!("invalid policy: {s}"),
+            FullMachineError::InUse(s) => format!("baseline in use: {s}"),
         }
     }
 }
@@ -233,8 +237,9 @@ mod tests {
             (FullMachineError::Timeout, true),
             (FullMachineError::Io("x".into()), false),
             (FullMachineError::InvalidPolicy("x".into()), false),
+            (FullMachineError::InUse("s".into()), false),
         ];
-        assert_eq!(cases.len(), 15);
+        assert_eq!(cases.len(), 16);
         for (e, expected) in cases {
             assert_eq!(e.is_retryable(), expected, "case: {}", e.i18n_name());
         }
@@ -268,6 +273,7 @@ mod tests {
             FullMachineError::Timeout.i18n_name(),
             FullMachineError::Io("".into()).i18n_name(),
             FullMachineError::InvalidPolicy("".into()).i18n_name(),
+            FullMachineError::InUse("".into()).i18n_name(),
         ];
         for n in names {
             assert!(n.starts_with("fullmachine"), "bad key: {n}");

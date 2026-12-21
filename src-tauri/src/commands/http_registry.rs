@@ -1370,6 +1370,9 @@ pub fn build_registry<R: tauri::Runtime>(handle: &tauri::AppHandle<R>) -> Regist
     reg.register("upload_fullmachine_snapshot", |_ctx, _args| {
         Box::pin(async move { Err(ApiError::desktop_only("upload_fullmachine_snapshot")) })
     });
+    reg.register("delete_fullmachine_snapshot", |_ctx, _args| {
+        Box::pin(async move { Err(ApiError::desktop_only("delete_fullmachine_snapshot")) })
+    });
     reg.register("download_and_restore_fullmachine", |_ctx, _args| {
         Box::pin(async move { Err(ApiError::desktop_only("download_and_restore_fullmachine")) })
     });

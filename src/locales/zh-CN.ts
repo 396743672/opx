@@ -1606,6 +1606,14 @@ export default {
   fullmachineRedactedCount: '已移除敏感项 {n} 项',
   fullmachineRedactedNone: '不含密钥',
   fullmachineScheduleSaved: '定时整机基线已保存',
+  // 删除基线 / 上传后自动清理
+  fullmachineGroupBackup: '备份',
+  fullmachineGroupRestore: '还原',
+  fullmachineDelete: '删除',
+  fullmachineDeleteConfirm: '确定删除该整机基线？已上传到远端的备份不受影响',
+  fullmachineDeleted: '整机基线已删除',
+  fullmachineUploadCleaned: '上传完成，本地基线已清理',
+  fullmachineInUse: '该基线正在上传，暂不能删除',
   // 错误码（error.rs i18n_name）
   fullmachinePackFailed: '打包失败，请检查磁盘空间与文件权限',
   fullmachineNoDestination: '没有可用的备份目的地',

@@ -1615,6 +1615,14 @@ export default {
   fullmachineRedactedCount: '{n} sensitive fields removed',
   fullmachineRedactedNone: 'No secrets',
   fullmachineScheduleSaved: 'Backup schedule saved',
+  // Delete baseline / auto-cleanup after upload
+  fullmachineGroupBackup: 'Backup',
+  fullmachineGroupRestore: 'Restore',
+  fullmachineDelete: 'Delete',
+  fullmachineDeleteConfirm: 'Delete this baseline? Backups already uploaded to destinations are unaffected',
+  fullmachineDeleted: 'Baseline deleted',
+  fullmachineUploadCleaned: 'Upload complete — local baseline cleaned up',
+  fullmachineInUse: 'This baseline is uploading — it cannot be deleted yet',
   // Error codes (error.rs i18n_name)
   fullmachinePackFailed: 'Packaging failed — check disk space and file permissions',
   fullmachineNoDestination: 'No backup destination available',

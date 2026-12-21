@@ -123,6 +123,33 @@ fn upsert_in(
     Ok(())
 }
 
+/// 删除一条整机基线：先删 zip（删不掉就整条失败、清单保持原样，用户可重试），
+/// 再从清单移除（沿用 backup.rs delete_snapshot 的顺序，避免孤立文件）。
+/// 清单里不存在 → SnapshotNotFound。
+pub fn delete(id: &str) -> Result<(), FullMachineError> {
+    delete_in(&fullmachine_dir(), id)
+}
+
+fn delete_in(dir: &Path, id: &str) -> Result<(), FullMachineError> {
+    let mut metas = read_in(dir);
+    let before = metas.len();
+    metas.retain(|m| m.id != id);
+    if metas.len() == before {
+        return Err(FullMachineError::SnapshotNotFound(id.to_string()));
+    }
+    let zp = zip_path_in(dir, id);
+    match std::fs::remove_file(&zp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            crate::utils::paths::relax_file_permissions(&zp);
+            std::fs::remove_file(&zp)
+                .map_err(|e2| FullMachineError::Io(format!("delete baseline zip: {e2} / {e}")))?;
+        }
+    }
+    write_in(dir, &metas, metas.len().max(1))
+}
+
 /// 生成不与既有 zip 冲突的 snapshot id（`resolve_snapshot_id` 同款逻辑）。
 pub fn resolve_id(dir: &Path, ts: &str) -> (String, PathBuf) {
     let mut id = ts.to_string();
@@ -223,6 +250,33 @@ mod tests {
         std::fs::write(p1, b"x").unwrap();
         let (id2, _) = resolve_id(&d, "20261221_090000");
         assert_eq!(id2, "20261221_090000-1");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn delete_removes_manifest_entry_and_zip() {
+        let d = dir("delete");
+        upsert_in(&d, meta("a"), 5).unwrap();
+        upsert_in(&d, meta("b"), 5).unwrap();
+        std::fs::write(zip_path_in(&d, "a"), b"zip-a").unwrap();
+        std::fs::write(zip_path_in(&d, "b"), b"zip-b").unwrap();
+
+        delete_in(&d, "a").unwrap();
+        let got = read_in(&d);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].id, "b");
+        assert!(!zip_path_in(&d, "a").exists(), "删除后 zip 必须消失");
+        assert!(zip_path_in(&d, "b").exists(), "其它基线不受影响");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn delete_unknown_id_is_snapshot_not_found() {
+        let d = dir("delete-missing");
+        upsert_in(&d, meta("a"), 5).unwrap();
+        let err = delete_in(&d, "nope").unwrap_err();
+        assert!(matches!(err, FullMachineError::SnapshotNotFound(_)));
+        assert_eq!(read_in(&d).len(), 1, "失败不改清单");
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

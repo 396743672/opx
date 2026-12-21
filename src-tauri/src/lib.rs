@@ -244,6 +244,7 @@ pub fn run() {
             commands::fullmachine::create_fullmachine_snapshot,
             commands::fullmachine::list_fullmachine_snapshots,
             commands::fullmachine::upload_fullmachine_snapshot,
+            commands::fullmachine::delete_fullmachine_snapshot,
             commands::fullmachine::download_and_restore_fullmachine,
             commands::fullmachine::get_fullmachine_schedule,
             commands::fullmachine::set_fullmachine_schedule,

@@ -22,6 +22,10 @@ export function uploadFullMachineSnapshot(snapshotId: string, destIds: string[])
   return invoke<TransferJob[]>('upload_fullmachine_snapshot', { snapshotId, destIds })
 }
 
+export function deleteFullMachineSnapshot(snapshotId: string): Promise<void> {
+  return invoke<void>('delete_fullmachine_snapshot', { snapshotId })
+}
+
 export function downloadAndRestoreFullMachine(destId: string, remoteKey: string): Promise<FullMachineRestoreResult> {
   return invoke<FullMachineRestoreResult>('download_and_restore_fullmachine', { destId, remoteKey })
 }

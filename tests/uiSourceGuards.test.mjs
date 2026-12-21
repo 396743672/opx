@@ -275,6 +275,7 @@ test('fullmachine commands go through the single @/utils/ipc entry', () => {
   assert.equal(/from\s*'@tauri-apps\/api\/core'/.test(api), false, '禁止绕过 ipc.ts 直接 invoke')
   for (const cmd of [
     'create_fullmachine_snapshot', 'list_fullmachine_snapshots', 'upload_fullmachine_snapshot',
+    'delete_fullmachine_snapshot',
     'download_and_restore_fullmachine', 'get_fullmachine_schedule', 'set_fullmachine_schedule',
   ]) assert.ok(api.includes(`'${cmd}'`), `缺少命令 ${cmd}`)
   const model = read('../src/models/fullmachine.ts')
@@ -522,4 +523,24 @@ test('duplicate kindLabelKey mapping is extracted to one pure module', () => {
   assert.ok(shared.includes('export function kindLabelKey('), '导出纯函数')
   assert.ok(shared.includes('backupTransferKind'), '映射到既有 key 前缀')
   assert.equal(shared.includes('ref('), false, '不得带状态')
+})
+
+test('fullmachine baselines can be deleted and auto-cleaned after upload', () => {
+  const fm = read('../src/modules/settings/components/FullmachineTab.vue')
+  assert.ok(fm.includes('deleteFullMachineSnapshot'), '整机区调用删除命令')
+  assert.ok(fm.includes("t('fullmachineDeleteConfirm')"), '删除前二次确认')
+  assert.ok(fm.includes("$t('fullmachineDelete')"), '行内删除按钮文案')
+  assert.ok(fm.includes("listen<TransferCompletedEvent>('backup-transfer-completed'"), '监听上传完成以刷新被清理的基线')
+  assert.ok(fm.includes("t('fullmachineUploadCleaned')"), '自动清理后的提示')
+  const api = read('../src/api/fullmachine.ts')
+  assert.ok(api.includes("'delete_fullmachine_snapshot'"), 'API 暴露删除命令')
+  for (const grp of ["$t('fullmachineGroupBackup')", "$t('fullmachineGroupRestore')"]) {
+    assert.ok(fm.includes(grp), `缺少分组标题 ${grp}`)
+  }
+  // 备份区顺序：创建按钮 → 基线列表 → 上传目的地 → 上传按钮
+  const backup = fm.slice(fm.indexOf('fullmachineGroupBackup'), fm.indexOf('fullmachineGroupRestore'))
+  assert.ok(backup.indexOf('createFullMachine') > 0, '备份区必须先出现创建按钮')
+  assert.ok(backup.indexOf('fmSnapshots') > backup.indexOf('createFullMachine'), '先创建基线，下面选生成的基线')
+  assert.ok(backup.indexOf('fm-dest-picker') > backup.indexOf('fmSnapshots'), '选基线后选上传目的地')
+  assert.ok(backup.indexOf('uploadFullMachine') > backup.indexOf('fm-dest-picker'), '选目的地后点上传')
 })

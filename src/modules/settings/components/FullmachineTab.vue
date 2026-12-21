@@ -15,8 +15,8 @@ import { confirmAsync } from '@/composables/useConfirm'
 import { toast } from '@/composables/useToast'
 import { showFullmachineRefill } from '@/composables/fullmachineRefill'
 import {
-  createFullMachineSnapshot, downloadAndRestoreFullMachine, getFullMachineSchedule,
-  listFullMachineSnapshots, setFullMachineSchedule, uploadFullMachineSnapshot,
+  createFullMachineSnapshot, deleteFullMachineSnapshot, downloadAndRestoreFullMachine,
+  getFullMachineSchedule, listFullMachineSnapshots, setFullMachineSchedule, uploadFullMachineSnapshot,
 } from '@/api/fullmachine'
 import { listDestinations, listRemoteBackups } from '@/api/backupTransfer'
 import { isFullmachineEntry } from '@/models/backupTransfer'
@@ -24,7 +24,7 @@ import type {
   FullMachineCompleted, FullMachinePhase, FullMachineProgress,
   FullMachineRestoreResult, FullMachineSchedule, FullMachineSnapshotMeta,
 } from '@/models/fullmachine'
-import type { Destination, RemoteBackupEntry } from '@/models/backupTransfer'
+import type { Destination, RemoteBackupEntry, TransferCompletedEvent } from '@/models/backupTransfer'
 
 const { t } = useI18n()
 const route = useRoute()
@@ -40,6 +40,7 @@ const fmLoading = ref(false)
 const fmListError = ref('')
 const fmUploadSnapshotId = ref('')
 const fmUploadDestIds = ref<string[]>([])
+const fmDeleting = ref('')
 const fmRestoreDestId = ref('')
 const fmRestoreRemoteKey = ref('')
 const fmRemoteEntries = ref<RemoteBackupEntry[]>([])
@@ -59,6 +60,7 @@ const fmActive = ref<{ action: FmBusy; snapshotId: string; destId: string } | nu
 let fmProgressTimer: ReturnType<typeof setTimeout> | undefined
 let unlistenFmProgress: UnlistenFn | null = null
 let unlistenFmCompleted: UnlistenFn | null = null
+let unlistenTransferCompleted: UnlistenFn | null = null
 
 function translate(code: string | null | undefined): string {
   return translateError(code, t, i18n.global.te as (k: string) => boolean)
@@ -204,6 +206,34 @@ function fmFail(raw: string) {
   fmProgress.value = null // 失败收起进度条，就地错误态保留已选目的地/包
 }
 
+/** 删除本地整机基线（二次确认）；该基线有上传任务在途时后端拒绝（i18n:fullmachineInUse）。 */
+async function deleteBaseline(s: FullMachineSnapshotMeta) {
+  if (fmState.value !== 'idle' || fmDeleting.value) return
+  if (!(await confirmAsync(t('fullmachineDeleteConfirm'), { danger: true }))) return
+  fmDeleting.value = s.id
+  try {
+    await deleteFullMachineSnapshot(s.id)
+    if (fmUploadSnapshotId.value === s.id) fmUploadSnapshotId.value = ''
+    await loadFullMachineSnapshots()
+    toast(t('fullmachineDeleted'), 'ok')
+  } catch (e) {
+    fmFail(String(e))
+  } finally {
+    fmDeleting.value = ''
+  }
+}
+
+/** 上传任务完成（backup-transfer-completed）：全部目的地成功后后端自动清理本地基线，刷新列表。 */
+async function onTransferCompleted(p: TransferCompletedEvent) {
+  if (p.status !== 'Succeeded') return
+  if (!fmSnapshots.value.some((s) => s.id === p.snapshot_id)) return
+  await loadFullMachineSnapshots()
+  if (!fmSnapshots.value.some((s) => s.id === p.snapshot_id)) {
+    if (fmUploadSnapshotId.value === p.snapshot_id) fmUploadSnapshotId.value = ''
+    fmNotice.value = t('fullmachineUploadCleaned')
+  }
+}
+
 async function createFullMachine() {
   if (fmState.value !== 'idle') return
   fmBegin('creating', '', '')
@@ -322,6 +352,10 @@ onMounted(async () => {
       fmFail(c.error_code)
     }
   })
+  // 上传任务完成（backup-transfer-completed）：全部目的地成功后后端自动清理本地基线，刷新列表
+  unlistenTransferCompleted = await listen<TransferCompletedEvent>('backup-transfer-completed', (e) => {
+    void onTransferCompleted(e.payload)
+  })
   await loadFullMachineSnapshots()
   await loadFullMachineSchedule()
 })
@@ -331,6 +365,8 @@ onUnmounted(() => {
   unlistenFmProgress = null
   unlistenFmCompleted?.()
   unlistenFmCompleted = null
+  unlistenTransferCompleted?.()
+  unlistenTransferCompleted = null
   clearTimeout(fmProgressTimer)
 })
 </script>
@@ -345,52 +381,10 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- 基线清单：加载骨架 / 空 / 错误 / 行（四态齐备，只显示脱敏字段名数量不显示值） -->
-      <div v-if="fmLoading" class="skeleton-list" aria-hidden="true">
-        <div v-for="n in 2" :key="n" class="skeleton-row">
-          <span class="sk-badge" /><span class="sk-lines" /><span class="sk-switch" />
-        </div>
-      </div>
-      <div v-else-if="fmListError" class="error-state">
-        <Icon icon="mdi:alert-circle-outline" />
-        <span>{{ fmListError }}</span>
-        <button class="btn" @click="loadFullMachineSnapshots"><Icon icon="mdi:refresh" /> {{ $t('backupTransferRefresh') }}</button>
-      </div>
-      <div v-else-if="fmSnapshots.length === 0" class="empty-state">
-        <p>{{ $t('fullmachineNoSnapshot') }}</p>
-        <p class="section-desc">{{ $t('fullmachineCreateHint') }}</p>
-      </div>
-      <div v-else class="dest-list divide-y divide-border">
-        <label
-          v-for="s in fmSnapshots"
-          :key="s.id"
-          class="dest-row"
-          :class="{ selected: s.id === fmUploadSnapshotId }"
-        >
-          <input v-model="fmUploadSnapshotId" type="radio" name="fullmachine-snapshot" :value="s.id" :disabled="fmState !== 'idle'" />
-          <div class="dest-main">
-            <div class="dest-title">
-              <span class="dest-name">{{ s.name || s.id }}</span>
-              <span v-if="s.name" class="mono dest-id" :title="s.id">{{ s.id }}</span>
-              <span class="kind-chip">OPX {{ s.opx_version }}</span>
-              <span class="kind-chip" :title="s.redacted_fields.join(', ')" :aria-label="redactedLabel(s)">
-                <Icon icon="mdi:shield-lock-outline" />
-                {{ s.redacted_fields.length
-                  ? $t('fullmachineRedactedCount', { n: s.redacted_fields.length })
-                  : $t('fullmachineRedactedNone') }}
-              </span>
-            </div>
-            <div class="dest-meta">
-              <span class="tnum">{{ formatFmTime(s.created_at) }}</span>
-              <span class="tnum">{{ formatFmSize(s.size_bytes) }}</span>
-              <span class="roots">{{ s.included_roots.join(' / ') }}</span>
-            </div>
-          </div>
-        </label>
-      </div>
+      <!-- ===== 备份：① 创建基线 → ② 选择基线 → ③ 选上传目的地 → ④ 上传 ===== -->
+      <section class="fm-group" :aria-label="$t('fullmachineGroupBackup')">
+        <h4 class="fm-group-title">{{ $t('fullmachineGroupBackup') }}</h4>
 
-      <!-- 操作行：创建（唯一主按钮）/ 上传（选快照 + 多目的地）/ 还原（原生下拉 + 二次确认）；三按钮禁用防连点 -->
-      <div class="fm-controls">
         <div class="fm-control">
           <button class="btn primary" :disabled="fmState !== 'idle'" @click="createFullMachine">
             <Icon v-if="fmState === 'creating'" icon="mdi:refresh" class="spinning" />
@@ -400,6 +394,65 @@ onUnmounted(() => {
           <span class="section-desc">{{ $t('fullmachineCreateHint') }}</span>
         </div>
 
+        <!-- 生成的基线：选一条用于上传；每行可删除本地基线 -->
+        <div v-if="fmLoading" class="skeleton-list" aria-hidden="true">
+          <div v-for="n in 2" :key="n" class="skeleton-row">
+            <span class="sk-badge" /><span class="sk-lines" /><span class="sk-switch" />
+          </div>
+        </div>
+        <div v-else-if="fmListError" class="error-state">
+          <Icon icon="mdi:alert-circle-outline" />
+          <span>{{ fmListError }}</span>
+          <button class="btn" @click="loadFullMachineSnapshots"><Icon icon="mdi:refresh" /> {{ $t('backupTransferRefresh') }}</button>
+        </div>
+        <div v-else-if="fmSnapshots.length === 0" class="empty-state">
+          <p>{{ $t('fullmachineNoSnapshot') }}</p>
+          <p class="section-desc">{{ $t('fullmachineCreateHint') }}</p>
+        </div>
+        <div v-else class="dest-list divide-y divide-border">
+          <div
+            v-for="s in fmSnapshots"
+            :key="s.id"
+            class="dest-row fm-snap-row"
+            :class="{ selected: s.id === fmUploadSnapshotId }"
+          >
+            <label class="fm-snap-main">
+              <input v-model="fmUploadSnapshotId" type="radio" name="fullmachine-snapshot" :value="s.id" :disabled="fmState !== 'idle'" />
+              <div class="dest-main">
+                <div class="dest-title">
+                  <span class="dest-name">{{ s.name || s.id }}</span>
+                  <span v-if="s.name" class="mono dest-id" :title="s.id">{{ s.id }}</span>
+                  <span class="kind-chip">OPX {{ s.opx_version }}</span>
+                  <span class="kind-chip" :title="s.redacted_fields.join(', ')" :aria-label="redactedLabel(s)">
+                    <Icon icon="mdi:shield-lock-outline" />
+                    {{ s.redacted_fields.length
+                      ? $t('fullmachineRedactedCount', { n: s.redacted_fields.length })
+                      : $t('fullmachineRedactedNone') }}
+                  </span>
+                </div>
+                <div class="dest-meta">
+                  <span class="tnum">{{ formatFmTime(s.created_at) }}</span>
+                  <span class="tnum">{{ formatFmSize(s.size_bytes) }}</span>
+                  <span class="roots">{{ s.included_roots.join(' / ') }}</span>
+                </div>
+              </div>
+            </label>
+            <button
+              type="button"
+              class="btn btn-sm fm-snap-delete"
+              :disabled="fmState !== 'idle' || !!fmDeleting"
+              :title="$t('fullmachineDelete')"
+              :aria-label="$t('fullmachineDelete')"
+              @click="deleteBaseline(s)"
+            >
+              <Icon v-if="fmDeleting === s.id" icon="mdi:refresh" class="spinning" />
+              <Icon v-else icon="mdi:delete-outline" />
+              {{ $t('fullmachineDelete') }}
+            </button>
+          </div>
+        </div>
+
+        <!-- 上传到哪些目的地 -->
         <div class="fm-control">
           <fieldset class="fm-dest-picker" :disabled="fmState !== 'idle'">
             <legend class="field-label">
@@ -430,6 +483,9 @@ onUnmounted(() => {
               </label>
             </div>
           </fieldset>
+        </div>
+
+        <div class="fm-control">
           <button class="btn" :disabled="fmState !== 'idle' || !fmUploadSnapshotId || !fmUploadDestIds.length" @click="uploadFullMachine">
             <Icon v-if="fmState === 'uploading'" icon="mdi:refresh" class="spinning" />
             <Icon v-else icon="mdi:cloud-upload-outline" />
@@ -437,6 +493,11 @@ onUnmounted(() => {
           </button>
           <span v-if="fmNotice" class="fm-notice"><Icon icon="mdi:check-circle" /> {{ fmNotice }}</span>
         </div>
+      </section>
+
+      <!-- ===== 还原：选目的地 → 选远端备份 → 下载并还原 ===== -->
+      <section class="fm-group" :aria-label="$t('fullmachineGroupRestore')">
+        <h4 class="fm-group-title">{{ $t('fullmachineGroupRestore') }}</h4>
 
         <div class="fm-control">
           <div class="restore-selects">
@@ -470,7 +531,7 @@ onUnmounted(() => {
             {{ $t('fullmachineRestore') }}
           </button>
         </div>
-      </div>
+      </section>
 
       <!-- 进度条：唯一进度形态；bytes_total=0 时对数字节推进封顶 95%，不除零不谎报完成 -->
       <div v-if="fmProgress" class="download-progress">
@@ -560,8 +621,11 @@ onUnmounted(() => {
 .fullmachine-snapshot .dest-row input[type='radio'] { flex: none; width: 16px; height: 16px; accent-color: var(--color-primary); }
 .dest-id { font-size: 11px; color: var(--color-muted-foreground); }
 .roots { overflow-wrap: anywhere; }
-.fm-controls { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; align-items: start; }
+.fm-group { display: flex; flex-direction: column; gap: 12px; padding-top: 12px; border-top: 1px solid var(--color-border); }
+.fm-group-title { font-size: 13px; font-weight: 500; color: var(--color-foreground); }
 .fm-control { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.fm-snap-main { display: flex; align-items: flex-start; gap: 10px 16px; flex: 1 1 280px; min-width: 0; cursor: pointer; }
+.fm-snap-delete { flex: none; margin-top: 2px; }
 .btn-sm { height: 28px; padding: 0 8px; font-size: 12px; }
 /* 上传目的地多选：fieldset + checkbox 列表（原生键盘/读屏语义；选中态不靠颜色单一信号） */
 .fm-dest-picker { border: 0; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
@@ -586,7 +650,7 @@ onUnmounted(() => {
 .restore-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
 .restore-actions svg { width: 14px; height: 14px; }
 @container (max-width: 760px) {
-  .fm-controls, .fm-schedule-grid { grid-template-columns: 1fr; }
+  .fm-schedule-grid { grid-template-columns: 1fr; }
 }
 @media (prefers-reduced-motion: reduce) {
   .sk-badge, .sk-lines, .sk-switch { animation: none; }

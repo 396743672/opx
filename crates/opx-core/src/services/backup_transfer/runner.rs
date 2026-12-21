@@ -68,14 +68,25 @@ pub(crate) async fn run_job(
         Ok(()) => {
             mark_finished(svc, job_id, JobStatus::Succeeded, None);
             audit_transfer(svc, job_id, dest, "ok", "").await;
-            let snap = svc.inner.state.lock().await.get(job_id).map(|j| j.snapshot_id.clone());
+            let finished = svc
+                .inner
+                .state
+                .lock()
+                .await
+                .get(job_id)
+                .map(|j| (j.snapshot_id.clone(), j.package_kind));
+            // 整机基线：全部目的地上传成功后自动清理本地基线——必须在 emit_completed
+            // 之前做完，否则前端收到完成事件后刷新列表仍会看到已删的基线。
+            if let Some((snap_id, PackageKind::FullMachine)) = &finished {
+                crate::services::fullmachine::upload::cleanup_after_upload(svc, snap_id).await;
+            }
             emit_completed(
                 svc.inner.sink.as_ref(),
                 &CompletedPayload {
                     job_id: job_id.to_string(),
                     status: "Succeeded".into(),
                     destination_id: dest.id.clone(),
-                    snapshot_id: snap.unwrap_or_default(),
+                    snapshot_id: finished.as_ref().map(|(s, _)| s.clone()).unwrap_or_default(),
                     error_code: None,
                 },
             );

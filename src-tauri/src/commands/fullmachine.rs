@@ -55,6 +55,18 @@ pub async fn upload_fullmachine_snapshot(
     err(upload::enqueue_upload(&svc, &snapshot_id, &dest_ids).await)
 }
 
+/// 删除整机基线（本地 zip + manifest 条目；已上传到远端的备份不受影响）。
+#[tauri::command]
+pub async fn delete_fullmachine_snapshot(
+    snapshot_id: String,
+    svc: State<'_, Arc<TransferService>>,
+) -> Result<(), String> {
+    if !is_snapshot_id_shape(&snapshot_id) {
+        return Err(FullMachineError::SnapshotNotFound(snapshot_id).to_i18n_key());
+    }
+    err(upload::delete_snapshot(&svc, &snapshot_id).await)
+}
+
 /// 下载并还原整机（长任务，后台执行，进度走事件，命令 await 完成）。
 #[tauri::command]
 pub async fn download_and_restore_fullmachine(
