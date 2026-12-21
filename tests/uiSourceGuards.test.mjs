@@ -581,6 +581,13 @@ test('fullmachine upload shows per-destination progress from backup-transfer eve
   assert.ok(backup.indexOf('fm-upload-progress') > backup.indexOf('uploadFullMachine'), '进度行紧随上传按钮')
 })
 
+test('upload failure on a missing baseline refreshes the stale list', () => {
+  const fm = read('../src/modules/settings/components/FullmachineTab.vue')
+  assert.ok(fm.includes("raw.includes('i18n:fullmachineSnapshotNotFound')"), '识别原始错误码')
+  assert.ok(fm.includes("raw.includes(t('fullmachineSnapshotNotFound'))"), '识别 IPC 转译后的文案')
+  assert.ok(fm.includes('await loadFullMachineSnapshots()'), '失效条目立即从清单移除')
+})
+
 // ---------------- 创建前停服确认 + 应用日志勾选项（整机基线创建契约） ----------------
 
 test('fullmachine create passes log/stop flags through IPC and parses the running-software error at the boundary', () => {

@@ -348,10 +348,15 @@ async function uploadFullMachine() {
       bytesTotal: j.bytes_total,
     })
   } catch (e) {
+    const raw = String(e)
     fmUploadActiveSnapshot.value = ''
     fmUploadPending.value = 0
     fmUploadRows.value = []
-    fmFail(String(e))
+    fmFail(raw)
+    // 基线可能已被别处删除（含自动清理）：IPC 层已把 i18n key 转成当前文案，两种形态都要识别
+    if (raw.includes('i18n:fullmachineSnapshotNotFound') || raw.includes(t('fullmachineSnapshotNotFound'))) {
+      await loadFullMachineSnapshots()
+    }
   } finally {
     fmEnd()
   }
