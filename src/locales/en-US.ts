@@ -1566,6 +1566,7 @@ export default {
   backupTransferMetaSourceManual: 'Entered manually',
 
   // Full-machine snapshot & disaster recovery (§4.7 + rulings; zh/en kept in sync)
+  fullmachineTab: 'Full backup',
   fullmachineSectionTitle: 'Full-machine snapshot & disaster recovery',
   fullmachineSectionDesc: 'Package software, data and config into a one-click restore baseline',
   fullmachineCreate: 'Create baseline',

@@ -268,158 +268,6 @@
     </section>
 
     <!-- 整机快照与灾难还原（桌面独占）：立即执行命令，不进 dirtyIds / 全局 settings watch / save-bar -->
-    <section v-if="isDesktop" class="fullmachine-snapshot">
-      <div class="section-head">
-        <div>
-          <h3 class="section-title">{{ $t('fullmachineSectionTitle') }}</h3>
-          <p class="section-desc">{{ $t('fullmachineSectionDesc') }}</p>
-        </div>
-      </div>
-
-      <!-- 基线清单：加载骨架 / 空 / 错误 / 行（四态齐备，只显示脱敏字段名数量不显示值） -->
-      <div v-if="fmLoading" class="skeleton-list" aria-hidden="true">
-        <div v-for="n in 2" :key="n" class="skeleton-row">
-          <span class="sk-badge" /><span class="sk-lines" /><span class="sk-switch" />
-        </div>
-      </div>
-      <div v-else-if="fmListError" class="error-state">
-        <Icon icon="mdi:alert-circle-outline" />
-        <span>{{ fmListError }}</span>
-        <button class="btn" @click="loadFullMachineSnapshots"><Icon icon="mdi:refresh" /> {{ $t('backupTransferRefresh') }}</button>
-      </div>
-      <div v-else-if="fmSnapshots.length === 0" class="empty-state">
-        <p>{{ $t('fullmachineNoSnapshot') }}</p>
-        <p class="section-desc">{{ $t('fullmachineCreateHint') }}</p>
-      </div>
-      <div v-else class="dest-list divide-y divide-border">
-        <label
-          v-for="s in fmSnapshots"
-          :key="s.id"
-          class="dest-row"
-          :class="{ selected: s.id === fmUploadSnapshotId }"
-        >
-          <input v-model="fmUploadSnapshotId" type="radio" name="fullmachine-snapshot" :value="s.id" :disabled="fmState !== 'idle'" />
-          <div class="dest-main">
-            <div class="dest-title">
-              <span class="dest-name">{{ s.name || s.id }}</span>
-              <span v-if="s.name" class="mono dest-id" :title="s.id">{{ s.id }}</span>
-              <span class="kind-chip">OPX {{ s.opx_version }}</span>
-              <span class="kind-chip" :title="s.redacted_fields.join(', ')">
-                <Icon icon="mdi:shield-lock-outline" /> {{ s.redacted_fields.length }}
-              </span>
-            </div>
-            <div class="dest-meta">
-              <span class="tnum">{{ formatFmTime(s.created_at) }}</span>
-              <span class="tnum">{{ formatFmSize(s.size_bytes) }}</span>
-              <span class="roots">{{ s.included_roots.join(' / ') }}</span>
-            </div>
-          </div>
-        </label>
-      </div>
-
-      <!-- 操作行：创建（唯一主按钮）/ 上传（选快照 + 多目的地）/ 还原（原生下拉 + 二次确认）；三按钮禁用防连点 -->
-      <div class="fm-controls">
-        <div class="fm-control">
-          <button class="btn primary" :disabled="fmState !== 'idle'" @click="createFullMachine">
-            <Icon v-if="fmState === 'creating'" icon="mdi:refresh" class="spinning" />
-            <Icon v-else icon="mdi:backup-restore" />
-            {{ $t('fullmachineCreate') }}
-          </button>
-          <span class="section-desc">{{ $t('fullmachineCreateHint') }}</span>
-        </div>
-
-        <div class="fm-control">
-          <label class="field">
-            <span>{{ $t('backupTransferSelectDestination') }}</span>
-            <select v-model="fmUploadDestIds" multiple size="2" :disabled="fmState !== 'idle'">
-              <option v-for="d in destinations" :key="d.id" :value="d.id">{{ d.name }}</option>
-            </select>
-          </label>
-          <button class="btn" :disabled="fmState !== 'idle' || !fmUploadSnapshotId || !fmUploadDestIds.length" @click="uploadFullMachine">
-            <Icon v-if="fmState === 'uploading'" icon="mdi:refresh" class="spinning" />
-            <Icon v-else icon="mdi:cloud-upload-outline" />
-            {{ $t('fullmachineUpload') }}
-          </button>
-          <span v-if="fmNotice" class="fm-notice"><Icon icon="mdi:check-circle" /> {{ fmNotice }}</span>
-        </div>
-
-        <div class="fm-control">
-          <div class="restore-selects">
-            <label class="field">
-              <span>{{ $t('backupTransferSelectDestination') }}</span>
-              <select v-model="fmRestoreDestId" :disabled="fmState !== 'idle'" @change="onFmRestoreDestChange">
-                <option value="">{{ $t('backupTransferSelectDestination') }}</option>
-                <option v-for="d in destinations" :key="d.id" :value="d.id">{{ d.name }}</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>{{ $t('backupTransferSelectRemoteBackup') }}</span>
-              <select v-model="fmRestoreRemoteKey" :disabled="fmState !== 'idle' || fmRemoteLoading || !fmRestoreDestId">
-                <option value="">{{ $t('backupTransferSelectRemoteBackup') }}</option>
-                <option v-for="r in fmRemoteRows" :key="r.key" :value="r.key">{{ r.filename }}</option>
-              </select>
-            </label>
-          </div>
-          <div v-if="fmRemoteLoading" class="skeleton-list" aria-hidden="true">
-            <div class="skeleton-row"><span class="sk-badge" /><span class="sk-lines" /></div>
-          </div>
-          <div v-else-if="fmRemoteError" class="test-error">{{ fmRemoteError }}</div>
-          <!-- 空目录常驻说明：warning 语义色 + 图标，不藏 tooltip -->
-          <div class="warn-banner fm-restore-hint">
-            <Icon icon="mdi:alert-outline" />
-            <span>{{ $t('fullmachineRestoreHint') }}</span>
-          </div>
-          <button class="btn" :disabled="fmState !== 'idle' || !fmRestoreDestId || !fmRestoreRemoteKey" @click="restoreFullMachine">
-            <Icon v-if="fmState === 'restoring'" icon="mdi:refresh" class="spinning" />
-            <Icon v-else icon="mdi:download" />
-            {{ $t('fullmachineRestore') }}
-          </button>
-        </div>
-      </div>
-
-      <!-- 进度条：唯一进度形态；bytes_total=0 时对数字节推进封顶 95%，不除零不谎报完成 -->
-      <div v-if="fmProgress" class="download-progress">
-        <div class="progress-line">
-          <span>{{ fmPhaseLabel(fmProgress.phase) }}</span>
-          <span class="progress-text tnum">{{ fmProgressText }}</span>
-        </div>
-        <div class="progress-track" role="progressbar" :aria-valuenow="fmProgressWidth" aria-valuemin="0" aria-valuemax="100">
-          <div class="progress-fill" :style="{ width: `${fmProgressWidth}%` }" />
-        </div>
-      </div>
-
-      <!-- 失败：就地提示，保留已选目的地/包；仅可重试类给重试 -->
-      <div v-if="fmError" class="error-state">
-        <Icon icon="mdi:alert-circle-outline" />
-        <span>{{ fmError }}</span>
-        <button v-if="fmRetryable && fmState === 'idle'" class="btn" @click="retryLastFmAction">
-          <Icon icon="mdi:refresh" /> {{ $t('backupTransferRetry') }}
-        </button>
-      </div>
-
-      <!-- 定时（可选，默认关闭）：只露 enabled + interval_hours，keep_count/dest_ids 原样透传 -->
-      <details class="policy fm-schedule">
-        <summary>{{ $t('fullmachineScheduleTitle') }}</summary>
-        <p class="section-desc">{{ $t('fullmachineScheduleDesc') }}</p>
-        <div class="fm-schedule-grid">
-          <label class="auto-switch">
-            <SwitchBtn :model-value="fmSchedule.enabled" @update:model-value="(v) => fmSchedule.enabled = v" />
-            <span>{{ $t('fullmachineScheduleEnabled') }}</span>
-          </label>
-          <label class="field">
-            <span>{{ $t('fullmachineScheduleInterval') }}</span>
-            <input v-model.number="fmSchedule.interval_hours" type="number" min="1" max="720" />
-          </label>
-        </div>
-        <div v-if="fmScheduleError" class="test-error">{{ fmScheduleError }}</div>
-        <div class="restore-actions">
-          <button class="btn btn-sm" :disabled="fmScheduleSaving" @click="saveFullMachineSchedule">
-            <Icon v-if="fmScheduleSaving" icon="mdi:refresh" class="spinning" />
-            {{ $t('backupSyncSave') }}
-          </button>
-        </div>
-      </details>
-    </section>
 
     <div v-if="isDesktop" class="save-bar">
       <span v-if="dirtyIds.length" class="unsaved"><Icon icon="mdi:circle-outline" /> {{ $t('backupSyncUnsaved') }}</span>
@@ -457,21 +305,12 @@ import { formatBytes } from '@/utils/format'
 import { i18n } from '@/utils/i18n'
 import { confirmAsync } from '@/composables/useConfirm'
 import { toast } from '@/composables/useToast'
-import { showFullmachineRefill } from '@/composables/fullmachineRefill'
-import {
-  createFullMachineSnapshot, downloadAndRestoreFullMachine, getFullMachineSchedule,
-  listFullMachineSnapshots, setFullMachineSchedule, uploadFullMachineSnapshot,
-} from '@/api/fullmachine'
 import {
   deleteDestination, downloadRemoteBackup, getCredentialStatus, getTransferPolicy,
   importRemoteManifest, listDestinations, listRemoteBackups,
   saveDestination, setAutoUpload, testDestination,
 } from '@/api/backupTransfer'
 import type { InstalledSoftware } from '@/models/software'
-import type {
-  FullMachineCompleted, FullMachinePhase, FullMachineProgress,
-  FullMachineRestoreResult, FullMachineSchedule, FullMachineSnapshotMeta,
-} from '@/models/fullmachine'
 import type {
   BackendKind, BackupRestoreCompletedEvent, BackupRestoreProgressEvent,
   CredentialDegradedEvent, CredentialStatus, Destination, DestinationKind,
@@ -524,32 +363,6 @@ let unlistenProgress: UnlistenFn | null = null
 let unlistenCompleted: UnlistenFn | null = null
 
 // ---------------- 整机快照与灾难还原（01-spec §7.3 / 02-ui-design §3） ----------------
-type FmBusy = 'creating' | 'uploading' | 'restoring'
-const fmState = ref<'idle' | FmBusy>('idle')
-const fmSnapshots = ref<FullMachineSnapshotMeta[]>([])
-const fmLoading = ref(false)
-const fmListError = ref('')
-const fmUploadSnapshotId = ref('')
-const fmUploadDestIds = ref<string[]>([])
-const fmRestoreDestId = ref('')
-const fmRestoreRemoteKey = ref('')
-const fmRemoteEntries = ref<RemoteBackupEntry[]>([])
-const fmRemoteLoading = ref(false)
-const fmRemoteError = ref('')
-const fmProgress = ref<FullMachineProgress | null>(null)
-const fmError = ref('')
-const fmRetryable = ref(false)
-const fmNotice = ref('')
-const fmLastAction = ref<'create' | 'upload' | 'restore' | null>(null)
-const fmCompleted = ref<FullMachineCompleted | null>(null)
-const fmSchedule = ref<FullMachineSchedule>({ version: 1, enabled: false, interval_hours: 24, keep_count: 5, dest_ids: [] })
-const fmScheduleSaving = ref(false)
-const fmScheduleError = ref('')
-/** 事件过滤：progress payload 无 dest_id，按本次操作的 snapshotId（还原从 remoteKey 解析）+ destId 过滤。 */
-const fmActive = ref<{ action: FmBusy; snapshotId: string; destId: string } | null>(null)
-let fmProgressTimer: ReturnType<typeof setTimeout> | undefined
-let unlistenFmProgress: UnlistenFn | null = null
-let unlistenFmCompleted: UnlistenFn | null = null
 
 function translate(code: string | null | undefined): string {
   return translateError(code, t, i18n.global.te as (k: string) => boolean)
@@ -974,222 +787,6 @@ async function submitManual() {
 
 // ---------------- 整机快照：清单 / 操作 / 进度 / 定时 ----------------
 
-/** 8 个 phase 全部用 fullmachine 专用 key（修订契约 §4.7，禁止复用 phaseUploading 等旧 key）。 */
-const FM_PHASE_LABEL_KEYS: Record<FullMachinePhase, string> = {
-  packing: 'fullmachinePhasePacking',
-  uploading: 'fullmachinePhaseUploading',
-  listing: 'fullmachinePhaseListing',
-  downloading: 'fullmachinePhaseDownloading',
-  verifying_target: 'fullmachinePhaseVerifyingTarget',
-  extracting: 'fullmachinePhaseExtracting',
-  landing: 'fullmachinePhaseLanding',
-  done: 'fullmachinePhaseDone',
-}
-function fmPhaseLabel(p: FullMachinePhase): string {
-  return t(FM_PHASE_LABEL_KEYS[p] ?? 'fullmachinePhasePacking')
-}
-function formatFmTime(rfc: string): string {
-  if (!rfc) return '—'
-  const d = new Date(rfc)
-  return isNaN(d.getTime()) ? rfc : d.toLocaleString()
-}
-function formatFmSize(n: number): string {
-  return n > 0 ? formatBytes(n) : '—'
-}
-
-/** 远端整机包：只列 fullmachine/ 前缀的 snapshot_zip（§5.2），key 对前端不透明。 */
-const fmRemoteRows = computed(() => fmRemoteEntries.value.filter(
-  (e) => e.kind === 'snapshot_zip' && e.key.startsWith('fullmachine/'),
-))
-
-/** 总量未知时对数字节推进、封顶 95%；只有 done / completed(Succeeded) 才 100%，不除零。 */
-const fmProgressWidth = computed(() => {
-  const p = fmProgress.value
-  if (!p) return 0
-  if (p.phase === 'done' || fmCompleted.value?.status === 'Succeeded') return 100
-  if (p.bytes_total > 0) {
-    const pct = p.percent > 0 ? p.percent : (p.bytes_done / p.bytes_total) * 100
-    return Math.min(100, Math.max(0, Math.round(pct)))
-  }
-  const done = Math.max(0, p.bytes_done)
-  const denom = Math.log10(1 + 4 * 1024 * 1024 * 1024)
-  return Math.min(95, Math.round(95 * Math.log10(1 + done) / denom))
-})
-
-const fmProgressText = computed(() => {
-  const p = fmProgress.value
-  if (!p) return ''
-  const done = formatBytes(Math.max(0, p.bytes_done))
-  return p.bytes_total > 0
-    ? `${done} / ${formatBytes(p.bytes_total)} · ${fmProgressWidth.value}%`
-    : `${done} · ${fmProgressWidth.value}%`
-})
-
-/** 仅 Unreachable/Timeout 可重试；TargetNotEmpty/ZipInvalid/PackageTooLarge 等不重试。 */
-function fmIsRetryable(raw: string | null | undefined): boolean {
-  if (!raw) return false
-  const text = String(raw)
-  const m = text.match(/i18n:([A-Za-z0-9_.-]+)/)
-  return m ? m[1] === 'backupTransferUnreachable' : text === t('backupTransferUnreachable')
-}
-
-async function loadFullMachineSnapshots() {
-  fmLoading.value = true
-  fmListError.value = ''
-  try {
-    fmSnapshots.value = await listFullMachineSnapshots()
-    if (!fmSnapshots.value.some((s) => s.id === fmUploadSnapshotId.value)) fmUploadSnapshotId.value = ''
-  } catch (e) {
-    fmListError.value = translate(String(e))
-    // 失败保留旧数据，不清空
-  } finally {
-    fmLoading.value = false
-  }
-}
-
-async function loadFmRemoteBackups() {
-  if (!fmRestoreDestId.value) {
-    fmRemoteEntries.value = []
-    fmRemoteError.value = ''
-    return
-  }
-  fmRemoteLoading.value = true
-  fmRemoteError.value = ''
-  try {
-    fmRemoteEntries.value = await listRemoteBackups(fmRestoreDestId.value)
-  } catch (e) {
-    fmRemoteError.value = translate(String(e))
-    // 失败保留已选目的地/包
-  } finally {
-    fmRemoteLoading.value = false
-  }
-}
-
-function onFmRestoreDestChange() {
-  fmRestoreRemoteKey.value = ''
-  fmRemoteError.value = ''
-  void loadFmRemoteBackups()
-}
-
-function fmBegin(action: FmBusy, snapshotId: string, destId: string) {
-  clearTimeout(fmProgressTimer)
-  fmState.value = action
-  fmError.value = ''
-  fmRetryable.value = false
-  fmNotice.value = ''
-  fmProgress.value = null
-  fmCompleted.value = null
-  fmActive.value = { action, snapshotId, destId }
-}
-
-function fmEnd() {
-  fmActive.value = null
-  fmState.value = 'idle'
-  if (fmCompleted.value?.status === 'Succeeded' || fmNotice.value) {
-    clearTimeout(fmProgressTimer)
-    // 让 100% 停留一瞬再收起，回到 idle；进度条不常驻
-    fmProgressTimer = setTimeout(() => { fmProgress.value = null; fmCompleted.value = null }, 1500)
-  }
-}
-
-function fmFail(raw: string) {
-  fmError.value = translate(raw)
-  fmRetryable.value = fmIsRetryable(raw)
-  fmProgress.value = null // 失败收起进度条，就地错误态保留已选目的地/包
-}
-
-async function createFullMachine() {
-  if (fmState.value !== 'idle') return
-  fmBegin('creating', '', '')
-  fmLastAction.value = 'create'
-  try {
-    const meta = await createFullMachineSnapshot()
-    fmNotice.value = `${t('backupTransferStatusSucceeded')} · ${meta.id}`
-    fmUploadSnapshotId.value = meta.id
-    await loadFullMachineSnapshots()
-  } catch (e) {
-    fmFail(String(e))
-    await loadFullMachineSnapshots()
-  } finally {
-    fmEnd()
-  }
-}
-
-async function uploadFullMachine() {
-  if (fmState.value !== 'idle' || !fmUploadSnapshotId.value || !fmUploadDestIds.value.length) return
-  fmBegin('uploading', fmUploadSnapshotId.value, fmUploadDestIds.value.join(','))
-  fmLastAction.value = 'upload'
-  try {
-    const jobs = await uploadFullMachineSnapshot(fmUploadSnapshotId.value, [...fmUploadDestIds.value])
-    fmNotice.value = t('fullmachineUploadQueued', { count: jobs.length })
-  } catch (e) {
-    fmFail(String(e))
-  } finally {
-    fmEnd()
-  }
-}
-
-/** 还原前二次确认：不可逆动作的认知兜底（后端零写入是硬兜底）。 */
-async function restoreFullMachine() {
-  if (fmState.value !== 'idle' || !fmRestoreDestId.value || !fmRestoreRemoteKey.value) return
-  if (!(await confirmAsync(t('fullmachineRestoreHint'), { danger: true }))) return
-  const snapshotId = fmSnapshotIdFromRemoteKey(fmRestoreRemoteKey.value)
-  fmBegin('restoring', snapshotId, fmRestoreDestId.value)
-  fmLastAction.value = 'restore'
-  try {
-    // 横幅唯一数据源 = 命令返回；completed 事件仅终态信号，不携带 needs_refill/token/增量。
-    const res: FullMachineRestoreResult = await downloadAndRestoreFullMachine(fmRestoreDestId.value, fmRestoreRemoteKey.value)
-    showFullmachineRefill(res)
-    fmProgress.value = { phase: 'done', bytes_done: 0, bytes_total: 0, percent: 100, snapshot_id: res.snapshot_id }
-    fmCompleted.value = { status: 'Succeeded', operation: 'Restore', snapshot_id: res.snapshot_id }
-  } catch (e) {
-    fmFail(String(e))
-  } finally {
-    fmEnd()
-  }
-}
-
-/** remote_key 形如 fullmachine/<id>.zip；解析失败返回空串 = 不按 snapshot_id 过滤。 */
-function fmSnapshotIdFromRemoteKey(remoteKey: string): string {
-  const m = remoteKey.match(/fullmachine\/(\d{8}_\d{6}(?:-\d+)?)\.zip/)
-  return m ? m[1] : ''
-}
-
-function retryLastFmAction() {
-  if (fmState.value !== 'idle') return
-  if (fmLastAction.value === 'create') void createFullMachine()
-  else if (fmLastAction.value === 'upload') void uploadFullMachine()
-  else if (fmLastAction.value === 'restore') void restoreFullMachine()
-}
-
-async function loadFullMachineSchedule() {
-  try {
-    fmSchedule.value = await getFullMachineSchedule()
-  } catch {
-    // 默认 enabled=false（手动为主）；加载失败不阻断整机区
-  }
-}
-
-async function saveFullMachineSchedule() {
-  if (fmScheduleSaving.value) return
-  fmScheduleSaving.value = true
-  fmScheduleError.value = ''
-  const hours = Number(fmSchedule.value.interval_hours)
-  if (!Number.isFinite(hours) || hours < 1 || hours > 720) {
-    fmScheduleError.value = t('backupTransferInvalidPolicy')
-    fmScheduleSaving.value = false
-    return
-  }
-  try {
-    // keep_count / dest_ids 原样透传，不露出、不置空（02-ui-design §5）
-    fmSchedule.value = await setFullMachineSchedule({ ...fmSchedule.value, interval_hours: Math.floor(hours), version: 1 })
-    toast(t('backupSyncSaved'), 'ok')
-  } catch (e) {
-    fmScheduleError.value = translate(String(e))
-  } finally {
-    fmScheduleSaving.value = false
-  }
-}
 
 onMounted(async () => {
   unlistenDegraded = await listen<CredentialDegradedEvent>('backup-credential-degraded', (e) => {
@@ -1212,32 +809,7 @@ onMounted(async () => {
     completedEvent.value = e.payload // 保留裸 i18n:key 供可重试判定
   })
   // 整机事件走 @/utils/transport；payload 不经过 ipc.ts 转译，错误码保留裸 i18n:key。
-  unlistenFmProgress = await listen<FullMachineProgress>('fullmachine-progress', (e) => {
-    const active = fmActive.value
-    if (!active) return
-    const p = e.payload
-    if (p.snapshot_id && active.snapshotId && p.snapshot_id !== active.snapshotId) return
-    // payload 契约无 dest_id；后端若补充该字段，一并按本次目的地过滤
-    const withDest = p as FullMachineProgress & { dest_id?: string }
-    if (withDest.dest_id && active.destId && withDest.dest_id !== active.destId) return
-    fmProgress.value = p
-  })
-  unlistenFmCompleted = await listen<FullMachineCompleted>('fullmachine-completed', (e) => {
-    const active = fmActive.value
-    if (!active || active.action === 'uploading') return
-    const c = e.payload
-    if (active.action === 'creating' && c.operation !== 'Create') return
-    if (active.action === 'restoring' && c.operation !== 'Restore') return
-    fmCompleted.value = c // 裸 i18n:key 保留供可重试判定；不含 needs_refill
-    if (c.status === 'Succeeded') {
-      fmProgress.value = { phase: 'done', bytes_done: 0, bytes_total: 0, percent: 100, snapshot_id: c.snapshot_id }
-    } else if (c.error_code) {
-      fmFail(c.error_code)
-    }
-  })
   await load()
-  await loadFullMachineSnapshots()
-  await loadFullMachineSchedule()
   try {
     instances.value = await invoke<InstalledSoftware[]>('list_installed_software')
   } catch {
@@ -1257,11 +829,6 @@ onUnmounted(() => {
   unlistenProgress = null
   unlistenCompleted?.()
   unlistenCompleted = null
-  unlistenFmProgress?.()
-  unlistenFmProgress = null
-  unlistenFmCompleted?.()
-  unlistenFmCompleted = null
-  clearTimeout(fmProgressTimer)
 })
 </script>
 
@@ -1346,27 +913,4 @@ onUnmounted(() => {
   .restore-selects, .manual-fields { grid-template-columns: 1fr; }
 }
 /* 整机快照：沿用屏 E 语义类与四组刻度，零新增 token */
-.fullmachine-snapshot { display: flex; flex-direction: column; gap: 12px; padding-top: 12px; border-top: 1px solid var(--color-border); }
-.fullmachine-snapshot .dest-row.selected { background: color-mix(in oklch, var(--color-primary) 6%, transparent); border-radius: var(--radius-md); }
-.fullmachine-snapshot .dest-row input[type='radio'] { flex: none; width: 16px; height: 16px; accent-color: var(--color-primary); }
-.fullmachine-snapshot .dest-title .kind-chip svg { width: 12px; height: 12px; flex: none; }
-.dest-id { font-size: 11px; color: var(--color-muted-foreground); }
-.roots { overflow-wrap: anywhere; }
-.fm-controls { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; align-items: start; }
-.fm-control { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
-.fm-control select[multiple] { height: auto; min-height: 64px; padding: 4px 8px; }
-.fullmachine-snapshot .restore-selects { grid-template-columns: 1fr; }
-.fm-notice { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--color-success); overflow-wrap: anywhere; }
-.fm-notice svg { width: 12px; height: 12px; flex: none; }
-.fm-restore-hint { font-size: 11px; }
-.fm-schedule-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: end; margin-top: 8px; }
-.fm-schedule-grid .field input { width: 100%; }
-.fm-schedule .section-desc { margin-top: 4px; }
-@container (max-width: 760px) {
-  .fm-controls, .fm-schedule-grid { grid-template-columns: 1fr; }
-}
-@media (prefers-reduced-motion: reduce) {
-  .sk-badge, .sk-lines, .sk-switch { animation: none; }
-  .progress-fill { transition: none; }
-}
 </style>

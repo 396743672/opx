@@ -261,7 +261,7 @@ test('manual snapshot form covers every ManualSnapshotMeta field and keeps data 
 // ---------------- 整机快照与灾难还原（01-spec §4/§7 / 02-ui-design）结构性守卫 ----------------
 
 test('fullmachine section is desktop-only and listens to the two authoritative events', () => {
-  const src = read('../src/modules/settings/components/BackupSyncTab.vue')
+  const src = read('../src/modules/settings/components/FullmachineTab.vue')
   assert.match(src, /<section v-if="isDesktop" class="fullmachine-snapshot">/, '整机区必须 v-if="isDesktop"')
   assert.ok(src.includes("listen<FullMachineProgress>('fullmachine-progress'"), '必须订阅进度事件')
   assert.ok(src.includes("listen<FullMachineCompleted>('fullmachine-completed'"), '必须订阅完成事件')
@@ -285,7 +285,7 @@ test('fullmachine commands go through the single @/utils/ipc entry', () => {
 })
 
 test('fullmachine progress caps unknown total at 95 and only done/completed reaches 100', () => {
-  const src = read('../src/modules/settings/components/BackupSyncTab.vue')
+  const src = read('../src/modules/settings/components/FullmachineTab.vue')
   const width = src.slice(src.indexOf('const fmProgressWidth = computed'), src.indexOf('const fmProgressText = computed'))
   assert.ok(width.includes("p.phase === 'done'"), 'phase=done 才 100')
   assert.ok(width.includes("fmCompleted.value?.status === 'Succeeded'"), 'completed(Succeeded) 才 100')
@@ -294,7 +294,7 @@ test('fullmachine progress caps unknown total at 95 and only done/completed reac
 })
 
 test('all 8 phases use dedicated fullmachine keys without reusing legacy keys', () => {
-  const src = read('../src/modules/settings/components/BackupSyncTab.vue')
+  const src = read('../src/modules/settings/components/FullmachineTab.vue')
   const map = src.slice(src.indexOf('const FM_PHASE_LABEL_KEYS'), src.indexOf('function fmPhaseLabel'))
   for (const k of [
     'fullmachinePhasePacking', 'fullmachinePhaseUploading', 'fullmachinePhaseListing',
@@ -307,8 +307,8 @@ test('all 8 phases use dedicated fullmachine keys without reusing legacy keys', 
 })
 
 test('fullmachine section renders four states, confirms restore and takes refill data from the command result', () => {
-  const src = read('../src/modules/settings/components/BackupSyncTab.vue')
-  const section = src.slice(src.indexOf('class="fullmachine-snapshot"'), src.indexOf('class="save-bar"'))
+  const src = read('../src/modules/settings/components/FullmachineTab.vue')
+  const section = src.slice(src.indexOf('class="fullmachine-snapshot"'), src.indexOf('</template>'))
   assert.ok(section.includes('class="skeleton-list"'), '加载态骨架')
   assert.ok(section.includes("$t('fullmachineNoSnapshot')"), '空态')
   assert.ok(section.includes('class="error-state"'), '错误态就地')
@@ -339,11 +339,27 @@ test('refill banner is a module singleton hosted above CategoryTabs in SettingsP
 
 test('fullmachine UI uses mdi icons only, no emoji and no hardcoded copy', () => {
   const emoji = /[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u
-  for (const f of ['../src/modules/settings/components/BackupSyncTab.vue', '../src/modules/settings/components/FullmachineRefillBanner.vue']) {
+  for (const f of ['../src/modules/settings/components/FullmachineTab.vue', '../src/modules/settings/components/FullmachineRefillBanner.vue']) {
     assert.equal(emoji.test(read(f)), false, `${f} 禁止 emoji 功能图标`)
   }
   const banner = read('../src/modules/settings/components/FullmachineRefillBanner.vue')
   assert.equal(banner.includes('去填写'), false, '按钮文案必须走 fullmachineGoFill')
   assert.equal(banner.includes('整机还原完成'), false, '横幅标题必须走 fullmachineRefillBanner')
   assert.equal(/#[0-9a-fA-F]{3,8}/.test(banner), false, '禁止裸 hex')
+})
+
+test('fullmachine is a dedicated settings tab, not embedded in the backup-sync tab', () => {
+  const page = read('../src/modules/settings/pages/SettingsPage.vue')
+  assert.ok(page.includes('import FullmachineTab from'), '必须导入独立整机组价')
+  assert.ok(page.includes('<FullmachineTab v-if="activeTab === \'fullmachine\'" />'), '必须挂载独立整机 tab')
+  assert.match(page, /TAB_KEYS = \[[^\]]*'fullmachine'/, 'URL ?tab= 必须接受 fullmachine')
+  assert.ok(page.includes("{ key: 'fullmachine', label: t('fullmachineTab')"), 'tab 标签必须走 i18n key')
+  const backupSync = read('../src/modules/settings/components/BackupSyncTab.vue')
+  assert.equal(backupSync.includes('fullmachine-snapshot'), false, '备份同步 tab 不得再嵌整机区')
+  assert.equal(backupSync.includes('fullmachine'), false, '备份同步 tab 不得残留整机引用')
+  const fullmachine = read('../src/modules/settings/components/FullmachineTab.vue')
+  assert.ok(fullmachine.includes('class="fullmachine-tab"'), '整机 tab 必须有独立根类')
+  for (const f of ['../src/locales/zh-CN.ts', '../src/locales/en-US.ts']) {
+    assert.match(read(f), /fullmachineTab:/, `${f} 缺少 tab 名词条`)
+  }
 })

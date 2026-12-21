@@ -1557,6 +1557,7 @@ export default {
   backupTransferMetaSourceManual: '手动补录',
 
   // 整机快照与灾难还原（§4.7 + team-lead/架构师裁决追加；中英双份同改）
+  fullmachineTab: '整机备份',
   fullmachineSectionTitle: '整机快照与灾难还原',
   fullmachineSectionDesc: '打包软件、数据、配置为一键还原的整机基线',
   fullmachineCreate: '创建整机基线',

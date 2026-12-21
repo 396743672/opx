@@ -624,6 +624,8 @@
 
       <!-- ===== 备份同步（独立数据归属：显式命令保存，字段不进全局 settings/watch） ===== -->
       <BackupSyncTab v-if="activeTab === 'backupSync'" />
+      <!-- ===== 整机快照与灾难还原（独立 tab：整机命令不进 settings/watch） ===== -->
+      <FullmachineTab v-if="activeTab === 'fullmachine'" />
     </div>
   </div>
 </template>
@@ -646,6 +648,7 @@ import SwitchBtn from '@/components/SwitchBtn.vue'
 import CategoryTabs, { type CategoryTab } from '@/modules/software-manager/components/CategoryTabs.vue'
 import IntegerSettingInput from '../components/IntegerSettingInput.vue'
 import BackupSyncTab from '../components/BackupSyncTab.vue'
+import FullmachineTab from '../components/FullmachineTab.vue'
 import FullmachineRefillBanner from '../components/FullmachineRefillBanner.vue'
 import { validInteger, validIntegerChanges, webPortFor, type IntegerInputs } from '../integerSettings'
 
@@ -656,7 +659,7 @@ const route = useRoute()
 const router = useRouter()
 
 // Tab 分区：选中状态存 URL query —— 刷新保持、可从别处直达；非法值回落首 Tab
-const TAB_KEYS = ['general', 'monitor', 'dns', 'security', 'backupSync'] as const
+const TAB_KEYS = ['general', 'monitor', 'dns', 'security', 'backupSync', 'fullmachine'] as const
 const activeTab = ref<string>(
   TAB_KEYS.includes(route.query.tab as (typeof TAB_KEYS)[number])
     ? (route.query.tab as string)
@@ -686,6 +689,7 @@ const settingsTabs = computed<CategoryTab[]>(() => [
   { key: 'dns', label: t('settingsTabDdns'), icon: 'mdi:dns-outline' },
   { key: 'security', label: t('settingsTabSecurity'), icon: 'mdi:shield-lock-outline' },
   { key: 'backupSync', label: t('backupSyncTab'), icon: 'mdi:cloud-upload-outline' },
+  { key: 'fullmachine', label: t('fullmachineTab'), icon: 'mdi:backup-restore' },
 ])
 
 const themeValue = ref<ThemeMode>('auto')
