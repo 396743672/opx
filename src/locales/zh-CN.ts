@@ -1613,6 +1613,7 @@ export default {
   fullmachineDeleteConfirm: '确定删除该整机基线？已上传到远端的备份不受影响',
   fullmachineDeleted: '整机基线已删除',
   fullmachineUploadCleaned: '上传完成，本地基线已清理',
+  fullmachineUploadProgress: '上传进度',
   fullmachineInUse: '该基线正在上传，暂不能删除',
   // 错误码（error.rs i18n_name）
   fullmachinePackFailed: '打包失败，请检查磁盘空间与文件权限',

@@ -557,3 +557,15 @@ test('fullmachine progress and errors render next to the triggering action, not 
   const backup = fm.slice(fm.indexOf('fullmachineGroupBackup'), fm.indexOf('fullmachineGroupRestore'))
   assert.ok(backup.indexOf('download-progress') > backup.indexOf('createFullMachine'), '备份区进度紧跟创建按钮')
 })
+
+test('fullmachine upload shows per-destination progress from backup-transfer events', () => {
+  const fm = read('../src/modules/settings/components/FullmachineTab.vue')
+  assert.ok(fm.includes("listen<TransferProgressEvent>('backup-transfer-progress'"), '上传进度订阅传输事件而非整机进度事件')
+  assert.ok(fm.includes('fmUploadActiveSnapshot'), '按本次上传 snapshot 绑定事件')
+  assert.ok(fm.includes('fmUploadDestIds.value.includes(p.destination_id)'), '只收本次勾选目的地')
+  assert.ok(fm.includes('fmUploadRows.value = fmUploadRows.value.filter'), '完成/失败后收起进度行')
+  assert.ok(fm.includes('uploadPhaseLabel(row.phase)'), '阶段文案走通用传输词条')
+  assert.ok(fm.includes("$t('fullmachineUploadProgress')"), '上传进度标题走 i18n')
+  const backup = fm.slice(fm.indexOf('fullmachineGroupBackup'), fm.indexOf('fullmachineGroupRestore'))
+  assert.ok(backup.indexOf('fm-upload-progress') > backup.indexOf('uploadFullMachine'), '进度行紧随上传按钮')
+})

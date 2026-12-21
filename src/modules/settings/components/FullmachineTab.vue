@@ -24,7 +24,9 @@ import type {
   FullMachineCompleted, FullMachinePhase, FullMachineProgress,
   FullMachineRestoreResult, FullMachineSchedule, FullMachineSnapshotMeta,
 } from '@/models/fullmachine'
-import type { Destination, RemoteBackupEntry, TransferCompletedEvent } from '@/models/backupTransfer'
+import type {
+  Destination, RemoteBackupEntry, TransferCompletedEvent, TransferPhase, TransferProgressEvent,
+} from '@/models/backupTransfer'
 
 const { t } = useI18n()
 const route = useRoute()
@@ -47,6 +49,18 @@ const fmRemoteEntries = ref<RemoteBackupEntry[]>([])
 const fmRemoteLoading = ref(false)
 const fmRemoteError = ref('')
 const fmProgress = ref<FullMachineProgress | null>(null)
+/** 上传进度：backup-transfer-progress 事件驱动，按目的地一行；与本次上传的 snapshot_id 绑定。 */
+interface FmUploadRow {
+  destId: string
+  destName: string
+  phase: TransferPhase
+  percent: number
+  bytesSent: number
+  bytesTotal: number
+}
+const fmUploadRows = ref<FmUploadRow[]>([])
+const fmUploadActiveSnapshot = ref('')
+const fmUploadPending = ref(0)
 const fmError = ref('')
 const fmRetryable = ref(false)
 const fmNotice = ref('')
@@ -60,6 +74,7 @@ const fmActive = ref<{ action: FmBusy; snapshotId: string; destId: string } | nu
 let fmProgressTimer: ReturnType<typeof setTimeout> | undefined
 let unlistenFmProgress: UnlistenFn | null = null
 let unlistenFmCompleted: UnlistenFn | null = null
+let unlistenTransferProgress: UnlistenFn | null = null
 let unlistenTransferCompleted: UnlistenFn | null = null
 
 function translate(code: string | null | undefined): string {
@@ -79,6 +94,18 @@ const FM_PHASE_LABEL_KEYS: Record<FullMachinePhase, string> = {
 }
 function fmPhaseLabel(p: FullMachinePhase): string {
   return t(FM_PHASE_LABEL_KEYS[p] ?? 'fullmachinePhasePacking')
+}
+
+/** 上传走 backup-transfer-progress（非 fullmachine-progress），阶段文案复用通用传输词条。 */
+const TRANSFER_PHASE_KEYS: Record<TransferPhase, string> = {
+  hashing: 'phaseHashing',
+  connecting: 'phaseConnecting',
+  uploading: 'phaseUploading',
+  verifying: 'phaseVerifying',
+  done: 'phaseDone',
+}
+function uploadPhaseLabel(phase: TransferPhase): string {
+  return t(TRANSFER_PHASE_KEYS[phase] ?? 'phaseUploading')
 }
 function formatFmTime(rfc: string): string {
   if (!rfc) return '—'
@@ -226,8 +253,18 @@ async function deleteBaseline(s: FullMachineSnapshotMeta) {
   }
 }
 
-/** 上传任务完成（backup-transfer-completed）：全部目的地成功后后端自动清理本地基线，刷新列表。 */
+/** 上传任务完成（backup-transfer-completed）：收起该目的地进度行；全部目的地成功后后端自动清理本地基线。 */
 async function onTransferCompleted(p: TransferCompletedEvent) {
+  if (p.snapshot_id === fmUploadActiveSnapshot.value) {
+    const row = fmUploadRows.value.find((r) => r.destId === p.destination_id)
+    fmUploadRows.value = fmUploadRows.value.filter((r) => r.destId !== p.destination_id)
+    fmUploadPending.value = Math.max(0, fmUploadPending.value - 1)
+    if (fmUploadPending.value === 0) fmUploadActiveSnapshot.value = ''
+    if (p.status !== 'Succeeded' && p.status !== 'Skipped') {
+      const reason = p.error_code ? translate(p.error_code) : t('backupTransferStatusFailed')
+      fmError.value = `${row?.destName ?? p.destination_id}：${reason}`
+    }
+  }
   if (p.status !== 'Succeeded') return
   if (!fmSnapshots.value.some((s) => s.id === p.snapshot_id)) return
   await loadFullMachineSnapshots()
@@ -258,10 +295,27 @@ async function uploadFullMachine() {
   if (fmState.value !== 'idle' || !fmUploadSnapshotId.value || !fmUploadDestIds.value.length) return
   fmBegin('uploading', fmUploadSnapshotId.value, fmUploadDestIds.value.join(','))
   fmLastAction.value = 'upload'
+  // 进度行只属于本次上传；先绑定 snapshot 再发命令，避免事件早于命令返回时漏接
+  fmUploadActiveSnapshot.value = fmUploadSnapshotId.value
+  fmUploadPending.value = fmUploadDestIds.value.length
+  fmUploadRows.value = []
   try {
     const jobs = await uploadFullMachineSnapshot(fmUploadSnapshotId.value, [...fmUploadDestIds.value])
     fmNotice.value = t('fullmachineUploadQueued', { count: jobs.length })
+    // 命令返回时事件可能已到达：已有行保留事件里的实时状态，未到达的目的地先占位
+    const live = fmUploadRows.value
+    fmUploadRows.value = jobs.map((j) => live.find((r) => r.destId === j.destination_id) ?? {
+      destId: j.destination_id,
+      destName: destinations.value.find((d) => d.id === j.destination_id)?.name ?? j.destination_id,
+      phase: 'hashing' as TransferPhase,
+      percent: 0,
+      bytesSent: j.bytes_sent,
+      bytesTotal: j.bytes_total,
+    })
   } catch (e) {
+    fmUploadActiveSnapshot.value = ''
+    fmUploadPending.value = 0
+    fmUploadRows.value = []
     fmFail(String(e))
   } finally {
     fmEnd()
@@ -355,7 +409,24 @@ onMounted(async () => {
       fmFail(c.error_code)
     }
   })
-  // 上传任务完成（backup-transfer-completed）：全部目的地成功后后端自动清理本地基线，刷新列表
+  // 上传进度走 backup-transfer-progress（非 fullmachine-progress）：只收本次上传的 snapshot + 目的地
+  unlistenTransferProgress = await listen<TransferProgressEvent>('backup-transfer-progress', (e) => {
+    const p = e.payload
+    if (p.snapshot_id !== fmUploadActiveSnapshot.value) return
+    if (!fmUploadDestIds.value.includes(p.destination_id)) return
+    const row: FmUploadRow = {
+      destId: p.destination_id,
+      destName: destinations.value.find((d) => d.id === p.destination_id)?.name ?? p.destination_id,
+      phase: p.phase,
+      percent: Math.min(100, Math.max(0, p.percent)),
+      bytesSent: p.bytes_sent,
+      bytesTotal: p.bytes_total,
+    }
+    const idx = fmUploadRows.value.findIndex((r) => r.destId === row.destId)
+    if (idx >= 0) fmUploadRows.value[idx] = row
+    else fmUploadRows.value.push(row)
+  })
+  // 上传任务完成（backup-transfer-completed）：收起进度行；全部目的地成功后后端自动清理本地基线
   unlistenTransferCompleted = await listen<TransferCompletedEvent>('backup-transfer-completed', (e) => {
     void onTransferCompleted(e.payload)
   })
@@ -368,6 +439,8 @@ onUnmounted(() => {
   unlistenFmProgress = null
   unlistenFmCompleted?.()
   unlistenFmCompleted = null
+  unlistenTransferProgress?.()
+  unlistenTransferProgress = null
   unlistenTransferCompleted?.()
   unlistenTransferCompleted = null
   clearTimeout(fmProgressTimer)
@@ -515,6 +588,24 @@ onUnmounted(() => {
           </button>
           <span v-if="fmNotice" class="fm-notice"><Icon icon="mdi:check-circle" /> {{ fmNotice }}</span>
         </div>
+
+        <!-- 上传进度：按目的地一行，就近显示在上传按钮下方；完成/失败事件到达即收起 -->
+        <div v-if="fmUploadRows.length" class="fm-upload-progress" role="status" :aria-label="$t('fullmachineUploadProgress')">
+          <div class="fm-upload-head">
+            <Icon icon="mdi:cloud-upload-outline" />
+            <span>{{ $t('fullmachineUploadProgress') }}</span>
+          </div>
+          <div v-for="row in fmUploadRows" :key="row.destId" class="fm-upload-row">
+            <div class="progress-line">
+              <span class="fm-upload-name" :title="row.destName">{{ row.destName }}</span>
+              <span class="fm-upload-phase">{{ uploadPhaseLabel(row.phase) }}</span>
+              <span class="progress-text tnum">{{ formatBytes(row.bytesSent) }} / {{ formatBytes(row.bytesTotal) }} · {{ row.percent }}%</span>
+            </div>
+            <div class="progress-track" role="progressbar" :aria-valuenow="row.percent" aria-valuemin="0" aria-valuemax="100">
+              <div class="progress-fill" :style="{ width: `${row.percent}%` }" />
+            </div>
+          </div>
+        </div>
       </section>
 
       <!-- ===== 还原：选目的地 → 选远端备份 → 下载并还原 ===== -->
@@ -632,7 +723,13 @@ onUnmounted(() => {
 .field select, .field input { height: 32px; min-width: 0; padding: 0 8px; font-size: 13px; color: var(--color-foreground); background: var(--color-card); border: 1px solid var(--color-border); border-radius: var(--radius-md); }
 .field input[type='datetime-local'] { padding-right: 4px; }
 .field-label { padding: 0; }
-.download-progress { display: flex; flex-direction: column; gap: 8px; padding: 8px 12px; border-radius: var(--radius-md); background: var(--color-muted); }
+.download-progress, .fm-upload-progress { display: flex; flex-direction: column; gap: 8px; padding: 8px 12px; border-radius: var(--radius-md); background: var(--color-muted); }
+.fm-upload-head { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--color-foreground); }
+.fm-upload-head svg { width: 14px; height: 14px; flex: none; }
+.fm-upload-row { display: flex; flex-direction: column; gap: 4px; }
+.fm-upload-row .progress-line { font-size: 11px; }
+.fm-upload-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-foreground); }
+.fm-upload-phase { flex: none; color: var(--color-muted-foreground); }
 .progress-line { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 12px; color: var(--color-muted-foreground); }
 .progress-track { height: 4px; flex: 1; border-radius: 999px; background: var(--color-border); overflow: hidden; }
 .progress-fill { height: 100%; border-radius: 999px; background: var(--color-primary); transition: width 150ms ease; }

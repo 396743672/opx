@@ -1622,6 +1622,7 @@ export default {
   fullmachineDeleteConfirm: 'Delete this baseline? Backups already uploaded to destinations are unaffected',
   fullmachineDeleted: 'Baseline deleted',
   fullmachineUploadCleaned: 'Upload complete — local baseline cleaned up',
+  fullmachineUploadProgress: 'Upload progress',
   fullmachineInUse: 'This baseline is uploading — it cannot be deleted yet',
   // Error codes (error.rs i18n_name)
   fullmachinePackFailed: 'Packaging failed — check disk space and file permissions',
