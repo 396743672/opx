@@ -1,6 +1,10 @@
 // 备份远程传输数据模型 —— 字段逐字对齐 02-technical-spec.md §3.3 / §3.5 / §5.4。
 // 纪律：TS 端不得出现 Rust 没有的字段；phases/percent 只属于 progress 事件，不属于 TransferJob。
 // 渲染输入三字段（software_name/version/snapshot_created_at）由后端 enqueue 冻结，前端只读、不手填。
+// 远程恢复部分逐字对齐 04-remote-restore-spec.md §5.1（key 对前端不透明，phase 只属于事件）。
+
+/** SnapshotMeta 唯一权威定义在 software.ts；这里只做转发，禁止另造近似结构（04 Spec §0.5 #6）。 */
+export type { SnapshotMeta } from '@/models/software'
 
 export type DestinationKind = 'local_dir' | 'sftp' | 'ftps' | 'webdav' | 'smb' | 'cloud_api'
 export type BackendKind = 'OsKeyring' | 'LocalEncrypted'
@@ -235,3 +239,76 @@ export function validateTemplate(template: string): TemplateValidation {
   }
   return { ok: true }
 }
+
+// ---------------- 远程恢复（04 Spec §5.1，字段逐字对齐，不自造） ----------------
+
+/** Rust enum RemoteEntryKind 的 serde(snake_case) 取值。 */
+export type RemoteEntryKind = 'snapshot_zip' | 'manifest_sidecar' | 'checksum_sidecar' | 'unknown'
+/** Rust enum ManifestSource 的 serde(snake_case) 取值。 */
+export type ManifestSource = 'sidecar' | 'manual' | 'none'
+/** phase 只存在于 backup-restore-progress 事件，不属于 DownloadResult。 */
+export type RestorePhase = 'listing' | 'downloading' | 'verifying' | 'landing' | 'done'
+
+export interface RemoteBackupEntry {
+  /** 后端原生完整远端键；对前端不透明，仅原样回传命令入参，绝不拼接为本地路径。 */
+  key: string
+  snapshot_id: string
+  filename: string
+  kind: RemoteEntryKind
+  /** 服务端未报告大小时为 0（webdav/ftps 常见），UI 显示「—」不谎报 0 B。 */
+  size_bytes: number
+  /** RFC3339（尽力），解析不了为 null，UI 显示「—」不编造时间。 */
+  modified_at: string | null
+  has_manifest: boolean
+  has_checksum: boolean
+}
+
+/** 远端备份列表行（前端展示用）：从 RemoteBackupEntry 投影，key 保持不透明。 */
+export interface RemoteBackupRow extends RemoteBackupEntry {
+  /** size_bytes=0 → '—'；modified_at=null → '—'。 */
+  sizeLabel: string
+  timeLabel: string
+}
+
+/** 成功态 DTO；失败态走命令 Err(i18n:key)，不返回半截对象（04 Spec §6.5）。 */
+export interface DownloadResult {
+  snapshot_id: string
+  installed_id: string
+  destination_id: string
+  size_bytes: number
+  sha256_hex: string
+  manifest_source: ManifestSource
+  error_code: string | null
+}
+
+/** 旧备份手动补录输入；snapshot_id/size_bytes/major_version 由服务端填充，前端不传。 */
+export interface ManualSnapshotMeta {
+  source_key: string
+  source_version: string
+  created_at: string
+  name: string | null
+  note: string | null
+}
+
+/** backup-restore-progress 事件 payload（不经过 ipc.ts 转译）。 */
+export interface BackupRestoreProgressEvent {
+  dest_id: string
+  snapshot_id: string
+  bytes_downloaded: number
+  bytes_total: number
+  percent: number
+  phase: RestorePhase
+}
+
+/** backup-restore-completed 事件 payload；error_code 为裸 i18n:key，显示点用 translateError。 */
+export interface BackupRestoreCompletedEvent {
+  dest_id: string
+  snapshot_id: string
+  status: string
+  manifest_source: ManifestSource
+  error_code?: string | null
+}
+
+/** 04 Spec §5.1 命名别名，与上面的事件类型同形。 */
+export type DownloadProgress = BackupRestoreProgressEvent
+export type DownloadCompleted = BackupRestoreCompletedEvent

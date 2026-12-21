@@ -4,15 +4,24 @@
 //! - TLS：默认强制校验；`accept_invalid_certs=true` 仅在用户显式勾选后出现（§8.3）。
 //! - SSRF：协议白名单 + 拒绝内网元数据地址（§8.2）。
 
+use std::collections::HashSet;
+use std::io::Write;
+use std::path::Path;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::StreamExt;
 use reqwest::Method;
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::services::backup_transfer::backend::TransferBackend;
 use crate::services::backup_transfer::error::TransferError;
-use crate::services::backup_transfer::model::{Destination, Secret, TestResult, TransferJob};
+use crate::services::backup_transfer::integrity::hex;
+use crate::services::backup_transfer::model::{
+    snapshot_id_from_filename, validate_remote_key, Destination, DownloadedFile, RemoteBackupEntry,
+    RemoteEntryKind, RemoteManifestSidecar, Secret, TestResult, TransferJob,
+};
 
 pub struct WebdavBackend;
 
@@ -154,6 +163,7 @@ impl TransferBackend for WebdavBackend {
         dest: &Destination,
         job: &TransferJob,
         sha256_hex: &str,
+        manifest: &RemoteManifestSidecar,
     ) -> Result<(), TransferError> {
         let part_url = Self::join_url(dest, job, true)?;
         let final_url = Self::join_url(dest, job, false)?;
@@ -169,7 +179,7 @@ impl TransferBackend for WebdavBackend {
         if !resp.status().is_success() {
             return Err(TransferError::Io("webdav MOVE failed".into()));
         }
-        // 写 .sha256 sidecar（PUT 明文 hex，非敏感）
+        // 两个 sidecar 在同一次 finalize 内写，避免中间态
         let sidecar_url = format!("{final_url}.sha256");
         let resp = client
             .put(&sidecar_url)
@@ -178,7 +188,22 @@ impl TransferBackend for WebdavBackend {
             .await
             .map_err(|_| TransferError::Unreachable { dest_id: dest.id.clone() })?;
         if !resp.status().is_success() {
-            return Err(TransferError::Io("webdav sidecar PUT failed".into()));
+            return Err(TransferError::Io("webdav checksum sidecar PUT failed".into()));
+        }
+        let manifest_url = format!(
+            "{}.manifest.json",
+            final_url.strip_suffix(".zip").unwrap_or(&final_url)
+        );
+        let body = serde_json::to_vec_pretty(manifest)
+            .map_err(|e| TransferError::Io(format!("serialize manifest sidecar: {e}")))?;
+        let resp = client
+            .put(&manifest_url)
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| TransferError::Unreachable { dest_id: dest.id.clone() })?;
+        if !resp.status().is_success() {
+            return Err(TransferError::Io("webdav manifest sidecar PUT failed".into()));
         }
         Ok(())
     }
@@ -209,6 +234,186 @@ impl TransferBackend for WebdavBackend {
         }
         Ok(())
     }
+
+    async fn list_remote(
+        &self,
+        dest: &Destination,
+        cred: Option<&Secret>,
+    ) -> Result<Vec<RemoteBackupEntry>, TransferError> {
+        let base = Self::guard_url(dest)?;
+        let client = Self::client_for(dest)?;
+        let mut req = client
+            .request(Method::from_bytes(b"PROPFIND").unwrap(), &base)
+            .header("Depth", "infinity");
+        if let Some(c) = cred {
+            req = req.header("Authorization", format!("Basic {}", base64_encode(c.as_str())));
+        }
+        let resp = tokio::time::timeout(Duration::from_secs(15), req.send())
+            .await
+            .map_err(|_| TransferError::Timeout)?
+            .map_err(|_| TransferError::Unreachable { dest_id: dest.id.clone() })?;
+        if resp.status().as_u16() == 404 {
+            return Ok(vec![]);
+        }
+        if !resp.status().is_success() && resp.status().as_u16() != 207 {
+            return Err(TransferError::Unreachable { dest_id: dest.id.clone() });
+        }
+        let body = resp.text().await.map_err(|e| TransferError::Io(format!("propfind body: {e}")))?;
+        let hrefs = parse_propfind_hrefs(&body);
+        let sizes = parse_propfind_sizes(&body);
+        let all: HashSet<String> = hrefs
+            .iter()
+            .filter_map(|h| relative_key(h, &base))
+            .collect();
+        let mut entries = Vec::new();
+        for href in &hrefs {
+            let Some(key) = relative_key(href, &base) else { continue };
+            let filename = key.rsplit('/').next().unwrap_or("").to_string();
+            if !filename.ends_with(".zip") || filename.ends_with(".part") {
+                continue;
+            }
+            let Some(snapshot_id) = snapshot_id_from_filename(&filename) else { continue };
+            let manifest_key = key.strip_suffix(".zip").map(|s| format!("{s}.manifest.json"));
+            let checksum_key = format!("{key}.sha256");
+            entries.push(RemoteBackupEntry {
+                key,
+                snapshot_id,
+                filename,
+                kind: RemoteEntryKind::SnapshotZip,
+                size_bytes: sizes.get(href).copied().unwrap_or(0),
+                modified_at: None, // WebDAV 服务端最后修改时间格式各异，MVP 不强求
+                has_manifest: manifest_key.is_some_and(|k| all.contains(&k)),
+                has_checksum: all.contains(&checksum_key),
+            });
+        }
+        entries.sort_by(|a, b| b.snapshot_id.cmp(&a.snapshot_id));
+        Ok(entries)
+    }
+
+    async fn download_remote(
+        &self,
+        dest: &Destination,
+        cred: Option<&Secret>,
+        entry: &RemoteBackupEntry,
+        local_path: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<DownloadedFile, TransferError> {
+        if cancel.is_cancelled() {
+            return Err(TransferError::Cancelled);
+        }
+        let (_, kind) = validate_remote_key(&entry.key)?;
+        if kind != entry.kind {
+            return Err(TransferError::InvalidPath("entry kind mismatch".into()));
+        }
+        let base = Self::guard_url(dest)?;
+        let url = format!("{base}/{}", entry.key);
+        let client = Self::client_for(dest)?;
+        let mut req = client.get(&url);
+        if let Some(c) = cred {
+            req = req.header("Authorization", format!("Basic {}", base64_encode(c.as_str())));
+        }
+        let resp = tokio::time::timeout(Duration::from_secs(60), req.send())
+            .await
+            .map_err(|_| TransferError::Timeout)?
+            .map_err(|e| TransferError::Io(format!("webdav GET: {}", e.without_url())))?;
+        if resp.status().as_u16() == 404 {
+            return Err(TransferError::RemoteNotFound(entry.key.clone()));
+        }
+        if !resp.status().is_success() {
+            return Err(TransferError::Unreachable { dest_id: dest.id.clone() });
+        }
+        if let Some(parent) = local_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| TransferError::Io(format!("mkdir staging: {e}")))?;
+        }
+        let mut out = std::fs::File::create(local_path)
+            .map_err(|e| TransferError::Io(format!("create staging file: {e}")))?;
+        let mut hasher = Sha256::new();
+        let mut total = 0u64;
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            if cancel.is_cancelled() {
+                return Err(TransferError::Cancelled);
+            }
+            let chunk = chunk.map_err(|e| TransferError::Io(format!("webdav stream: {}", e.without_url())))?;
+            out.write_all(&chunk)
+                .map_err(|e| TransferError::Io(format!("download write: {e}")))?;
+            hasher.update(&chunk);
+            total += chunk.len() as u64;
+        }
+        out.flush().map_err(|e| TransferError::Io(format!("download flush: {e}")))?;
+        Ok(DownloadedFile {
+            local_path: local_path.to_path_buf(),
+            bytes_written: total,
+            sha256_hex: hex(&hasher.finalize()),
+        })
+    }
+}
+
+/// PROPFIND href（可能是绝对 URL 或路径）→ 相对 remote_base 的 key。
+fn relative_key(href: &str, base: &str) -> Option<String> {
+    let decoded = percent_decode(href);
+    let mut stripped = decoded.as_str();
+    if let Some(rest) = stripped.strip_prefix(base) {
+        stripped = rest;
+    } else if let Some((_, path)) = base.split_once("://").and_then(|(_, rest)| rest.split_once('/')) {
+        let origin_path = format!("/{path}");
+        if let Some(rest) = stripped.strip_prefix(&origin_path) {
+            stripped = rest;
+        }
+    }
+    let key = stripped.trim_start_matches('/');
+    if key.is_empty() || key.contains("..") {
+        return None;
+    }
+    Some(key.to_string())
+}
+
+/// 只解 `%XX`，避免引入新依赖；非法序列原样保留。
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 按 `<response>` 分段解析 Content-Length；与 `parse_propfind_content_length` 同一套标签口径。
+fn parse_propfind_sizes(xml: &str) -> std::collections::HashMap<String, u64> {
+    let lower = xml.to_ascii_lowercase();
+    let mut starts = Vec::new();
+    let mut from = 0;
+    while let Some(rel) = lower[from..].find("response") {
+        let idx = from + rel;
+        // 跳过 `</D:response>` 结束标签
+        if idx == 0 || lower.as_bytes()[idx - 1] != b'/' {
+            starts.push(idx);
+        }
+        from = idx + "response".len();
+    }
+    let mut out = std::collections::HashMap::new();
+    for (i, start) in starts.iter().enumerate() {
+        let end = starts.get(i + 1).copied().unwrap_or(xml.len());
+        let section = &xml[*start..end];
+        let hrefs = parse_propfind_hrefs(section);
+        if let (Some(href), Some(size)) = (
+            hrefs.first(),
+            parse_propfind_content_length(section),
+        ) {
+            out.insert(href.clone(), size);
+        }
+    }
+    out
 }
 
 fn base64_encode(s: &str) -> String {
@@ -292,6 +497,24 @@ mod tests {
         assert!(WebdavBackend::guard_url(&d).is_err(), "SSRF 元数据地址被拒");
         d.remote_base = "https://nas.example.com/dav".into();
         assert!(WebdavBackend::guard_url(&d).is_ok());
+    }
+
+    #[test]
+    fn relative_key_and_propfind_sizes() {
+        let base = "https://nas.example.com/dav";
+        assert_eq!(
+            relative_key("https://nas.example.com/dav/2026/12/17/20261217_093104.zip", base),
+            Some("2026/12/17/20261217_093104.zip".into())
+        );
+        assert_eq!(
+            relative_key("/dav/2026/12/17/20261217_093104.zip", base),
+            Some("2026/12/17/20261217_093104.zip".into())
+        );
+        assert_eq!(relative_key("/dav/../etc/passwd", base), None);
+        let xml = r#"<D:multistatus><D:response><D:href>/dav/a.zip</D:href><D:getcontentlength>12</D:getcontentlength></D:response><D:response><D:href>/dav/b.zip</D:href><D:getcontentlength>34</D:getcontentlength></D:response></D:multistatus>"#;
+        let sizes = parse_propfind_sizes(xml);
+        assert_eq!(sizes.get("/dav/a.zip"), Some(&12));
+        assert_eq!(sizes.get("/dav/b.zip"), Some(&34));
     }
     use crate::services::backup_transfer::model::DestinationKind;
 }

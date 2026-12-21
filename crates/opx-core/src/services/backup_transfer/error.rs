@@ -51,6 +51,12 @@ pub enum TransferError {
     AuthRequired,
     /// 授权失败（设备码/刷新 token 被拒、凭据损坏等）
     AuthFailed(String),
+    /// 远端 key 不存在（下载/列目录 404）
+    RemoteNotFound(String),
+    /// 远端缺少 `.zip.sha256` 校验基线
+    ChecksumMissing { snapshot_id: String },
+    /// manifest sidecar 格式坏 / schema_version 未知
+    ManifestInvalid(String),
 }
 
 impl TransferError {
@@ -83,6 +89,9 @@ impl TransferError {
             TransferError::FeatureDisabled => "backupTransferDisabled",
             TransferError::AuthRequired => "backupTransferAuthRequired",
             TransferError::AuthFailed(_) => "backupTransferAuthFailed",
+            TransferError::RemoteNotFound(_) => "backupTransferRemoteNotFound",
+            TransferError::ChecksumMissing { .. } => "backupTransferChecksumMissing",
+            TransferError::ManifestInvalid(_) => "backupTransferManifestInvalid",
         }
     }
 
@@ -91,6 +100,10 @@ impl TransferError {
     pub fn is_retryable(&self) -> bool {
         match self {
             TransferError::Unreachable { .. } | TransferError::Timeout => true,
+            // 远端恢复三类新错误：基线缺失/格式错误/对象不存在，重试不会改变结果
+            TransferError::RemoteNotFound(_)
+            | TransferError::ChecksumMissing { .. }
+            | TransferError::ManifestInvalid(_) => false,
             // Io 是否可重试由产生方在包装时决定：这里保守不可重试，
             // 连接类错误统一归一化为 Unreachable（对齐 reliability §三）。
             _ => false,
@@ -123,6 +136,11 @@ impl TransferError {
             TransferError::FeatureDisabled => "backup transfer disabled".into(),
             TransferError::AuthRequired => "auth required".into(),
             TransferError::AuthFailed(s) => format!("auth failed: {s}"),
+            TransferError::RemoteNotFound(s) => format!("remote not found: {s}"),
+            TransferError::ChecksumMissing { snapshot_id } => {
+                format!("checksum sidecar missing snapshot={snapshot_id}")
+            }
+            TransferError::ManifestInvalid(s) => format!("manifest invalid: {s}"),
         }
     }
 }
@@ -199,5 +217,24 @@ mod tests {
         .is_retryable());
         assert!(!TransferError::InvalidTemplate("x".into()).is_retryable());
         assert!(!TransferError::CredentialCorrupt { dest_id: "d".into() }.is_retryable());
+        assert!(!TransferError::RemoteNotFound("k".into()).is_retryable());
+        assert!(!TransferError::ChecksumMissing { snapshot_id: "s".into() }.is_retryable());
+        assert!(!TransferError::ManifestInvalid("schema".into()).is_retryable());
+    }
+
+    #[test]
+    fn remote_restore_error_i18n_keys() {
+        assert_eq!(
+            TransferError::RemoteNotFound("k".into()).to_i18n_key(),
+            "i18n:backupTransferRemoteNotFound"
+        );
+        assert_eq!(
+            TransferError::ChecksumMissing { snapshot_id: "s".into() }.to_i18n_key(),
+            "i18n:backupTransferChecksumMissing"
+        );
+        assert_eq!(
+            TransferError::ManifestInvalid("v".into()).to_i18n_key(),
+            "i18n:backupTransferManifestInvalid"
+        );
     }
 }

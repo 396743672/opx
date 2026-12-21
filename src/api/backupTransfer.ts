@@ -8,6 +8,10 @@ import type {
   BaiduDeviceCode,
   CredentialStatus,
   Destination,
+  DownloadResult,
+  ManualSnapshotMeta,
+  RemoteBackupEntry,
+  SnapshotMeta,
   TestResult,
   TransferHistoryPage,
   TransferJob,
@@ -103,4 +107,32 @@ export async function listTransferHistory(
     page: typeof obj.page === 'number' ? obj.page : page,
     limit: typeof obj.limit === 'number' ? obj.limit : limit,
   }
+}
+
+// ---------------- 远程恢复三条新命令（04 Spec §3.1 / §5.2） ----------------
+// 全部桌面独占（HTTP 通道 409 desktop_only）；invoke 仍走 @/utils/ipc 单一入口，
+// 错误 i18n 由该入口统一转译；进度事件由组件走 @/utils/transport 订阅。
+
+/** 列出远端备份（含日期分层目录里的旧备份）；key 对前端不透明。 */
+export function listRemoteBackups(destId: string): Promise<RemoteBackupEntry[]> {
+  return invoke<RemoteBackupEntry[]>('list_remote_backups', { destId })
+}
+
+/** 下载 + 校验 + 落地 + 重建 manifest；命令 await 完成，进度由事件驱动。 */
+export function downloadRemoteBackup(
+  destId: string,
+  remoteKey: string,
+  targetInstalledId: string,
+): Promise<DownloadResult> {
+  return invoke<DownloadResult>('download_remote_backup', { destId, remoteKey, targetInstalledId })
+}
+
+/** 旧备份（manifest_source=none）手动补录元数据；zip 须已由 download 落地。 */
+export function importRemoteManifest(
+  destId: string,
+  remoteKey: string,
+  targetInstalledId: string,
+  manual: ManualSnapshotMeta,
+): Promise<SnapshotMeta> {
+  return invoke<SnapshotMeta>('import_remote_manifest', { destId, remoteKey, targetInstalledId, manual })
 }

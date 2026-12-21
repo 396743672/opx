@@ -13,7 +13,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::services::backup_transfer::backend::{resolve_remote_full_path, TransferBackend};
 use crate::services::backup_transfer::error::TransferError;
-use crate::services::backup_transfer::model::{Destination, Secret, TestResult, TransferJob};
+use crate::services::backup_transfer::integrity::sha256_copy;
+use crate::services::backup_transfer::model::{
+    snapshot_id_from_filename, validate_remote_key, Destination, DownloadedFile, RemoteBackupEntry,
+    RemoteEntryKind, RemoteManifestSidecar, Secret, TestResult, TransferJob,
+};
 
 pub struct SftpBackend;
 
@@ -163,10 +167,13 @@ impl TransferBackend for SftpBackend {
         dest: &Destination,
         job: &TransferJob,
         sha256_hex: &str,
+        manifest: &RemoteManifestSidecar,
     ) -> Result<(), TransferError> {
         let dest = dest.clone();
         let job = job.clone();
         let sha = sha256_hex.to_string();
+        let manifest_json = serde_json::to_vec_pretty(manifest)
+            .map_err(|e| TransferError::Io(format!("serialize manifest sidecar: {e}")))?;
         tokio::task::spawn_blocking(move || {
             use std::io::Write;
             let sess = connect(&dest, None)?;
@@ -187,8 +194,18 @@ impl TransferBackend for SftpBackend {
                     0o644,
                     ssh2::OpenType::File,
                 )
-                .map_err(|e| TransferError::Io(format!("sftp sidecar open: {e}")))?;
-            f.write_all(sha.as_bytes()).map_err(|e| TransferError::Io(format!("sftp sidecar write: {e}")))?;
+                .map_err(|e| TransferError::Io(format!("sftp checksum sidecar open: {e}")))?;
+            f.write_all(sha.as_bytes()).map_err(|e| TransferError::Io(format!("sftp checksum sidecar write: {e}")))?;
+            let manifest_path = format!("{}.manifest.json", full.strip_suffix(".zip").unwrap_or(&full));
+            let mut mf = sftp
+                .open_mode(
+                    Path::new(&manifest_path),
+                    ssh2::OpenFlags::WRITE | ssh2::OpenFlags::CREATE | ssh2::OpenFlags::TRUNCATE,
+                    0o644,
+                    ssh2::OpenType::File,
+                )
+                .map_err(|e| TransferError::Io(format!("sftp manifest sidecar open: {e}")))?;
+            mf.write_all(&manifest_json).map_err(|e| TransferError::Io(format!("sftp manifest sidecar write: {e}")))?;
             Ok(())
         })
         .await
@@ -220,6 +237,124 @@ impl TransferBackend for SftpBackend {
                 let _ = sftp.unlink(Path::new(&format!("{old}.sha256")));
             }
             Ok(())
+        })
+        .await
+        .map_err(|e| TransferError::Io(format!("spawn: {e}")))?
+    }
+
+    async fn list_remote(
+        &self,
+        dest: &Destination,
+        cred: Option<&Secret>,
+    ) -> Result<Vec<RemoteBackupEntry>, TransferError> {
+        let dest = dest.clone();
+        let cred = cred.cloned();
+        tokio::task::spawn_blocking(move || {
+            let sess = connect(&dest, cred.as_ref())?;
+            let sftp = sess.sftp().map_err(|_| TransferError::Unreachable { dest_id: dest.id.clone() })?;
+            let base = dest.remote_base.trim_end_matches('/').to_string();
+            // BFS，深度上限 6 / 目录上限 300，防环 + 防远端被恶意构造拖死
+            let mut queue: Vec<(String, usize)> = vec![(base.clone(), 0)];
+            let mut visited = 0usize;
+            let mut entries = Vec::new();
+            while let Some((dir, depth)) = queue.pop() {
+                visited += 1;
+                if visited > 300 {
+                    break;
+                }
+                let Ok(items) = sftp.readdir(Path::new(&dir)) else { continue };
+                for (p, stat) in items {
+                    let Some(name) = p.file_name().and_then(|s| s.to_str()).map(|s| s.to_string())
+                    else { continue };
+                    let child = if dir.is_empty() || dir == "/" {
+                        format!("/{name}")
+                    } else {
+                        format!("{dir}/{name}")
+                    };
+                    if stat.is_dir() {
+                        if depth < 6 {
+                            queue.push((child, depth + 1));
+                        }
+                        continue;
+                    }
+                    if !name.ends_with(".zip") || name.ends_with(".part") {
+                        continue;
+                    }
+                    let Some(snapshot_id) = snapshot_id_from_filename(&name) else { continue };
+                    let key = child.strip_prefix(&base).unwrap_or(&child).trim_start_matches('/').to_string();
+                    if key.is_empty() || key.contains("..") {
+                        continue;
+                    }
+                    let modified_at = stat.mtime.and_then(|t| {
+                        chrono::DateTime::from_timestamp(t as i64, 0)
+                            .map(|d| d.to_rfc3339())
+                    });
+                    let manifest_path = child.strip_suffix(".zip").map(|s| format!("{s}.manifest.json"));
+                    let has_manifest = manifest_path
+                        .as_ref()
+                        .is_some_and(|m| sftp.stat(Path::new(m)).is_ok());
+                    let has_checksum = sftp.stat(Path::new(&format!("{child}.sha256"))).is_ok();
+                    entries.push(RemoteBackupEntry {
+                        key,
+                        snapshot_id,
+                        filename: name,
+                        kind: RemoteEntryKind::SnapshotZip,
+                        size_bytes: stat.size.unwrap_or(0),
+                        modified_at,
+                        has_manifest,
+                        has_checksum,
+                    });
+                }
+            }
+            entries.sort_by(|a, b| b.snapshot_id.cmp(&a.snapshot_id));
+            Ok(entries)
+        })
+        .await
+        .map_err(|e| TransferError::Io(format!("spawn: {e}")))?
+    }
+
+    async fn download_remote(
+        &self,
+        dest: &Destination,
+        cred: Option<&Secret>,
+        entry: &RemoteBackupEntry,
+        local_path: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<DownloadedFile, TransferError> {
+        if cancel.is_cancelled() {
+            return Err(TransferError::Cancelled);
+        }
+        let (_, kind) = validate_remote_key(&entry.key)?;
+        if kind != entry.kind {
+            return Err(TransferError::InvalidPath("entry kind mismatch".into()));
+        }
+        let dest = dest.clone();
+        let cred = cred.cloned();
+        let key = entry.key.clone();
+        let local_path = local_path.to_path_buf();
+        let cancel = cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            let sess = connect(&dest, cred.as_ref())?;
+            let sftp = sess.sftp().map_err(|_| TransferError::Unreachable { dest_id: dest.id.clone() })?;
+            let base = dest.remote_base.trim_end_matches('/').to_string();
+            let full = format!("{base}/{key}");
+            if key.contains("..") || !full.starts_with(&base) {
+                return Err(TransferError::InvalidPath("remote key escape".into()));
+            }
+            let source = sftp.open(Path::new(&full))
+                .map_err(|_| TransferError::RemoteNotFound(key.clone()))?;
+            if let Some(parent) = local_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| TransferError::Io(format!("mkdir staging: {e}")))?;
+            }
+            let mut out = std::fs::File::create(&local_path)
+                .map_err(|e| TransferError::Io(format!("create staging file: {e}")))?;
+            let (bytes_written, sha256_hex) = sha256_copy(source, &mut out, &cancel)?;
+            Ok(DownloadedFile {
+                local_path,
+                bytes_written,
+                sha256_hex,
+            })
         })
         .await
         .map_err(|e| TransferError::Io(format!("spawn: {e}")))?

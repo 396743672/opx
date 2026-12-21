@@ -13,7 +13,7 @@ use super::credential::{cred_error, CredentialStore};
 use super::error::TransferError;
 use super::event_degrade::{emit_completed, CompletedPayload, ProgressPayload};
 use super::integrity::{sha256_file, verify_sidecar};
-use super::model::{JobStatus, TransferRecord};
+use super::model::{CloudMeta, JobStatus, RemoteManifestSidecar, TransferRecord, SIDECAR_SCHEMA_VERSION};
 use super::policy::{backoff_delay, random_jitter};
 use super::service::{snapshot_zip_path, JobHandle, TransferService};
 use crate::event::EventSinkExt;
@@ -210,7 +210,29 @@ async fn attempt_upload(
         offset,
         total,
     );
-    backend.finalize(dest, &job, &hash).await?;
+    // 本地 manifest 是权威源：找不到就大声失败，不靠 job 字段拼一个近似快照
+    let snapshot = crate::services::software_manager::backup::list_snapshots(&job.installed_id)?
+        .into_iter()
+        .find(|m| m.id == job.snapshot_id)
+        .ok_or_else(|| TransferError::SnapshotNotFound(job.snapshot_id.clone()))?;
+    let cloud = if dest.cloud_provider.as_deref()
+        == Some(super::backends::baidu::BAIDU_PROVIDER)
+    {
+        Some(CloudMeta {
+            provider: super::backends::baidu::BAIDU_PROVIDER.to_string(),
+            remote_base: dest.remote_base.clone(),
+            uploaded_at: now_rfc3339(),
+        })
+    } else {
+        None
+    };
+    let manifest = RemoteManifestSidecar {
+        schema_version: SIDECAR_SCHEMA_VERSION,
+        installed_id: job.installed_id.clone(),
+        snapshot,
+        cloud,
+    };
+    backend.finalize(dest, &job, &hash, &manifest).await?;
 
     // 5. 复核 sidecar 内容（明文 hex，非敏感）
     verify_sidecar(format!("{hash}\n").as_bytes(), &hash)?;

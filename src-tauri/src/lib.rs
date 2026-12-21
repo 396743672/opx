@@ -238,6 +238,9 @@ pub fn run() {
             commands::backup_transfer::set_transfer_policy,
             commands::backup_transfer::baidu_auth_start,
             commands::backup_transfer::baidu_auth_poll,
+            commands::backup_transfer::list_remote_backups,
+            commands::backup_transfer::download_remote_backup,
+            commands::backup_transfer::import_remote_manifest,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

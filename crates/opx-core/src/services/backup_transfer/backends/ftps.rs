@@ -6,17 +6,23 @@
 //! - 续传：首片 `STOR` 覆盖 `.part`，续传片 `APPE` 追加；续传前核对远端 `.part` 大小。
 //! - `.part` → `.zip` rename + `.sha256` sidecar。
 
+use std::path::Path;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use sha2::{Digest, Sha256};
 use suppaftp::async_native_tls::TlsConnector;
 use suppaftp::tokio::{AsyncNativeTlsConnector, AsyncNativeTlsFtpStream};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
 use crate::services::backup_transfer::backend::TransferBackend;
 use crate::services::backup_transfer::error::TransferError;
-use crate::services::backup_transfer::model::{Destination, Secret, TestResult, TransferJob};
+use crate::services::backup_transfer::integrity::hex;
+use crate::services::backup_transfer::model::{
+    snapshot_id_from_filename, validate_remote_key, Destination, DownloadedFile, RemoteBackupEntry,
+    RemoteEntryKind, RemoteManifestSidecar, Secret, TestResult, TransferJob,
+};
 
 pub struct FtpsBackend;
 
@@ -253,10 +259,14 @@ impl TransferBackend for FtpsBackend {
         dest: &Destination,
         job: &TransferJob,
         sha256_hex: &str,
+        manifest: &RemoteManifestSidecar,
     ) -> Result<(), TransferError> {
         let part = Self::full_path(dest, job, ".part")?;
         let full = Self::full_path(dest, job, "")?;
         let sidecar = format!("{full}.sha256");
+        let manifest_path = format!("{}.manifest.json", full.strip_suffix(".zip").unwrap_or(&full));
+        let manifest_json = serde_json::to_vec_pretty(manifest)
+            .map_err(|e| TransferError::Io(format!("serialize manifest sidecar: {e}")))?;
         tokio::time::timeout(Duration::from_secs(60), async {
             let mut stream = Self::connect(dest, None).await?;
             stream
@@ -264,6 +274,7 @@ impl TransferBackend for FtpsBackend {
                 .await
                 .map_err(|e| TransferError::Io(format!("ftps rename: {e}")))?;
             Self::upload_sidecar(&mut stream, &sidecar, sha256_hex.as_bytes()).await?;
+            Self::upload_sidecar(&mut stream, &manifest_path, &manifest_json).await?;
             let _ = stream.quit().await;
             Ok::<(), TransferError>(())
         })
@@ -301,6 +312,160 @@ impl TransferBackend for FtpsBackend {
         })
         .await;
         Ok(())
+    }
+
+    async fn list_remote(
+        &self,
+        dest: &Destination,
+        cred: Option<&Secret>,
+    ) -> Result<Vec<RemoteBackupEntry>, TransferError> {
+        let base = Self::base_dir(dest);
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let mut stream = Self::connect(dest, cred).await?;
+            let mut queue: Vec<(String, usize)> = vec![(base.clone(), 0)];
+            let mut visited = 0usize;
+            let mut entries = Vec::new();
+            while let Some((dir, depth)) = queue.pop() {
+                visited += 1;
+                if visited > 300 {
+                    break;
+                }
+                if stream.cwd(&dir).await.is_err() {
+                    continue;
+                }
+                let Ok(names) = stream.nlst(None).await else { continue };
+                for raw in names {
+                    let name = raw
+                        .trim_end_matches('/')
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(&raw)
+                        .to_string();
+                    if name.is_empty() || name == "." || name == ".." {
+                        continue;
+                    }
+                    let child = format!("{dir}/{name}");
+                    if stream.cwd(&child).await.is_ok() {
+                        if depth < 6 {
+                            queue.push((child, depth + 1));
+                        }
+                        let _ = stream.cwd(&dir).await;
+                        continue;
+                    }
+                    if !name.ends_with(".zip") || name.ends_with(".part") {
+                        continue;
+                    }
+                    let Some(snapshot_id) = snapshot_id_from_filename(&name) else { continue };
+                    let key = child
+                        .strip_prefix(&base)
+                        .unwrap_or(&child)
+                        .trim_start_matches('/')
+                        .to_string();
+                    if key.is_empty() || key.contains("..") {
+                        continue;
+                    }
+                    let size_bytes = stream.size(&child).await.unwrap_or(0) as u64;
+                    let has_checksum = stream.size(&format!("{child}.sha256")).await.is_ok();
+                    let manifest_path = format!(
+                        "{}.manifest.json",
+                        child.strip_suffix(".zip").unwrap_or(&child)
+                    );
+                    let has_manifest = stream.size(&manifest_path).await.is_ok();
+                    entries.push(RemoteBackupEntry {
+                        key,
+                        snapshot_id,
+                        filename: name,
+                        kind: RemoteEntryKind::SnapshotZip,
+                        size_bytes,
+                        modified_at: None, // NLST 不提供时间，MVP 不强求
+                        has_manifest,
+                        has_checksum,
+                    });
+                    let _ = stream.cwd(&dir).await;
+                }
+            }
+            let _ = stream.quit().await;
+            entries.sort_by(|a, b| b.snapshot_id.cmp(&a.snapshot_id));
+            Ok::<Vec<RemoteBackupEntry>, TransferError>(entries)
+        })
+        .await
+        .map_err(|_| TransferError::Timeout)?
+    }
+
+    async fn download_remote(
+        &self,
+        dest: &Destination,
+        cred: Option<&Secret>,
+        entry: &RemoteBackupEntry,
+        local_path: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<DownloadedFile, TransferError> {
+        if cancel.is_cancelled() {
+            return Err(TransferError::Cancelled);
+        }
+        let (_, kind) = validate_remote_key(&entry.key)?;
+        if kind != entry.kind {
+            return Err(TransferError::InvalidPath("entry kind mismatch".into()));
+        }
+        let base = Self::base_dir(dest);
+        let full = format!("{base}/{}", entry.key);
+        if entry.key.contains("..") || !full.starts_with(&base) {
+            return Err(TransferError::InvalidPath("remote key escape".into()));
+        }
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let mut stream = Self::connect(dest, cred).await?;
+            // suppaftp 13.1.0 核对：`retr_as_stream(path) -> TransferStream` (AsyncRead)，
+            // 读完必须 `finish()` 收尾；等价 `retr` 回调式 API 也可，但这里用流更省内存。
+            let mut source = stream
+                .retr_as_stream(&full)
+                .await
+                .map_err(|_| TransferError::RemoteNotFound(entry.key.clone()))?;
+            if let Some(parent) = local_path.parent() {
+                tokio::fs::create_dir_all(parent)
+                    .await
+                    .map_err(|e| TransferError::Io(format!("mkdir staging: {e}")))?;
+            }
+            let mut out = tokio::fs::File::create(local_path)
+                .await
+                .map_err(|e| TransferError::Io(format!("create staging file: {e}")))?;
+            let mut hasher = Sha256::new();
+            let mut buf = [0u8; 64 * 1024];
+            let mut total = 0u64;
+            loop {
+                if cancel.is_cancelled() {
+                    // 丢弃未 finish 的 TransferStream；连接随 stream 离开作用域关闭（应用关停场景）
+                    drop(source);
+                    return Err(TransferError::Cancelled);
+                }
+                let n = source
+                    .read(&mut buf)
+                    .await
+                    .map_err(|e| TransferError::Io(format!("ftps download read: {e}")))?;
+                if n == 0 {
+                    break;
+                }
+                out.write_all(&buf[..n])
+                    .await
+                    .map_err(|e| TransferError::Io(format!("download write: {e}")))?;
+                hasher.update(&buf[..n]);
+                total += n as u64;
+            }
+            source
+                .finish()
+                .await
+                .map_err(|e| TransferError::Io(format!("ftps finish: {e}")))?;
+            out.flush()
+                .await
+                .map_err(|e| TransferError::Io(format!("download flush: {e}")))?;
+            let _ = stream.quit().await;
+            Ok::<DownloadedFile, TransferError>(DownloadedFile {
+                local_path: local_path.to_path_buf(),
+                bytes_written: total,
+                sha256_hex: hex(&hasher.finalize()),
+            })
+        })
+        .await
+        .map_err(|_| TransferError::Timeout)?
     }
 }
 

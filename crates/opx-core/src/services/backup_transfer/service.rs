@@ -605,6 +605,42 @@ impl TransferService {
         });
         Ok(new_job)
     }
+
+    // ---------------- 远程恢复（下载方向，编排在 restore_service.rs） ----------------
+
+    pub async fn list_remote_backups(
+        &self,
+        dest_id: &str,
+    ) -> Result<Vec<super::model::RemoteBackupEntry>, TransferError> {
+        super::restore_service::list_remote_backups(self, dest_id).await
+    }
+
+    pub async fn download_remote_backup(
+        &self,
+        dest_id: &str,
+        remote_key: &str,
+        target_installed_id: &str,
+    ) -> Result<super::model::DownloadResult, TransferError> {
+        super::restore_service::download_verified(self, dest_id, remote_key, target_installed_id)
+            .await
+    }
+
+    pub async fn import_remote_manifest(
+        &self,
+        dest_id: &str,
+        remote_key: &str,
+        target_installed_id: &str,
+        manual: super::model::ManualSnapshotMeta,
+    ) -> Result<SnapshotMeta, TransferError> {
+        super::restore_service::import_remote_manifest(
+            self,
+            dest_id,
+            remote_key,
+            target_installed_id,
+            manual,
+        )
+        .await
+    }
 }
 
 /// 生成 enqueue 失败的 job 记录（如模板非法 / 软件找不到），供前端显示错误码。

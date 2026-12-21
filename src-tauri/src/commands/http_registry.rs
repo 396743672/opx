@@ -1350,6 +1350,16 @@ pub fn build_registry<R: tauri::Runtime>(handle: &tauri::AppHandle<R>) -> Regist
     reg.register("baidu_auth_poll", |_ctx, _args| {
         Box::pin(async move { Err(ApiError::desktop_only("baidu_auth_poll")) })
     });
+    // 远程恢复三条：依赖桌面录入的凭证 + 写本地 backups 目录 → 409 desktop_only（§3.3）
+    reg.register("list_remote_backups", |_ctx, _args| {
+        Box::pin(async move { Err(ApiError::desktop_only("list_remote_backups")) })
+    });
+    reg.register("download_remote_backup", |_ctx, _args| {
+        Box::pin(async move { Err(ApiError::desktop_only("download_remote_backup")) })
+    });
+    reg.register("import_remote_manifest", |_ctx, _args| {
+        Box::pin(async move { Err(ApiError::desktop_only("import_remote_manifest")) })
+    });
 
     reg
 }

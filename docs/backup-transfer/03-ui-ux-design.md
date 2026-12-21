@@ -1,10 +1,10 @@
 # 03 · UI/UX 设计 — 备份文件远程传输
 
-> 项目：opx（Tauri 2 + Rust `opx-core` + Vue 3） · 设计师：颜好看 · 日期：2026-12-17
+> 项目：opx（Tauri 2 + Rust `opx-core` + Vue 3） · 设计师：颜好看 · 日期：2026-12-17（远程恢复对齐：2026-12-21）
 > 状态：设计稿（待 team-lead 一致性对齐 + 用户确认后，另起分支实现）
 > 本轮范围：**只出设计，不写组件代码、不开分支**。
-> 上游消费：架构师 `02-technical-spec.md`（数据模型 / 命令 / 事件契约唯一来源）、PM `01-research-and-decisions.md`（U-01 / AC-01~AC-13）。
-> 铁律：本文出现的每个字段、状态值、event 名、命令名都来自上述两份文档。**前端不得自造字段**（例：`phase`/`percent` 只存在于 progress 事件，不属于 `TransferJob`，详见 §3.3 边界说明）。
+> 上游消费：架构师 `02-technical-spec.md`（数据模型 / 命令 / 事件契约唯一来源）、架构师 `04-remote-restore-spec.md`（远程恢复增量契约：§3 命令 / §4 元数据重建 / §5 TS 模型 / §3.5 i18n / §6 安全边界）、PM `01-research-and-decisions.md`（U-01 / AC-01~AC-13）。
+> 铁律：本文出现的每个字段、状态值、event 名、命令名都来自上述三份文档。**前端不得自造字段**（例：`phase`/`percent` 只存在于 progress 事件，不属于 `TransferJob`，详见 §3.3；远程恢复的 `phase` 只存在于 `backup-restore-progress`，不属于 `DownloadResult`，详见 §3.5）。
 
 ---
 
@@ -22,6 +22,7 @@
 | `token-standard.md` §一/四 | 四层 Token、语义色四件套、每屏强调色 ≤2 处 | §7 令牌映射表：复用 main.css 已有 token，**零新增**；info/warning/danger/success 四件套逐一列出 |
 | `desktop-app.md` §二 | 进程边界、IPC 白名单、参数校验 | §2.3 与 §4.5：所有数据经架构师 §7 命令出入，渲染进程只拿 status 不拿 secret，Web 端按钮 `v-if="isDesktop"` |
 | `02-technical-spec.md` §3.5（范围变更契约，先读全文再改） | 路径预设三选项落盘值逐字节对齐；8 变量只抄权威表不自造；时间基准＝快照生成时间 | §3.1 向导第 2 步新增「路径组织方式」下拉三预设 + 8 变量速查 + 只读实时预览；§4.9 预览联动与非法即时校验；§6 新增文案与 2 个错误 key 双份；§8 三项预设与时间基准标为已确认；§9 加"路径预设 UI 对齐 §3.5"对账行 |
+| `04-remote-restore-spec.md` §3/§4/§5/§6（远程恢复增量契约，本次对齐） | 字段/命令/事件/文案只读迁移，不自造字段；`manifest_source=none` 走手动补录；桌面独占 | §2.1 导航树增「从远端恢复」区；§3.5 新增屏 E（字段映射 + 四态 + 手动补录表单 + 进度/完成事件）；§4.10 状态机；§5.4 桌面独占；§6.1/§6.2 补 20 个 key（17 文案 + 3 错误）；§7.1 复用既有语义类零新增；§8/§9 对账 |
 
 ---
 
@@ -78,6 +79,11 @@ MainLayout 侧边栏
         ├── [添加目的地]（NEW 向导弹层，4 步，按 kind 分支字段）
         ├── 每行的自动上传开关（set_auto_upload）
         ├── 传输策略（可选折叠区，get/set_transfer_policy）
+        ├── 区「从远端恢复」（NEW，04 Spec D2；v-if="isDesktop"，见 §3.5）
+        │   ├── 三下拉：选择备份目的地 / 选择远端备份 / 恢复到实例
+        │   ├── 远端备份列表（list_remote_backups → RemoteBackupEntry[]）
+        │   ├── 进度条 + 阶段（backup-restore-progress 事件）
+        │   └── manifest_source=none → 就地展开「手动补录快照信息」表单（import_remote_manifest）
         └── 分区底部 [保存] 按钮（save_backup_destination 等显式命令）—— 仅本 tab 有
 ```
 
@@ -91,6 +97,7 @@ MainLayout 侧边栏
 | 目的地管理 | 设置页 `/settings` 新增「备份同步」tab | 用户决策卡拍板（§1.2 决定二）；不新增路由/侧边栏入口 |
 | 自动上传开关 | 「备份同步」tab 每行 | `auto_upload` 是 Destination 字段，配置粒度=目的地（`set_auto_upload(installed_id, dest_ids, enabled)`） |
 | 与设置页其他分区的关系 | 同页、独立分区、**两套保存心智** | 该 tab 走显式保存 + `destinations.json`，字段不进全局 settings / watch；其他分区保持 400ms 自动保存。视觉区分见 §3.1/§4.8 |
+| 「从远端恢复」区 | 「备份同步」tab 内、目的地列表之后、`save-bar` 之前新增一个区 | 04 Spec D2 用户拍板：不新建路由页/独立对话框；下载是即时动作（非配置），**不进 `destinations.json`、不进 `[保存]` 心智**，三个命令即点即执行（§3.5/§4.10） |
 
 ### 2.3 与主理人已锁决策的对应
 
@@ -263,6 +270,77 @@ MainLayout 侧边栏
 - **不可静默**：向导第 3 步中若探测到 OS 库不可用，必须先显示确认块并勾选"我了解风险，继续用本机加密保存"，才允许保存凭证（AC-06「降级需用户显式确认」）。
 - 诚实边界：文案必须包含"**不防同账号下其他程序读取**"，不得简化为"已安全加密"。
 
+### 3.5 屏 E：「从远端恢复」区（04 Spec D2 / D3 落地，NEW）
+
+> 契约源：`04-remote-restore-spec.md` §3 命令 / §4 元数据重建 / §5 TS 模型 / §6 安全边界。本区只在 `BackupSyncTab.vue` 内新增一个区，**不新建路由页、不新建独立对话框**（§0.3 / D2）。整区 `v-if="isDesktop"`（§3.3 桌面独占，见 §5.4）。
+
+**主角**：一张"远端有哪些备份可取回、取回后重建到本地实例"的清单。第一眼看到的是**目的地 → 远端备份 → 目标实例**三点连线，以及这一次恢复的进展；不是又一个配置表单。
+
+**落点与布局**：在既有「备份目的地」列表、`policy` 折叠区之后、`save-bar` 之前插入一个区（04 Spec §5.3）。沿用本 tab 的 `max-w-2xl` 容器与既有语义类，**零新增设计语言**：
+- 区标题用既有 `.section-head` / `.section-title`（15px / 500）/ `.section-desc`（12px），标题 `backupTransferRemoteRestoreTitle`、说明 `backupTransferRemoteRestoreDesc`；**不加 eyebrow / 编号 / 彩色侧条**。
+- 三下拉与备份列表沿用 `.dest-row` / `.dest-title` / `.dest-meta` / `.status-line` 行结构；类型/来源徽标沿用 `.kind-chip`（恢复区用来标 `manifest_source` 与 `has_manifest`）。
+- 主按钮 `btn primary`（`backupTransferDownload`），次要/重试 `btn`，危险动作无（本区不删远端、不覆盖提示以外的破坏性动作）；反馈条沿用 `.warn-banner` / `.error-state`。
+- 加载沿用 `.skeleton-list` / `.skeleton-row`；空态沿用 `.empty-state`；错误态沿用 `.error-state` + `.error-banner`；进度条用现有细进度条样式（宽度绑定 `percent`，数字 `.tnum` `.mono`）。
+
+**字段与控件映射**（字段严格取自 04 Spec §5.1 TS 模型，命令取自 §3.1）：
+
+| 控件 | 标签 key | 数据来源 / 绑定 | 交互 |
+|---|---|---|---|
+| 备份目的地 下拉 | `backupTransferSelectDestination` | `list_backup_destinations`（复用既有 API）→ `selectedDestId` | 选中后触发 `listRemoteBackups(selectedDestId)`（§5.2） |
+| 远端备份 下拉/列表 | `backupTransferSelectRemoteBackup` | `listRemoteBackups` → `RemoteBackupEntry[]` → `selectedRemoteKey` | 选一条 entry；`key` 对前端不透明，仅作命令入参回传 |
+| 恢复到实例 下拉 | `backupTransferSelectTargetInstance` | `list_installed_software` → `targetInstalledId` | 本地落地实例（新系统新 uuid），决定 `<backups>/<id>/` 落点 |
+| 主按钮 | `backupTransferDownload` | `downloadRemoteBackup(destId, remoteKey, targetInstalledId)` | 即点即执行；loading + 禁用防连点；命令 await 完成返回 `DownloadResult` |
+
+**远端备份列表行字段映射**（`RemoteBackupEntry`，逐字段对齐 04 Spec §5.1，不自造）：
+
+| 展示位 | 来源字段 | 呈现 |
+|---|---|---|
+| 文件名 | `filename` | 13px `.mono`，可用 `title` 显示全量 `key` |
+| 快照 id | `snapshot_id` | 11px 次要信息（snake_case 原样展示） |
+| 时间 | `modified_at` | `formatTime`；为 `null` 显示「—」，不编造时间 |
+| 大小 | `size_bytes` | `formatBytes`；`0` 显示「—」（WebDAV/FTPS 服务端常不报，04 Spec §1.2），**不谎报 0 B** |
+| 元数据徽标 | `has_manifest` | `.kind-chip`：`true`→「有元数据」，`false`→「旧备份 · 需补录」；文字+颜色双信号 |
+| 校验徽标 | `has_checksum` | `.kind-chip`：`false`→「缺校验文件」提示色（`ChecksumMissing` 会拒绝下载，04 Spec §2.3） |
+
+> 列表只列 `kind='snapshot_zip'` 的条目作为可选行；`manifest_sidecar` / `checksum_sidecar` 条目由后端用 `has_manifest`/`has_checksum` 表达，前端**不单独渲染 sidecar 行**（避免用户误选）。
+
+**进度与完成事件**（04 Spec §3.4，从 `@/utils/transport` 的 `listen` 订阅，错误串走 `translateError`）：
+- `backup-restore-progress {dest_id, snapshot_id, bytes_downloaded, bytes_total, percent, phase}` → 就地更新细进度条与阶段文案；`phase` 取 `listing | downloading | verifying | landing | done`，文案映射见 §6.1，`phase` 只存在于事件、**不写进 `DownloadResult`**。
+- `backup-restore-completed {dest_id, snapshot_id, status, manifest_source, error_code?}` → 终态：`Succeeded` 就地显示 `manifest_source` 标记（`backupTransferMetaSourceSidecar` / `backupTransferMetaSourceManual`）+ 下一步引导；`Failed` 就地显示中文原因 + 按错误类型决定「重试」是否可见（§4.10）。
+- `size_bytes=0` 时进度条按 `bytes_downloaded` 流式字节推进，不因总量为 0 崩溃（04 Spec AC-10）。
+
+**四态**（本区四种状态的确定性处理，对齐 §4.1 / §4.3 / §4.7）：
+
+| 状态 | 形态 | 具体表现 |
+|---|---|---|
+| 加载 | 列表骨架（一个页面一种加载处理） | 选目的地后远端列表 `.skeleton-list` 骨架，形状对齐 `.dest-row`（徽标 + 两行文字）；下载中进度条为**唯一**进度形态，不额外弹 Toast（§1.2 决定一） |
+| 空 | `.empty-state` | `backupTransferRemoteNoBackup`「该目的地暂无可恢复的备份」＋一句下一步（去「备份目的地」确认地址/凭证）；无远端备份时主按钮禁用，不显示裸空列表 |
+| 错误 | 就地 `.error-state` + 保留数据 | 命令错误串 `translateError` 转中文就地显示，**保留已选目的地/条目/实例**；`Unreachable`/`Timeout` 给「重试」，`RemoteNotFound`/`ChecksumMissing`/`ManifestInvalid`/`IntegrityMismatch`/`InvalidPath` 不给重试（04 Spec §6.3 不可重试），并给可操作下一步 |
+| 成功 | 就地结果行 + 全局 Toast | 完成事件后就地显示 `manifest_source` 标记 +「已下载并重建，可在『备份/恢复』中还原」；瞬时 Toast 只报"已完成/失败"、不报进度；宿主挂 body 覆盖层（比本区活得久，ui-judgment §二） |
+
+**手动补录表单**（`manifest_source=none` 时触发，04 Spec §4.4；就地展开，不新建页面/弹层）：
+- 触发时机：`download_remote_backup` 返回 `DownloadResult.manifest_source === 'none'`（`has_manifest=false`）→ 在本区**就地展开**表单；zip 已落地，仅缺元数据。
+- 表单标题 `backupTransferManualMetaTitle`、说明 `backupTransferManualMetaHint`，置于同一 `.dest-row` 结构内，视觉与主区连续（复用 `.section-title` 层级，不套新卡片、不嵌套弹层）。
+- 可填字段（`ManualSnapshotMeta`，04 Spec §5.1）：
+
+| 字段 | 标签 key | 控件 | 校验 |
+|---|---|---|---|
+| `source_key` | `backupTransferFieldSourceKey` | 已装软件下拉可选 / 手填 | 非空；提交前前端即时校验，空值禁用主按钮 |
+| `source_version` | `backupTransferFieldSourceVersion` | 输入（可从目标实例版本带入） | 非空 |
+| `created_at` | `backupTransferFieldCreatedAt` | `datetime-local` | 非空且可解析为 RFC3339；无效就地报错 |
+| `name` | （复用既有快照名称文案） | 输入，可选 | — |
+| `note` | （复用既有快照备注文案） | 输入，可选 | — |
+
+- 只读展示（服务端填充，前端**不传、不编辑**）：`snapshot_id`（由 `remote_key` 解析）、`size_bytes`（已落地 zip 实际大小）、`major_version`（由 `source_version` 首数字段计算）——用 `.dest-meta` 灰字只读行呈现，避免用户以为可改。
+- 提交：`importRemoteManifest(destId, remoteKey, targetInstalledId, manual)` → 返回 `SnapshotMeta`；成功 Toast + 收起表单 + 就地显示 `backupTransferMetaSourceManual` 标记。
+- 失败数据不消失（contract-prose §三 / 04 Spec §4.4）：校验失败字段下方就地提示（§4.2），**不清空已填内容**；命令失败（如 `RemoteNotFound` zip 未落地）保留表单 + 就地原因，不静默回滚。
+- 前置条件：zip 必须先由 `download_remote_backup` 落地；否则 `RemoteNotFound`，表单不提交并提示。
+
+**本区三项交互决策**（每页必答，ui-judgment §二/§三）：
+- **反馈形态**：下载/补录是即时动作 → 瞬时确认走全局 Toast（宿主 body，不随本区卸载）；失败原因与 `manifest_source` 标记**绑定本区**就地呈现；进度不用 Toast。
+- **加载形态**：远端列表用 `.skeleton-list` 骨架；下载中唯一进度条；无页面级裸 spinner。
+- **浮层清单**：本区**无新增菜单/气泡/下拉浮层**——三个选择器沿用原生 `<select>`（不被 `overflow` 裁剪、无需 portal、无翻转问题）；手动补录为就地展开非浮层。
+
 ---
 
 ## §4 交互细节与状态机
@@ -279,6 +357,9 @@ MainLayout 侧边栏
 | 凭证降级 / TLS 关闭 | 就地常驻警告条 | 「备份同步」tab 顶部 | 不关闭直到状态解除 |
 | 「备份同步」tab 点保存 | 全局 Toast（`backupSyncSaved`，瞬时结果） | body 覆盖层 | Toast 报失败 + 保留表单改动 |
 | 未保存改动离开 tab | 就地提示（不静默丢弃） | tab 内提示条 `backupSyncUnsaved` | 保留改动；离开前提示"有未保存的修改" |
+| 远端恢复-列表加载/下载进度 | 就地（骨架 / 进度条，非 Toast） | 本区列表 / 进度条 | 错误就地保留已选项；进度不弹 Toast |
+| 远端恢复-下载/补录完成 | 全局 Toast（瞬时结果）+ 就地 `manifest_source` 标记 | body 覆盖层 + 本区结果行 | 失败就地中文原因；不重试类不给「重试」 |
+| 远端恢复-手动补录校验 | 就地提示（绑定字段） | 字段下方，不堆顶部 | 保留已填内容，不清空 |
 
 **纪律**：Toast 只报"已完成"和"失败"，不报"还在进行中"，不放进度条；中文短提示句末不加"。"。
 
@@ -295,6 +376,8 @@ MainLayout 侧边栏
 | 目的地列表 / 目标选择列表 / 传输历史列表 | 各自骨架屏，形状对齐真实行 |
 | 测试连接按钮 | 按钮内 spinner（`mdi` 图标旋转用全局 `.spinning`），按钮禁用防连点 |
 | 保存/入队命令 | 主按钮 loading + 禁用（命令本身毫秒级返回，通常不闪） |
+| 远端备份列表（屏 E） | `.skeleton-list` 骨架，形状对齐 `.dest-row`；选目的地后触发 |
+| 下载并重建（屏 E） | 进度条为唯一进度形态（`phase` 驱动阶段文案），主按钮 loading + 禁用防连点；**不额外弹 Toast、不画取消按钮** |
 | 页面级 | 本功能无独立页面级裸 spinner；配置版本错误直接进错误态 |
 
 ### 4.4 手动触发状态机
@@ -388,6 +471,35 @@ MainLayout 侧边栏
 - `backupTransferSoftwareNotFound`（manager 查不到实例）是 enqueue 阶段错误，不在向导里预报；命中时在传输历史行按 §4.2 用 `translateError` 就地显示中文原因（§3.3 失败原因行），不弹裸 key。
 - 选预设只改 `path_template` 字段值，落盘仍走既有 `save_backup_destination(dest)`（架构师 §7：**无新增 Tauri 命令、命令表 14 条不变**）；前端不传 name/version/created_at，也**不在向导里手填这三项**。
 
+### 4.10 「从远端恢复」状态机（04 Spec §2.3/§3.4/§4）
+
+```
+[从远端恢复] 选目的地
+   → listRemoteBackups(destId)
+       ├─ 空列表 → .empty-state（backupTransferRemoteNoBackup）
+       ├─ 错误(Unreachable/CredentialMissing/AuthRequired) → 就地错误 + 「重试」(可重试)
+       └─ 有列表 → 选一条 entry + 选目标实例 → [下载并重建]
+             → downloadRemoteBackup(destId, remoteKey, targetInstalledId)  [命令 await 完成]
+                 事件 backup-restore-progress:
+                   phase=listing → 读取远端信息（先取 .sha256/.manifest.json）
+                   phase=downloading → 下载中（进度条，bytes_downloaded 流式推进）
+                   phase=verifying → 校验 sha256（不单独列文案 key，见 §6.1 备注）
+                   phase=landing → 写入本地备份
+                   phase=done → 完成
+                 事件 backup-restore-completed:
+                   ├─ Succeeded + manifest_source=sidecar → 就地「自动识别」标记 + 全局 Toast
+                   ├─ Succeeded + manifest_source=manual  → 就地「手动补录」标记 + 全局 Toast
+                   ├─ Succeeded + manifest_source=none    → 展开手动补录表单（zip 已落地）
+                   │     → importRemoteManifest(...) → 成功收起表单 + Toast + 「手动补录」标记
+                   │     → 失败保留表单内容 + 就地原因（不重试类：RemoteNotFound/InvalidPath）
+                   └─ Failed → 就地中文原因 (translateError)
+                         ├─ IntegrityMismatch/ChecksumMissing/ManifestInvalid/InvalidPath/RemoteNotFound
+                         │     → 不显示「重试」，给可操作下一步（如"远端文件已损坏，请重新上传"）
+                         └─ Unreachable/Timeout → 显示「重试」（按钮 loading + 防连点）
+```
+
+> 纪律：下载是"一次性还原"，MVP **不做断点续传、不做取消命令**（04 Spec ADR-010/§0.3）——本区**不画「取消下载」按钮**，trait 的 `cancel` 仅应用关停触发，不暴露给 UI。重下从 0 开始。跨大版本/跨软件的 `force` 判断**不在本区**：下载重建后快照进常规「备份/恢复」对话框，由既有 `restore_snapshot(force)` 处理（04 Spec §4.3），本区文案只引导"可在备份/恢复中还原"，不重复做 force 勾选。
+
 ---
 
 ## §5 可访问性与响应式
@@ -415,6 +527,7 @@ MainLayout 侧边栏
 ### 5.4 Web 非安全上下文降级
 
 - 快照行「上传到…」按钮、「备份同步」tab 内所有写操作（添加/编辑/删除/测试/凭证录入/开关/保存）：`v-if="isDesktop"`（`@/utils/transport`）。Web 端该 tab 只渲染只读列表 + `backupTransferDesktopOnly` 说明，不渲染 `[保存]` 按钮，避免误导。
+- **「从远端恢复」区整区 `v-if="isDesktop"`**（04 Spec §3.3 / AC-13）：三条新命令（`list_remote_backups` / `download_remote_backup` / `import_remote_manifest`）在 HTTP 通道均返回 409 `desktop_only`，Web 通道无宿主凭证库与本地 backups 写权限；Web 端**整区不渲染**（不留半截按钮误导），无需单独渲染 `desktop_only` 文案——该 tab 既有的 `backupTransferDesktopOnly` 行已覆盖说明。
 - Web 端可见：传输历史与状态（只读）、目的地列表只读展示；按钮替换为一行说明 `$t('backupTransferDesktopOnly')` 的文案。
 - 生成 id 一律后端 `utils::id::newId()`（uuid v4），前端不调用 `crypto.randomUUID`；不依赖 `navigator.clipboard`/`crypto.subtle`。
 - 命令走 `@/utils/ipc` 唯一入口，事件走 `@/utils/transport` 的 `listen`（双通道），不在组件里直接 `invoke`/`listen`。
@@ -490,12 +603,42 @@ MainLayout 侧边栏
 | `backupTransferVarDd` | 快照生成日（2 位补零） | Snapshot creation day (2 digits, zero-padded) |
 | `phaseHashing` / `phaseConnecting` / `phaseUploading` / `phaseVerifying` / `phaseDone` | 校验本地文件 / 连接远端 / 传输中 / 校验远端 / 完成 | Hashing locally / Connecting / Uploading / Verifying / Done |
 | `staleHistory` | 更新失败，显示的是上次内容 | Couldn't refresh — showing the last known state |
+| **—— 以下 17 个为「从远端恢复」区新增（04 Spec §3.5，文案逐字对齐，双份补齐）——** | | |
+| `backupTransferRemoteRestoreTitle` | 从远端恢复 | Restore from remote |
+| `backupTransferRemoteRestoreDesc` | 选择远端备份下载到本地，随后可在备份/恢复中还原 | Pick a remote backup to download locally, then restore it from Backup / Restore |
+| `backupTransferSelectDestination` | 选择备份目的地 | Choose a backup destination |
+| `backupTransferSelectRemoteBackup` | 选择远端备份 | Choose a remote backup |
+| `backupTransferSelectTargetInstance` | 恢复到实例 | Restore to instance |
+| `backupTransferRemoteNoBackup` | 该目的地暂无可恢复的备份 | No restorable backups at this destination |
+| `backupTransferDownload` | 下载并重建 | Download and rebuild |
+| `backupTransferManualMetaTitle` | 手动补录快照信息 | Enter snapshot details manually |
+| `backupTransferManualMetaHint` | 这份备份缺少元数据，请填写来源软件与版本 | This backup has no metadata — enter the source app and version |
+| `backupTransferFieldSourceKey` | 来源软件 | Source app |
+| `backupTransferFieldSourceVersion` | 来源版本 | Source version |
+| `backupTransferFieldCreatedAt` | 备份时间 | Backup time |
+| `backupTransferMetaSourceSidecar` | 自动识别（来自备份元数据） | Auto-detected (from backup metadata) |
+| `backupTransferMetaSourceManual` | 手动补录 | Entered manually |
+| `backupTransferPhaseListing` | 读取远端信息 | Reading remote information |
+| `backupTransferPhaseDownloading` | 下载中 | Downloading |
+| `backupTransferPhaseLanding` | 写入本地备份 | Writing local backup |
 
-> 全部 key 需在 `src/locales/en-US.ts` 与 `src/locales/zh-CN.ts` **双份补齐**，命名沿用现有 camelCase 风格（与 `backupModeStop` 等一致）。新增的 24 个 `backupTransferPath*`/`backupTransferVar*` key 沿用 `backupTransfer*` 前缀纪律。
+> 全部 key 需在 `src/locales/en-US.ts` 与 `src/locales/zh-CN.ts` **双份补齐**，命名沿用现有 camelCase 风格（与 `backupModeStop` 等一致）。新增的 24 个 `backupTransferPath*`/`backupTransferVar*` key 沿用 `backupTransfer*` 前缀纪律。屏 E 的 17 个 key 与 §6.2 的 3 个错误 key 合计 20 个，均为 04 Spec §3.5 原文清单（该节共 20 个），逐字对齐、双份补齐。
+>
+> **`phase` 文案映射备注（阶段码与文案 key 不完全一一对应，需前端按此表取）**：04 Spec §3.4 的 `phase` 取值为 `listing | downloading | verifying | landing | done`（5 个），但 §3.5 只为其中 3 个给了新 key。映射如下——
+>
+> | phase | 文案 key | 中文 |
+> |---|---|---|
+> | `listing` | `backupTransferPhaseListing`（新） | 读取远端信息 |
+> | `downloading` | `backupTransferPhaseDownloading`（新） | 下载中 |
+> | `verifying` | 复用既有 `phaseVerifying` | 校验远端 |
+> | `landing` | `backupTransferPhaseLanding`（新） | 写入本地备份 |
+> | `done` | 复用既有 `phaseDone` | 完成 |
+>
+> **[待确认] 轻微不一致**：04 Spec §3.4 定义了 `verifying` / `done` 两个 phase 值，但 §3.5 未给专属文案 key（其余 3 个都给了）。本设计按"复用既有 `phaseVerifying` / `phaseDone`、零新增 key"处理，避免前端自造 key。但语义上 `phaseVerifying` 的中文是"校验远端"，而在下载链路该阶段实际是"校验下载文件的 sha256"（04 Spec §2.3 步骤 3），并非校验远端——若要求语义精确，建议架构师在 §3.5 补 `backupTransferPhaseVerifying`（校验下载文件）、`backupTransferPhaseDone`（完成）两个 key 并双份补齐，设计师同步替换本表。**该点不阻塞实现**（复用既有 key 可读），但需登记在案。
 >
 > **变量 token 的显示纪律**：`{source_key}` 等 8 个 token 是字面量示例，**不得**作为插值占位符传给 i18n/ICU（会被当参数吞掉或报错）。变量列用 `<code>` 静态渲染 token 原文，含义列取上表 `backupTransferVar*` 译文；错误提示如「含未知变量 `{foo}`」里的 `{foo}` 同样按字面量拼接，不进插值。
 
-### 6.2 后端错误码文案（架构师 §8.6 首批 12 个：原 10 个 + 路径模板新增 2 个，双份）
+### 6.2 后端错误码文案（架构师 §8.6 首批 12 个：原 10 个 + 路径模板新增 2 个；另加 04 Spec §3.5 远程恢复新增 3 个，均双份）
 
 | key（保留架构师命名） | zh-CN | en-US |
 |---|---|---|
@@ -511,6 +654,12 @@ MainLayout 侧边栏
 | `backupTransferInvalidPolicy` | 传输参数超出允许范围 | Transfer settings are out of range |
 | `backupTransferInvalidTemplate` | 路径模板不合法：含未知变量、非法字符或超长 | Path template is invalid: unknown variable, illegal character, or too long |
 | `backupTransferSoftwareNotFound` | 找不到该快照对应的已装实例，无法确定软件名称/版本 | Can't find the installed instance for this snapshot — can't determine software name/version |
+| **—— 以下 3 个为「从远端恢复」新增错误码（04 Spec §1.4 / §3.5）——** | | |
+| `backupTransferRemoteNotFound` | 远端找不到该备份文件 | The backup file was not found on the remote |
+| `backupTransferChecksumMissing` | 远端缺少校验文件，无法验证完整性 | The remote is missing the checksum file — can't verify integrity |
+| `backupTransferManifestInvalid` | 远端元数据格式错误或版本不兼容 | Remote metadata is malformed or incompatible |
+
+> 错误码显示纪律沿用 §4.2：`translateError` 转中文、界面不出现裸 key。三者均**不可重试**（04 Spec §6.3），UI 不给「重试」按钮，改给可操作下一步（见 §4.10）。
 
 ### 6.3 文案纪律
 
@@ -534,7 +683,7 @@ MainLayout 侧边栏
 | 数字 | `.tnum` / `.mono` | 字节数、百分比、时间对齐 |
 | 组件 | `.btn` / `.btn.primary` / `.btn.danger` / `.btn.ghost` / `.tab-btn` / `SwitchBtn` / `PageHeader` / `CategoryTabs` / `.dialog-close` / `.error-banner` / `.confirm-box` / `.icon-chip[data-category]` / `.spinning` / `.animate-fade-in` | 全量复用，不造副本（scoped 副本会带 `[data-v-*]` 覆盖全局，见 main.css 注释） |
 | 交互 | 全局 `:focus-visible`、全局 `@media (prefers-reduced-motion: reduce)` | 焦点可见、动效降级，均已有 |
-| 图标 | `@iconify-json/mdi` 离线子集 | 新增 `mdi:cloud-upload-outline` 等须跑 `node scripts/gen-icons.mjs`（脚本已扫 `crates/`）；**禁用 emoji** |
+| 图标 | `@iconify-json/mdi` 离线子集 | 新增 `mdi:cloud-upload-outline` 等须跑 `node scripts/gen-icons.mjs`（脚本已扫 `crates/`）；**禁用 emoji**。屏 E 优先复用已生成图标（`mdi:refresh` / `mdi:alert-circle-outline` / `mdi:information-outline` 等），新图标如 `mdi:download` 需先跑生成脚本，图标一律 16px 行内 / 20px 按钮内 |
 
 **四组刻度（写死，前端无需再问 px）**：
 
@@ -563,6 +712,8 @@ MainLayout 侧边栏
 
 **无。** 本功能完全复用现有令牌；降级/连通/失败等状态全部用现有 semantic 令牌的 `color-mix` 派生。若实现期发现确有缺口，须先回本文登记理由再改 main.css，禁止在组件里写裸 hex。
 
+**屏 E「从远端恢复」区零新增确认**：该区**不引入任何新设计语言**——布局与行结构复用 `BackupSyncTab.vue` 既有的 `kind-chip`（徽标）/ `dest-row` + `dest-meta`（行）/ `status-line`（状态）/ `section-head` + `section-title`（区标题）/ `btn` + `btn primary` + `btn-sm`（按钮）/ `skeleton-list`（加载）/ `empty-state`（空）/ `error-state` + `warn-banner`（错误/警告）/ `.mono` + `.tnum`（数字标识）/ `.spinning`（loading）；进度条沿用现有细进度条样式，阶段文案用既有字号刻度（11/12/13/15/20）。`manifest_source` 标记沿用 `.kind-chip` 的 `color-mix(in oklch, var(--color-primary) 12%, transparent)` 语义，不新造配色。**前端实现时若发现需要新语义类，先回本文登记，不得在组件内自造 scoped 副本**（会带 `[data-v-*]` 覆盖全局，见 main.css 注释）。
+
 ---
 
 ## §8 决策状态（用户已拍板项 + 待观察项）
@@ -578,6 +729,9 @@ MainLayout 侧边栏
 | 6 | 未上线 kind 展示 | 列出并置灰「即将支持」；Phase 1 = `local_dir`/`sftp`/`webdav`，`ftps`/`cloud_api`/`smb` 置灰 | §2.3 / §3.1 |
 | 7 | 降级确认方式 | 向导内显式勾选块（非系统弹窗），按默认执行 | §3.4 |
 | 8 | 远端路径组织方式（范围变更，用户已锁定） | **三项预设**：默认（落盘 `null`）/ 按年/月/日 + 软件（落盘 `"{yyyy}/{MM}/{dd}/{name_version}/"`）/ 自定义；时间基准＝**快照生成时间 `SnapshotMeta.created_at`**，非上传时间；文件名恒 `<snapshot_id>.zip`，模板只决定目录 | §3.1 路径组织方式专节 / §4.9 / §6.1 |
+| 9 | 远程恢复元数据来源（04 Spec D1，用户已拍板） | 上传补传 manifest sidecar，恢复自动识别；旧备份无 sidecar 走手动补录 | §3.5 手动补录表单 / §4.10 |
+| 10 | 远程恢复入口（04 Spec D2，用户已拍板） | 「备份同步」tab 内新增「从远端恢复」区，不新建路由页/独立对话框 | §2.1 / §2.2 / §3.5 |
+| 11 | 远程恢复凭证（04 Spec D3，用户已拍板） | 新系统重新录入目的地 + 凭证（百度重新 OAuth），不做凭证导出导入；三条命令桌面独占 | §3.5 / §5.4 |
 
 **仍待观察（不阻塞本轮，需后续跟进）**：
 
@@ -585,7 +739,7 @@ MainLayout 侧边栏
 |---|---|---|---|
 | 4 | 全局 feature flag 的前端开关 | §7 无对应命令，UI 只做只读状态提示，**不画开关** | 若将来要让用户自助开关灰度，须由架构师补 `set_transfer_enabled` 命令契约后再加，设计师不自造命令 |
 
-> 除第 4 项外均已确认（原 6 项 + 第 8 项路径预设 = 7 项），设计可进入实现。第 4 项是契约层缺口，交 team-lead 与架构师在后续迭代跟进，不在本轮 UI 设计范围。
+> 除第 4 项外均已确认（原 6 项 + 第 8 项路径预设 + 第 9/10/11 项远程恢复三项用户决策 = 10 项），设计可进入实现。第 4 项是契约层缺口，交 team-lead 与架构师在后续迭代跟进，不在本轮 UI 设计范围。另 §6.1 登记一处 04 Spec 内部轻微不一致（`verifying`/`done` phase 无专属文案 key），本设计先复用既有 key 不阻塞实现，待架构师确认是否补 key。
 
 ---
 
@@ -607,7 +761,16 @@ MainLayout 侧边栏
 | 架构师 §7 分期（Phase 1 含 WebDAV） | §2.3 / §3.1 向导第 1 步：`local_dir`/`sftp`/`webdav` 可选，`ftps`/`cloud_api`/`smb` 置灰 |
 | 用户决策卡（落点 = 设置页新 tab） | §1.2 / §2.1 / §3.1 / §4.8：改「备份同步」tab，显式保存与自动保存分区视觉隔离 |
 | 架构师 §3.1（独立 destinations.json + 显式命令） | §3.1 / §4.8：字段不进全局 settings 与 watch，仅点保存时调 §7 命令 |
+| 04 Spec D1（sidecar 自动识别 + 旧备份手动补录） | §3.5 手动补录表单 + `manifest_source` 标记 / §4.10 状态机 |
+| 04 Spec D2（入口在「备份同步」tab 新增区） | §2.1 / §2.2 / §3.5：整区在 tab 内、`save-bar` 之前，不建路由/对话框 |
+| 04 Spec D3（凭证重录 + 桌面独占） | §3.5 / §5.4：整区 `v-if="isDesktop"`，三条命令 409 `desktop_only` |
+| 04 Spec §3 命令契约（3 条） | §3.5 字段映射表只调 `listRemoteBackups` / `downloadRemoteBackup` / `importRemoteManifest`，无自造命令 |
+| 04 Spec §5.1 TS 模型 | §3.5 逐字段映射 `RemoteBackupEntry` / `DownloadResult` / `ManualSnapshotMeta`；`SnapshotMeta` 复用不另造 |
+| 04 Spec §3.4 事件契约 | §3.5 / §4.10：`backup-restore-progress` / `backup-restore-completed` 驱动进度与终态，`phase` 不进 `DownloadResult` |
+| 04 Spec §3.5 i18n（20 key） | §6.1 补 17 个文案/阶段 key + §6.2 补 3 个错误 key，逐字对齐、双份补齐；`verifying`/`done` phase 复用既有 key 并登记待确认 |
+| 04 Spec §6 安全边界 | §3.5 列表只列 `snapshot_zip`、不展示裸 key 全量以外信息；§4.10 不画取消/不续传；§5.4 桌面独占 |
+| 04 Spec ADR-010（不续传/不取消） | §4.10：无「取消下载」按钮，失败从 0 重下 |
 
 ---
 
-> **交付状态**：本文为设计交付物（已按用户决策卡修订，落点改为设置页「备份同步」tab；已按范围变更同步 §3.5 远端路径预设 UI）。供前端按 §7 令牌与 §3/§4 字段状态实现、QA 按 §4.6 矩阵、§4.8 两套保存心智与 §4.9 路径预设校验验收。§8 中 7 项已拍板（含第 8 项路径预设）、仅第 4 项（feature flag 开关命令）待架构师后续跟进。用户确认本版后再开分支进入实现。
+> **交付状态**：本文为设计交付物（已按用户决策卡修订，落点改为设置页「备份同步」tab；已按范围变更同步 §3.5 远端路径预设 UI；已按 04 Spec 增量补齐「从远端恢复」区 §3.5/§4.10 及 20 个 i18n key）。供前端按 §7 令牌与 §3/§4 字段状态实现、QA 按 §4.6 矩阵、§4.8 两套保存心智、§4.9 路径预设校验与 §4.10 远程恢复状态机验收。§8 中 10 项已拍板（含第 8 项路径预设与第 9/10/11 项远程恢复三项）、仅第 4 项（feature flag 开关命令）待架构师后续跟进；§6.1 登记一处 `phase` 文案 key 轻微不一致待架构师确认（不阻塞）。用户确认本版后再开分支进入实现。

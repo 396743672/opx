@@ -4,13 +4,17 @@
 //! Ftps/Smb/CloudApi 保留枚举但不实现 backend、不注册。
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
 use super::error::TransferError;
-use super::model::{Destination, DestinationKind, Secret, TestResult, TransferJob};
+use super::model::{
+    Destination, DestinationKind, DownloadedFile, RemoteBackupEntry, RemoteManifestSidecar, Secret,
+    TestResult, TransferJob,
+};
 
 /// 一个可上传的远端目标后端（平台无关、对象安全）。
 #[async_trait]
@@ -38,16 +42,37 @@ pub trait TransferBackend: Send + Sync {
         job: &TransferJob,
     ) -> Result<Option<u64>, TransferError>;
 
-    /// 上传完成后：`.part` → `.zip` 同目录 rename + 写 `.sha256` sidecar。
+    /// 上传完成后：`.part` → `.zip` 同目录 rename + 同批写 `.sha256` 与 manifest sidecar。
+    /// 两者在同一次 finalize 内完成，避免「zip 已提交但 sidecar 缺失」中间态（§1.1）。
     async fn finalize(
         &self,
         dest: &Destination,
         job: &TransferJob,
         sha256_hex: &str,
+        manifest: &RemoteManifestSidecar,
     ) -> Result<(), TransferError>;
 
     /// 保留策略：按 keep 滚动删除旧远端 zip + sidecar。
     async fn apply_retention(&self, dest: &Destination, keep: usize) -> Result<(), TransferError>;
+
+    /// 列出远端备份：递归扫描 dest.remote_base 下所有 `<snapshot_id>.zip`，
+    /// 按 snapshot_id 倒序；目录不存在返回空列表（非错误）。
+    async fn list_remote(
+        &self,
+        dest: &Destination,
+        cred: Option<&Secret>,
+    ) -> Result<Vec<RemoteBackupEntry>, TransferError>;
+
+    /// 下载单个远端对象到 local_path（流式，边下边算 sha256）。
+    /// 不负责落地/校验，由 restore_service 负责（§2.4）。
+    async fn download_remote(
+        &self,
+        dest: &Destination,
+        cred: Option<&Secret>,
+        entry: &RemoteBackupEntry,
+        local_path: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<DownloadedFile, TransferError>;
 }
 
 /// 后端注册表：key = DestinationKind，value = Arc<dyn TransferBackend>。
@@ -131,8 +156,10 @@ mod tests {
         }
         async fn upload_chunk(&self, _d: &Destination, _c: Option<&Secret>, _j: &TransferJob, _o: u64, chunk: &[u8], _x: &CancellationToken) -> Result<u64, TransferError> { Ok(chunk.len() as u64) }
         async fn remote_size(&self, _d: &Destination, _j: &TransferJob) -> Result<Option<u64>, TransferError> { Ok(None) }
-        async fn finalize(&self, _d: &Destination, _j: &TransferJob, _s: &str) -> Result<(), TransferError> { Ok(()) }
+        async fn finalize(&self, _d: &Destination, _j: &TransferJob, _s: &str, _m: &RemoteManifestSidecar) -> Result<(), TransferError> { Ok(()) }
         async fn apply_retention(&self, _d: &Destination, _k: usize) -> Result<(), TransferError> { Ok(()) }
+        async fn list_remote(&self, _d: &Destination, _c: Option<&Secret>) -> Result<Vec<RemoteBackupEntry>, TransferError> { Ok(vec![]) }
+        async fn download_remote(&self, _d: &Destination, _c: Option<&Secret>, _e: &RemoteBackupEntry, _p: &Path, _x: &CancellationToken) -> Result<DownloadedFile, TransferError> { Err(TransferError::RemoteNotFound("fake".into())) }
     }
 
     fn job() -> TransferJob {

@@ -203,3 +203,57 @@ test('App starts system sampling while the OPX splash is visible and waits for t
   assert.ok(wait >= 0, 'splash must wait for the first sample (with a timeout)')
   assert.ok(wait < boot, 'splash must hide only after the first sample or timeout')
 })
+
+// ---------------- 从远端恢复（04 Spec §3.5 / §4.10）结构性守卫 ----------------
+
+test('remote-restore section is desktop-only and listens to both restore events via transport', () => {
+  const src = read('../src/modules/settings/components/BackupSyncTab.vue')
+  assert.match(src, /<section v-if="isDesktop" class="remote-restore">/, '整区必须 v-if="isDesktop"（三条命令 409 desktop_only）')
+  assert.match(src, /import\s*\{[^}]*\blisten\b[^}]*\}\s*from\s*'@\/utils\/transport'/)
+  assert.ok(src.includes("listen<BackupRestoreProgressEvent>('backup-restore-progress'"), '必须订阅进度事件')
+  assert.ok(src.includes("listen<BackupRestoreCompletedEvent>('backup-restore-completed'"), '必须订阅完成事件')
+  assert.ok(src.includes('unlistenProgress?.()') && src.includes('unlistenCompleted?.()'), 'onUnmounted 必须退订两个事件')
+  // 事件 payload 的 error_code 是裸 i18n:key，必须保留供 translateError/isRetryableCode 使用
+  assert.ok(src.includes('completedEvent.value = e.payload'), '完成事件 payload 必须保留')
+})
+
+test('remote restore commands go through the single @/utils/ipc entry', () => {
+  const api = read('../src/api/backupTransfer.ts')
+  assert.match(api, /import\s*\{\s*invoke\s*\}\s*from\s*'@\/utils\/ipc'/)
+  assert.equal(/from\s*'@tauri-apps\/api\/core'/.test(api), false, '禁止绕过 ipc.ts 直接 invoke')
+  assert.ok(api.includes("invoke<RemoteBackupEntry[]>('list_remote_backups', { destId })"))
+  assert.ok(api.includes("invoke<DownloadResult>('download_remote_backup', { destId, remoteKey, targetInstalledId })"))
+  assert.ok(api.includes("invoke<SnapshotMeta>('import_remote_manifest', { destId, remoteKey, targetInstalledId, manual })"))
+  const model = read('../src/models/backupTransfer.ts')
+  assert.match(model, /export type\s*\{\s*SnapshotMeta\s*\}\s*from\s*'@\/models\/software'/, 'SnapshotMeta 必须复用，不得另造字段')
+})
+
+test('remote-restore section renders loading / empty / error / success states with retry gating', () => {
+  const src = read('../src/modules/settings/components/BackupSyncTab.vue')
+  const section = src.slice(src.indexOf('class="remote-restore"'), src.indexOf('class="save-bar"'))
+  assert.ok(section.includes('class="skeleton-list"'), '加载态必须有骨架')
+  assert.ok(section.includes("$t('backupTransferRemoteNoBackup')"), '空态必须有 backupTransferRemoteNoBackup')
+  assert.ok(section.includes('class="error-state"'), '错误态必须就地')
+  assert.ok(section.includes('v-if="remoteRetryable"'), '列表错误仅可重试类给重试')
+  assert.ok(section.includes('v-if="restoreRetryable && !downloading"'), '下载错误仅可重试类给重试')
+  assert.ok(section.includes('manifestSourceLabel(manifestApplied)'), '成功态必须就地显示 manifest_source 标记')
+  assert.ok(section.includes('class="progress-track"'), '下载中必须有唯一进度条')
+  assert.equal(/取消下载|cancelRemoteDownload/.test(section), false, 'MVP 不画取消下载按钮')
+})
+
+test('manual snapshot form covers every ManualSnapshotMeta field and keeps data on failure', () => {
+  const src = read('../src/modules/settings/components/BackupSyncTab.vue')
+  const form = src.slice(src.indexOf('class="manual-meta"'), src.indexOf('class="restore-actions"'))
+  for (const field of ['source_key', 'source_version', 'created_at', 'name', 'note']) {
+    assert.ok(form.includes(`manualForm.${field}`), `手动补录缺少字段 ${field}`)
+  }
+  assert.ok(form.includes('type="datetime-local"'), 'created_at 必须是 datetime-local')
+  assert.ok(form.includes('readonlyMeta.snapshot_id') && form.includes('readonlyMeta.size_bytes'), '只读展示 snapshot_id/size_bytes')
+  assert.ok(form.includes('manualMajorVersion'), '只读展示由 source_version 计算的 major_version')
+  assert.ok(form.includes("$t('backupTransferManualMetaTitle')") && form.includes("$t('backupTransferManualMetaHint')"))
+  const submit = src.slice(src.indexOf('async function submitManual()'), src.indexOf('onMounted(async () => {'))
+  assert.ok(submit.includes('await importRemoteManifest('), '提交必须调 importRemoteManifest')
+  assert.ok(submit.includes("toRfc3339(manualForm.created_at)"), 'created_at 必须补时区成 RFC3339')
+  assert.ok(submit.includes('manualError.value = translate(String(e))'), '失败必须就地提示')
+  assert.equal(/catch \(e\)[\s\S]*?resetManualForm\(\)/.test(submit), false, '失败不得清空表单')
+})

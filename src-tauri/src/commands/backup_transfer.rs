@@ -6,8 +6,10 @@
 use std::sync::Arc;
 use tauri::State;
 
+use opx_core::models::software::SnapshotMeta;
 use opx_core::services::backup_transfer::model::{
-    BaiduAuthPoll, BaiduDeviceCode, CredentialStatus, Destination, Page, TestResult, TransferJob,
+    validate_remote_key, BaiduAuthPoll, BaiduDeviceCode, CredentialStatus, Destination,
+    DownloadResult, ManualSnapshotMeta, Page, RemoteBackupEntry, TestResult, TransferJob,
     TransferPolicy, TransferRecord,
 };
 use opx_core::services::backup_transfer::{TransferError, TransferService};
@@ -159,4 +161,46 @@ pub async fn baidu_auth_poll(
     svc: State<'_, Arc<TransferService>>,
 ) -> Result<BaiduAuthPoll, String> {
     err(svc.baidu_auth_poll(&dest_id).await)
+}
+
+// ---------------- 远程恢复（04-remote-restore-spec §3，桌面独占） ----------------
+
+#[tauri::command]
+pub async fn list_remote_backups(
+    dest_id: String,
+    svc: State<'_, Arc<TransferService>>,
+) -> Result<Vec<RemoteBackupEntry>, String> {
+    err(svc.list_remote_backups(&dest_id).await)
+}
+
+#[tauri::command]
+pub async fn download_remote_backup(
+    dest_id: String,
+    remote_key: String,
+    target_installed_id: String,
+    svc: State<'_, Arc<TransferService>>,
+) -> Result<DownloadResult, String> {
+    // 跨进程不可信输入：命令层先校验，core 边界再校验一次（§6.1）
+    if let Err(e) = validate_remote_key(&remote_key) {
+        return Err(e.to_i18n_key());
+    }
+    err(svc
+        .download_remote_backup(&dest_id, &remote_key, &target_installed_id)
+        .await)
+}
+
+#[tauri::command]
+pub async fn import_remote_manifest(
+    dest_id: String,
+    remote_key: String,
+    target_installed_id: String,
+    manual: ManualSnapshotMeta,
+    svc: State<'_, Arc<TransferService>>,
+) -> Result<SnapshotMeta, String> {
+    if let Err(e) = validate_remote_key(&remote_key) {
+        return Err(e.to_i18n_key());
+    }
+    err(svc
+        .import_remote_manifest(&dest_id, &remote_key, &target_installed_id, manual)
+        .await)
 }

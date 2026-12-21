@@ -38,7 +38,7 @@ fn backups_root(installed_id: &str) -> PathBuf {
 }
 
 /// 解析大版本号：版本必须以数字开头才解析（如 "8.4.11" -> 8；"RELEASE.2025" -> None，与 MinIO 等对齐）。
-fn parse_major_version(version: &str) -> Option<u32> {
+pub fn parse_major_version(version: &str) -> Option<u32> {
     let first = version.chars().next()?;
     if !first.is_ascii_digit() {
         return None;
@@ -312,6 +312,30 @@ pub fn create_snapshot(
 /// 列出某实例的全部快照（读 manifest.json）
 pub fn list_snapshots(installed_id: &str) -> anyhow::Result<Vec<SnapshotMeta>> {
     Ok(read_manifest(installed_id))
+}
+
+/// 把一条快照元数据按 id upsert 进 `<backups>/<installed_id>/manifest.json`。
+///
+/// 远程恢复专用新 API：复用本文件既有 `read_manifest` + `write_manifest`，不复制
+/// manifest 读写逻辑；`create_snapshot` / `restore_snapshot` / `delete_snapshot`
+/// 行为一律不变（04-remote-restore-spec §4.1）。
+pub fn upsert_snapshot_meta(
+    installed_id: &str,
+    meta: SnapshotMeta,
+    max_keep: usize,
+) -> anyhow::Result<()> {
+    let mut metas = read_manifest(installed_id);
+    upsert_in_vec(&mut metas, meta);
+    write_manifest(installed_id, &metas, max_keep)
+}
+
+/// 纯内存 upsert（按 id 去重）；抽出以便并行安全地测幂等性。
+fn upsert_in_vec(metas: &mut Vec<SnapshotMeta>, meta: SnapshotMeta) {
+    if let Some(slot) = metas.iter_mut().find(|m| m.id == meta.id) {
+        *slot = meta;
+    } else {
+        metas.push(meta);
+    }
 }
 
 /// 恢复快照：运行态必须停服；跨大版本/跨软件校验（不一致且非 force 则返回警告错误）
@@ -1054,6 +1078,26 @@ mod tests {
             result.is_err(),
             "restore 应包含 ../ 的 entry 拒绝/归一化（zip-slip 防护）"
         );
+    }
+
+    #[test]
+    fn upsert_snapshot_meta_is_idempotent_by_id() {
+        let make = |note: &str| SnapshotMeta {
+            id: "20261217_093104".into(),
+            created_at: "2026-12-17T09:31:04+08:00".into(),
+            source_key: "nginx".into(),
+            source_version: "1.24".into(),
+            major_version: Some(1),
+            size_bytes: 10,
+            format: "zip".into(),
+            name: None,
+            note: Some(note.into()),
+        };
+        let mut metas = Vec::new();
+        upsert_in_vec(&mut metas, make("first"));
+        upsert_in_vec(&mut metas, make("second"));
+        assert_eq!(metas.len(), 1, "同一 id 重复写入不新增条目");
+        assert_eq!(metas[0].note.as_deref(), Some("second"), "后写覆盖先写");
     }
 
     /// 兼容旧快照中保存的数据目录绝对路径。

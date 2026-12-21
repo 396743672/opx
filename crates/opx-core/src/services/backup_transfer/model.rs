@@ -3,7 +3,12 @@
 //! `path_template` 的 `None` 是兼容锚点：旧配置缺字段反序列化即 `None`，
 //! 远端路径与旧版逐字节一致（§3.4）。
 
+use std::path::Path;
+
+use regex::Regex;
 use serde::{Deserialize, Serialize};
+
+use crate::models::software::SnapshotMeta;
 
 use super::error::TransferError;
 
@@ -340,6 +345,190 @@ impl TransferPolicy {
     }
 }
 
+// ---------------- 远程恢复增量模型（04-remote-restore-spec §1.2 / §2.1） ----------------
+
+/// 远端条目类型。与 TS `RemoteEntryKind` 经 `serde(rename_all = "snake_case")` 对齐。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteEntryKind {
+    SnapshotZip,
+    ManifestSidecar,
+    ChecksumSidecar,
+    Unknown,
+}
+
+/// 远端列举结果（对前端不透明 `key`；本地落点从不含 remote_key）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteBackupEntry {
+    pub key: String,
+    pub snapshot_id: String,
+    pub filename: String,
+    pub kind: RemoteEntryKind,
+    pub size_bytes: u64,
+    /// RFC3339（尽力），解析不了为 None
+    pub modified_at: Option<String>,
+    pub has_manifest: bool,
+    pub has_checksum: bool,
+}
+
+impl RemoteBackupEntry {
+    /// zip 条目 → 其校验 sidecar 条目（同目录、`<id>.zip.sha256`）。
+    pub fn checksum_entry(&self) -> Self {
+        let mut e = self.clone();
+        e.key = sidecar_key(&self.key, "zip.sha256");
+        e.filename = file_name_of(&e.key);
+        e.kind = RemoteEntryKind::ChecksumSidecar;
+        e.size_bytes = 0;
+        e.has_manifest = false;
+        e.has_checksum = false;
+        e
+    }
+
+    /// zip 条目 → 其元数据 sidecar 条目（同目录、`<id>.manifest.json`）。
+    pub fn manifest_entry(&self) -> Self {
+        let mut e = self.clone();
+        e.key = sidecar_key(&self.key, "manifest.json");
+        e.filename = file_name_of(&e.key);
+        e.kind = RemoteEntryKind::ManifestSidecar;
+        e.size_bytes = 0;
+        e.has_manifest = false;
+        e.has_checksum = false;
+        e
+    }
+}
+
+/// 内部类型：`download_remote` 的返回，不暴露给命令层前端。
+#[derive(Debug, Clone)]
+pub struct DownloadedFile {
+    pub local_path: std::path::PathBuf,
+    pub bytes_written: u64,
+    /// 下载流实时计算的 sha256（小写 hex）
+    pub sha256_hex: String,
+}
+
+/// 命令返回（成功态 DTO；不返回本地绝对路径给前端）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadResult {
+    pub snapshot_id: String,
+    pub installed_id: String,
+    pub destination_id: String,
+    pub size_bytes: u64,
+    pub sha256_hex: String,
+    pub manifest_source: ManifestSource,
+    /// i18n:key（失败态走命令 Err，故成功态恒 None）
+    pub error_code: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ManifestSource {
+    Sidecar,
+    Manual,
+    None,
+}
+
+/// 旧备份（无 sidecar）手动补录的输入（§4.4）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManualSnapshotMeta {
+    pub source_key: String,
+    pub source_version: String,
+    pub created_at: String,
+    pub name: Option<String>,
+    pub note: Option<String>,
+}
+
+/// 上传侧 finalize 写入的 manifest sidecar（`schema_version` 未知须大声失败）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteManifestSidecar {
+    pub schema_version: u32,
+    /// 上传时的来源实例 id，仅溯源，不参与恢复落点
+    pub installed_id: String,
+    pub snapshot: SnapshotMeta,
+    #[serde(default)]
+    pub cloud: Option<CloudMeta>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CloudMeta {
+    pub provider: String,
+    pub remote_base: String,
+    pub uploaded_at: String,
+}
+
+pub const SIDECAR_SCHEMA_VERSION: u32 = 1;
+
+/// `<snapshot_id>.zip` → 同目录同 basename 的 `<extension>` 文件（不引入跨段）。
+fn sidecar_key(zip_key: &str, extension: &str) -> String {
+    Path::new(zip_key)
+        .with_extension(extension)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn file_name_of(key: &str) -> String {
+    key.rsplit('/').next().unwrap_or(key).to_string()
+}
+
+/// 从文件名解析 snapshot_id（三种 suffix 都指向同一个 8_6 段）。
+pub fn snapshot_id_from_filename(filename: &str) -> Option<String> {
+    let stem = filename
+        .strip_suffix(".zip.sha256")
+        .or_else(|| filename.strip_suffix(".manifest.json"))
+        .or_else(|| filename.strip_suffix(".zip"))?;
+    if snapshot_id_pattern().is_match(stem) {
+        Some(stem.to_string())
+    } else {
+        None
+    }
+}
+
+fn snapshot_id_pattern() -> &'static Regex {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\d{8}_\d{6}(-\d+)?$").expect("snapshot id regex"))
+}
+
+fn remote_key_pattern() -> &'static Regex {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^[\w\-./]+\.(?:zip|manifest\.json|zip\.sha256)$").expect("remote key regex")
+    })
+}
+
+/// 远端 key 是跨进程不可信输入：命令层与 core 边界共用这一处校验（§6.1）。
+/// 返回 `(snapshot_id, kind)`；本地落点只由 snapshot_id 构造，绝不用原始 key 拼路径。
+pub fn validate_remote_key(key: &str) -> Result<(String, RemoteEntryKind), TransferError> {
+    if key.is_empty() || key.len() > 1024 {
+        return Err(TransferError::InvalidPath("remote key length".into()));
+    }
+    if key.contains('\\')
+        || key.contains(':')
+        || key.starts_with('/')
+        || key.starts_with('~')
+        || key.chars().any(|c| c.is_control())
+    {
+        return Err(TransferError::InvalidPath("remote key shape".into()));
+    }
+    if key.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+        return Err(TransferError::InvalidPath("remote key traversal".into()));
+    }
+    if !remote_key_pattern().is_match(key) {
+        return Err(TransferError::InvalidPath("remote key pattern".into()));
+    }
+    let filename = file_name_of(key);
+    let snapshot_id = snapshot_id_from_filename(&filename)
+        .ok_or_else(|| TransferError::InvalidPath("snapshot id in remote key".into()))?;
+    let kind = if filename.ends_with(".zip.sha256") {
+        RemoteEntryKind::ChecksumSidecar
+    } else if filename.ends_with(".manifest.json") {
+        RemoteEntryKind::ManifestSidecar
+    } else if filename.ends_with(".zip") {
+        RemoteEntryKind::SnapshotZip
+    } else {
+        RemoteEntryKind::Unknown
+    };
+    Ok((snapshot_id, kind))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,5 +595,69 @@ mod tests {
         let mut bad = p;
         bad.concurrency = 0;
         assert!(matches!(bad.validate(), Err(TransferError::InvalidPolicy(_))));
+    }
+
+    #[test]
+    fn remote_key_accepts_nested_snapshot_and_sidecars() {
+        for (key, kind) in [
+            ("2026/12/17/20261217_093104.zip", RemoteEntryKind::SnapshotZip),
+            (
+                "2026/12/17/20261217_093104.zip.sha256",
+                RemoteEntryKind::ChecksumSidecar,
+            ),
+            (
+                "2026/12/17/20261217_093104-1.manifest.json",
+                RemoteEntryKind::ManifestSidecar,
+            ),
+        ] {
+            let (id, got) = validate_remote_key(key).unwrap();
+            assert_eq!(got, kind);
+            assert!(id.starts_with("20261217_093104"));
+        }
+    }
+
+    #[test]
+    fn remote_key_rejects_escape_and_windows_paths() {
+        for bad in [
+            "../../etc/passwd",
+            "foo/../20261217_093104.zip",
+            "C:\\x\\y.zip",
+            "/abs/20261217_093104.zip",
+            "a//20261217_093104.zip",
+            "not-a-snapshot.zip",
+            "20261217_093104.zip.exe",
+            "20261217_093104.part",
+        ] {
+            assert!(
+                validate_remote_key(bad).is_err(),
+                "应拒绝 remote_key: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn sidecar_entries_stay_in_same_directory() {
+        let e = RemoteBackupEntry {
+            key: "2026/12/17/20261217_093104.zip".into(),
+            snapshot_id: "20261217_093104".into(),
+            filename: "20261217_093104.zip".into(),
+            kind: RemoteEntryKind::SnapshotZip,
+            size_bytes: 10,
+            modified_at: None,
+            has_manifest: true,
+            has_checksum: true,
+        };
+        assert_eq!(
+            e.checksum_entry().key,
+            "2026/12/17/20261217_093104.zip.sha256"
+        );
+        assert_eq!(
+            e.manifest_entry().key,
+            "2026/12/17/20261217_093104.manifest.json"
+        );
+        assert_eq!(
+            validate_remote_key(&e.manifest_entry().key).unwrap().1,
+            RemoteEntryKind::ManifestSidecar
+        );
     }
 }

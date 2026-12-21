@@ -14,8 +14,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::StreamExt;
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -23,7 +25,8 @@ use crate::services::backup_transfer::backend::TransferBackend;
 use crate::services::backup_transfer::credential::{cred_error, CredentialStore};
 use crate::services::backup_transfer::error::TransferError;
 use crate::services::backup_transfer::model::{
-    BaiduDeviceCode, Destination, Secret, TestResult, TransferJob,
+    snapshot_id_from_filename, validate_remote_key, BaiduDeviceCode, Destination, DownloadedFile,
+    RemoteBackupEntry, RemoteEntryKind, RemoteManifestSidecar, Secret, TestResult, TransferJob,
 };
 use crate::services::backup_transfer::service::snapshot_zip_path;
 
@@ -410,6 +413,23 @@ async fn list_dir(http: &reqwest::Client, token: &str, dir: &str) -> Result<Valu
     api_get(http, &params).await
 }
 
+/// xpan 单文件下载：取 dlink（access_token 仅在 query，错误经 without_url 脱敏）。
+async fn download_link(http: &reqwest::Client, token: &str, path: &str) -> Result<String, ApiErr> {
+    let params = vec![
+        ("method", "download".to_string()),
+        ("access_token", token.to_string()),
+        ("path", path.to_string()),
+    ];
+    let v = api_get(http, &params).await?;
+    v.get("list")
+        .and_then(|x| x.as_array())
+        .and_then(|a| a.first())
+        .and_then(|x| x.get("dlink"))
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| ApiErr::Http("download dlink missing".into()))
+}
+
 async fn delete_files(http: &reqwest::Client, token: &str, paths: &[String]) -> Result<(), ApiErr> {
     let filelist = serde_json::to_string(paths).unwrap_or_else(|_| "[]".into());
     let params = vec![
@@ -601,13 +621,20 @@ impl TransferBackend for BaiduBackend {
         dest: &Destination,
         job: &TransferJob,
         sha256_hex: &str,
+        manifest: &RemoteManifestSidecar,
     ) -> Result<(), TransferError> {
         let dest_id = dest.id.clone();
-        let res = self.finalize_inner(&dest_id, &job.id, sha256_hex).await;
+        let remote_path = remote_full_path(dest, job)?;
+        let manifest_json = serde_json::to_vec(manifest)
+            .map_err(|e| TransferError::Io(format!("serialize manifest sidecar: {e}")))?;
+        let res = self
+            .finalize_inner(&dest_id, &job.id, &remote_path, sha256_hex, &manifest_json)
+            .await;
         match res {
             Err(TransferError::AuthRequired) => {
                 self.force_refresh(&dest_id).await?;
-                self.finalize_inner(&dest_id, &job.id, sha256_hex).await
+                self.finalize_inner(&dest_id, &job.id, &remote_path, sha256_hex, &manifest_json)
+                    .await
             }
             other => other,
         }
@@ -654,6 +681,52 @@ impl TransferBackend for BaiduBackend {
             let _ = delete_files(&self.http, &token, &to_delete).await;
         }
         Ok(())
+    }
+
+    async fn list_remote(
+        &self,
+        dest: &Destination,
+        _cred: Option<&Secret>,
+    ) -> Result<Vec<RemoteBackupEntry>, TransferError> {
+        let dest_id = dest.id.clone();
+        let base = dest.remote_base.trim().trim_end_matches('/').to_string();
+        let res = self.list_remote_inner(&dest_id, &base).await;
+        match res {
+            Err(TransferError::AuthRequired) => {
+                self.force_refresh(&dest_id).await?;
+                self.list_remote_inner(&dest_id, &base).await
+            }
+            other => other,
+        }
+    }
+
+    async fn download_remote(
+        &self,
+        dest: &Destination,
+        _cred: Option<&Secret>,
+        entry: &RemoteBackupEntry,
+        local_path: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<DownloadedFile, TransferError> {
+        if cancel.is_cancelled() {
+            return Err(TransferError::Cancelled);
+        }
+        let (_, kind) = validate_remote_key(&entry.key)?;
+        if kind != entry.kind {
+            return Err(TransferError::InvalidPath("entry kind mismatch".into()));
+        }
+        let dest_id = dest.id.clone();
+        let res = self
+            .download_remote_inner(&dest_id, entry, local_path, cancel)
+            .await;
+        match res {
+            Err(TransferError::AuthRequired) => {
+                self.force_refresh(&dest_id).await?;
+                self.download_remote_inner(&dest_id, entry, local_path, cancel)
+                    .await
+            }
+            other => other,
+        }
     }
 }
 
@@ -769,22 +842,150 @@ impl BaiduBackend {
         &self,
         dest_id: &str,
         job_id: &str,
+        remote_path: &str,
         sha256_hex: &str,
+        manifest_json: &[u8],
     ) -> Result<(), TransferError> {
         let token = self.token(dest_id).await?;
-        let sess = self.sessions.lock().unwrap().remove(job_id);
+        // guard 必须在 await 前释放，否则 async future 非 Send
+        let sess = { self.sessions.lock().unwrap().remove(job_id) };
         if let Some(s) = sess {
             if let Some(uploadid) = &s.uploadid {
                 create_file(&self.http, &token, &s.remote_path, s.total, uploadid, &s.block_md5s)
                     .await
                     .map_err(api_err_to_transfer)?;
             }
-            let sidecar = format!("{}.sha256", s.remote_path);
-            upload_small_file(&self.http, &token, &sidecar, sha256_hex.as_bytes())
-                .await
-                .map_err(api_err_to_transfer)?;
         }
+        // 两个 sidecar 同批写；即使会话缺失（秒传）也必须写，避免中间态
+        let sidecar = format!("{remote_path}.sha256");
+        upload_small_file(&self.http, &token, &sidecar, sha256_hex.as_bytes())
+            .await
+            .map_err(api_err_to_transfer)?;
+        let manifest_path = format!(
+            "{}.manifest.json",
+            remote_path.strip_suffix(".zip").unwrap_or(remote_path)
+        );
+        upload_small_file(&self.http, &token, &manifest_path, manifest_json)
+            .await
+            .map_err(api_err_to_transfer)?;
         Ok(())
+    }
+
+    async fn list_remote_inner(
+        &self,
+        dest_id: &str,
+        base: &str,
+    ) -> Result<Vec<RemoteBackupEntry>, TransferError> {
+        let token = self.token(dest_id).await?;
+        let mut queue: Vec<(String, usize)> = vec![(base.to_string(), 0)];
+        let mut visited = 0usize;
+        let mut all: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut files: Vec<(String, serde_json::Value)> = Vec::new();
+        while let Some((dir, depth)) = queue.pop() {
+            visited += 1;
+            if visited > 300 {
+                break;
+            }
+            let v = match list_dir(&self.http, &token, &dir).await {
+                Ok(v) => v,
+                Err(ApiErr::Errno(-9, _)) => continue, // 目录不存在
+                Err(e) => return Err(api_err_to_transfer(e)),
+            };
+            let Some(items) = v.get("list").and_then(|x| x.as_array()) else { continue };
+            for item in items {
+                let Some(path) = item.get("path").and_then(|x| x.as_str()).map(|s| s.to_string())
+                else { continue };
+                if path.is_empty() || path.contains("..") {
+                    continue;
+                }
+                if item.get("isdir").and_then(|x| x.as_i64()).unwrap_or(0) == 1 {
+                    if depth < 6 {
+                        queue.push((path, depth + 1));
+                    }
+                    continue;
+                }
+                all.insert(path.clone());
+                if path.ends_with(".zip") && !path.ends_with(".part") {
+                    files.push((path, item.clone()));
+                }
+            }
+        }
+        let mut entries = Vec::new();
+        for (path, item) in files {
+            let Some(filename) = path.rsplit('/').next() else { continue };
+            let Some(snapshot_id) = snapshot_id_from_filename(filename) else { continue };
+            let key = path.strip_prefix(base).unwrap_or(&path).trim_start_matches('/').to_string();
+            if key.is_empty() {
+                continue;
+            }
+            let manifest_path = format!("{}.manifest.json", path.strip_suffix(".zip").unwrap_or(&path));
+            let checksum_path = format!("{path}.sha256");
+            let modified_at = item
+                .get("server_mtime")
+                .and_then(|x| x.as_i64())
+                .and_then(|t| chrono::DateTime::from_timestamp(t, 0).map(|d| d.to_rfc3339()));
+            entries.push(RemoteBackupEntry {
+                key,
+                snapshot_id,
+                filename: filename.to_string(),
+                kind: RemoteEntryKind::SnapshotZip,
+                size_bytes: item.get("size").and_then(|x| x.as_u64()).unwrap_or(0),
+                modified_at,
+                has_manifest: all.contains(&manifest_path),
+                has_checksum: all.contains(&checksum_path),
+            });
+        }
+        entries.sort_by(|a, b| b.snapshot_id.cmp(&a.snapshot_id));
+        Ok(entries)
+    }
+
+    async fn download_remote_inner(
+        &self,
+        dest_id: &str,
+        entry: &RemoteBackupEntry,
+        local_path: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<DownloadedFile, TransferError> {
+        let token = self.token(dest_id).await?;
+        let remote_path = entry.key.clone();
+        let dlink = download_link(&self.http, &token, &remote_path)
+            .await
+            .map_err(api_err_to_transfer)?;
+        let resp = self.http.get(&dlink).send().await.map_err(sanitize)?;
+        if resp.status().as_u16() == 404 {
+            return Err(TransferError::RemoteNotFound(entry.key.clone()));
+        }
+        if !resp.status().is_success() {
+            return Err(TransferError::Unreachable {
+                dest_id: dest_id.to_string(),
+            });
+        }
+        if let Some(parent) = local_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| TransferError::Io(format!("mkdir staging: {e}")))?;
+        }
+        let mut out = std::fs::File::create(local_path)
+            .map_err(|e| TransferError::Io(format!("create staging file: {e}")))?;
+        use std::io::Write;
+        let mut hasher = Sha256::new();
+        let mut total = 0u64;
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            if cancel.is_cancelled() {
+                return Err(TransferError::Cancelled);
+            }
+            let chunk = chunk.map_err(|e| TransferError::Io(format!("baidu stream: {}", e.without_url())))?;
+            out.write_all(&chunk)
+                .map_err(|e| TransferError::Io(format!("download write: {e}")))?;
+            hasher.update(&chunk);
+            total += chunk.len() as u64;
+        }
+        out.flush().map_err(|e| TransferError::Io(format!("download flush: {e}")))?;
+        Ok(DownloadedFile {
+            local_path: local_path.to_path_buf(),
+            bytes_written: total,
+            sha256_hex: crate::services::backup_transfer::integrity::hex(&hasher.finalize()),
+        })
     }
 }
 

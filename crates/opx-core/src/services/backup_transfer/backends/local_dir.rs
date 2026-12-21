@@ -12,7 +12,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::services::backup_transfer::backend::{part_path, resolve_remote_full_path, TransferBackend};
 use crate::services::backup_transfer::error::TransferError;
-use crate::services::backup_transfer::model::{Destination, Secret, TestResult, TransferJob};
+use crate::services::backup_transfer::integrity::sha256_copy;
+use crate::services::backup_transfer::model::{
+    validate_remote_key, Destination, DownloadedFile, RemoteBackupEntry, RemoteEntryKind,
+    RemoteManifestSidecar, Secret, TestResult, TransferJob,
+};
 use crate::utils::paths;
 
 pub struct LocalDirBackend;
@@ -121,6 +125,7 @@ impl TransferBackend for LocalDirBackend {
         dest: &Destination,
         job: &TransferJob,
         sha256_hex: &str,
+        manifest: &RemoteManifestSidecar,
     ) -> Result<(), TransferError> {
         let mut dest_dest = dest.clone();
         dest_dest.remote_base = resolved_base(dest).to_string_lossy().to_string();
@@ -133,7 +138,12 @@ impl TransferBackend for LocalDirBackend {
             .map_err(|e| TransferError::Io(format!("rename part->zip: {e}")))?;
         let sidecar = full.with_extension("zip.sha256");
         paths::write_file_restricted(&sidecar, sha256_hex.as_bytes())
-            .map_err(|e| TransferError::Io(format!("write sidecar: {e}")))?;
+            .map_err(|e| TransferError::Io(format!("write checksum sidecar: {e}")))?;
+        let manifest_sidecar = full.with_extension("manifest.json");
+        let json = serde_json::to_vec_pretty(manifest)
+            .map_err(|e| TransferError::Io(format!("serialize manifest sidecar: {e}")))?;
+        paths::write_file_restricted(&manifest_sidecar, &json)
+            .map_err(|e| TransferError::Io(format!("write manifest sidecar: {e}")))?;
         Ok(())
     }
 
@@ -166,12 +176,118 @@ impl TransferBackend for LocalDirBackend {
         }
         Ok(())
     }
+
+    async fn list_remote(
+        &self,
+        dest: &Destination,
+        _cred: Option<&Secret>,
+    ) -> Result<Vec<RemoteBackupEntry>, TransferError> {
+        let base = resolved_base(dest);
+        LocalDirBackend::guard_path(&base)?;
+        if !base.exists() {
+            return Ok(vec![]); // 目录不存在 = 空列表，非错误
+        }
+        let mut entries = Vec::new();
+        for item in walkdir::WalkDir::new(&base).into_iter().filter_map(|e| e.ok()) {
+            let path = item.into_path();
+            if !path.is_file() || path.extension().and_then(|s| s.to_str()) != Some("zip") {
+                continue;
+            }
+            let Some(filename) = path.file_name().and_then(|s| s.to_str()) else { continue };
+            if filename.ends_with(".part") || filename.ends_with(".zip.sha256") {
+                continue;
+            }
+            let Some(snapshot_id) = crate::services::backup_transfer::model::snapshot_id_from_filename(filename)
+            else { continue };
+            let rel = path
+                .strip_prefix(&base)
+                .map_err(|e| TransferError::Io(format!("strip remote base: {e}")))?;
+            let key = rel.to_string_lossy().replace('\\', "/");
+            let meta = std::fs::metadata(&path).ok();
+            let modified_at = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339());
+            entries.push(RemoteBackupEntry {
+                key,
+                snapshot_id,
+                filename: filename.to_string(),
+                kind: RemoteEntryKind::SnapshotZip,
+                size_bytes: meta.map(|m| m.len()).unwrap_or(0),
+                modified_at,
+                has_manifest: path.with_extension("manifest.json").exists(),
+                has_checksum: path.with_extension("zip.sha256").exists(),
+            });
+        }
+        entries.sort_by(|a, b| b.snapshot_id.cmp(&a.snapshot_id));
+        Ok(entries)
+    }
+
+    async fn download_remote(
+        &self,
+        dest: &Destination,
+        _cred: Option<&Secret>,
+        entry: &RemoteBackupEntry,
+        local_path: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<DownloadedFile, TransferError> {
+        if cancel.is_cancelled() {
+            return Err(TransferError::Cancelled);
+        }
+        let (_, kind) = validate_remote_key(&entry.key)?;
+        if kind != entry.kind {
+            return Err(TransferError::InvalidPath("entry kind mismatch".into()));
+        }
+        let base = resolved_base(dest);
+        LocalDirBackend::guard_path(&base)?;
+        let full = base.join(&entry.key);
+        if !full.starts_with(&base) {
+            return Err(TransferError::InvalidPath("remote key escape".into()));
+        }
+        if !full.is_file() {
+            return Err(TransferError::RemoteNotFound(entry.key.clone()));
+        }
+        let source = std::fs::File::open(&full)
+            .map_err(|e| TransferError::Io(format!("open remote: {e}")))?;
+        if let Some(parent) = local_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| TransferError::Io(format!("mkdir staging: {e}")))?;
+        }
+        let mut out = std::fs::File::create(local_path)
+            .map_err(|e| TransferError::Io(format!("create staging file: {e}")))?;
+        let (bytes_written, sha256_hex) = sha256_copy(source, &mut out, cancel)?;
+        Ok(DownloadedFile {
+            local_path: local_path.to_path_buf(),
+            bytes_written,
+            sha256_hex,
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::software::SnapshotMeta;
     use crate::services::backup_transfer::model::{JobStatus, RemotePath};
+
+    fn manifest() -> RemoteManifestSidecar {
+        RemoteManifestSidecar {
+            schema_version: 1,
+            installed_id: "i".into(),
+            snapshot: SnapshotMeta {
+                id: "20261217_093104".into(),
+                created_at: "2026-12-17T09:31:04+08:00".into(),
+                source_key: "nginx".into(),
+                source_version: "1.24".into(),
+                major_version: Some(1),
+                size_bytes: 11,
+                format: "zip".into(),
+                name: None,
+                note: None,
+            },
+            cloud: None,
+        }
+    }
 
     fn job() -> TransferJob {
         TransferJob {
@@ -208,11 +324,59 @@ mod tests {
         // 分片 2（续传）
         let n = b.upload_chunk(&d, None, &job(), 6, b"world", &tok).await.unwrap();
         assert_eq!(n, 5);
-        b.finalize(&d, &job(), "deadbeef").await.unwrap();
+        b.finalize(&d, &job(), "deadbeef", &manifest()).await.unwrap();
         let full = dir.path().join("nginx/i/20261217_093104.zip");
         assert_eq!(std::fs::read(&full).unwrap(), b"hello world");
         let side = dir.path().join("nginx/i/20261217_093104.zip.sha256");
         assert_eq!(std::fs::read_to_string(&side).unwrap(), "deadbeef");
+        let ms = dir.path().join("nginx/i/20261217_093104.manifest.json");
+        assert_eq!(
+            serde_json::from_str::<RemoteManifestSidecar>(&std::fs::read_to_string(&ms).unwrap())
+                .unwrap()
+                .snapshot
+                .source_key,
+            "nginx"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_dir_list_and_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dest(&dir.path().to_string_lossy());
+        // 日期分层 + 一个旧备份（无 sidecar）
+        let nested = dir.path().join("2026/12/17");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("20261217_093104.zip"), b"payload").unwrap();
+        std::fs::write(nested.join("20261217_093104.zip.sha256"), b"abc\n").unwrap();
+        std::fs::write(nested.join("20261217_093104.manifest.json"), b"{}").unwrap();
+        std::fs::write(dir.path().join("20261201_010101.zip"), b"old").unwrap();
+        let b = LocalDirBackend;
+        let listed = b.list_remote(&d, None).await.unwrap();
+        assert_eq!(listed.len(), 2);
+        let new = listed
+            .iter()
+            .find(|e| e.snapshot_id == "20261217_093104")
+            .unwrap();
+        assert!(new.has_manifest && new.has_checksum);
+        assert_eq!(new.key, "2026/12/17/20261217_093104.zip");
+        let tok = CancellationToken::new();
+        let out = dir.path().join("staging/dl.part");
+        let got = b.download_remote(&d, None, new, &out, &tok).await.unwrap();
+        assert_eq!(got.bytes_written, 7);
+        assert_eq!(std::fs::read(&out).unwrap(), b"payload");
+        assert_eq!(
+            got.sha256_hex,
+            crate::services::backup_transfer::integrity::sha256_file(&out).unwrap().0
+        );
+        let missing = RemoteBackupEntry {
+            key: "2026/12/17/20261217_093104.zip.sha256".into(),
+            kind: RemoteEntryKind::ChecksumSidecar,
+            ..new.clone()
+        };
+        let sidecar_out = dir.path().join("staging/checksum.txt");
+        let got = b.download_remote(&d, None, &missing, &sidecar_out, &tok).await.unwrap();
+        assert_eq!(std::fs::read(&sidecar_out).unwrap(), b"abc\n");
+        assert_eq!(got.bytes_written, 4);
     }
 
     #[tokio::test]
