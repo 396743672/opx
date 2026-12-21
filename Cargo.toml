@@ -1,3 +1,18 @@
 [workspace]
 resolver = "2"
 members = ["crates/opx-core", "crates/opx-http", "src-tauri"]
+
+# 整机打包/校验热点依赖：即使 dev（debug）构建也按 O3 编译，
+# 否则 deflate（miniz_oxide）与 sha256（sha2）在 debug 下慢一个数量级（2.2GB 打包从约 7~8 分钟降到 1 分钟级）。
+# 仅影响以下叶子依赖及其上层产物，不触发全量依赖重编。
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 3
+
+[profile.dev.package.crc32fast]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3

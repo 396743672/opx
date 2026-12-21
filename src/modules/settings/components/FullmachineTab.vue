@@ -133,6 +133,9 @@ const fmProgressText = computed(() => {
     : `${done} · ${fmProgressWidth.value}%`
 })
 
+/** 进度/错误就地归属：还原类操作反馈在还原区，其余（创建/上传/删除）在备份区，不再沉到页面底部。 */
+const fmFeedbackArea = computed<'backup' | 'restore'>(() => (fmLastAction.value === 'restore' ? 'restore' : 'backup'))
+
 /** 仅 Unreachable/Timeout 可重试；TargetNotEmpty/ZipInvalid/PackageTooLarge 等不重试。 */
 function fmIsRetryable(raw: string | null | undefined): boolean {
   if (!raw) return false
@@ -394,6 +397,25 @@ onUnmounted(() => {
           <span class="section-desc">{{ $t('fullmachineCreateHint') }}</span>
         </div>
 
+        <!-- 创建/上传进度：紧跟创建按钮就地展示，不落到还原区下方 -->
+        <div v-if="fmFeedbackArea === 'backup' && fmProgress" class="download-progress">
+          <div class="progress-line">
+            <span>{{ fmPhaseLabel(fmProgress.phase) }}</span>
+            <span class="progress-text tnum">{{ fmProgressText }}</span>
+          </div>
+          <div class="progress-track" role="progressbar" :aria-valuenow="fmProgressWidth" aria-valuemin="0" aria-valuemax="100">
+            <div class="progress-fill" :style="{ width: `${fmProgressWidth}%` }" />
+          </div>
+        </div>
+        <!-- 失败：就地提示，保留已选目的地/包；仅可重试类给重试 -->
+        <div v-if="fmFeedbackArea === 'backup' && fmError" class="error-state">
+          <Icon icon="mdi:alert-circle-outline" />
+          <span>{{ fmError }}</span>
+          <button v-if="fmRetryable && fmState === 'idle'" class="btn" @click="retryLastFmAction">
+            <Icon icon="mdi:refresh" /> {{ $t('backupTransferRetry') }}
+          </button>
+        </div>
+
         <!-- 生成的基线：选一条用于上传；每行可删除本地基线 -->
         <div v-if="fmLoading" class="skeleton-list" aria-hidden="true">
           <div v-for="n in 2" :key="n" class="skeleton-row">
@@ -530,28 +552,25 @@ onUnmounted(() => {
             <Icon v-else icon="mdi:download" />
             {{ $t('fullmachineRestore') }}
           </button>
+          <!-- 还原进度/失败：紧跟还原按钮就地展示 -->
+          <div v-if="fmFeedbackArea === 'restore' && fmProgress" class="download-progress">
+            <div class="progress-line">
+              <span>{{ fmPhaseLabel(fmProgress.phase) }}</span>
+              <span class="progress-text tnum">{{ fmProgressText }}</span>
+            </div>
+            <div class="progress-track" role="progressbar" :aria-valuenow="fmProgressWidth" aria-valuemin="0" aria-valuemax="100">
+              <div class="progress-fill" :style="{ width: `${fmProgressWidth}%` }" />
+            </div>
+          </div>
+          <div v-if="fmFeedbackArea === 'restore' && fmError" class="error-state">
+            <Icon icon="mdi:alert-circle-outline" />
+            <span>{{ fmError }}</span>
+            <button v-if="fmRetryable && fmState === 'idle'" class="btn" @click="retryLastFmAction">
+              <Icon icon="mdi:refresh" /> {{ $t('backupTransferRetry') }}
+            </button>
+          </div>
         </div>
       </section>
-
-      <!-- 进度条：唯一进度形态；bytes_total=0 时对数字节推进封顶 95%，不除零不谎报完成 -->
-      <div v-if="fmProgress" class="download-progress">
-        <div class="progress-line">
-          <span>{{ fmPhaseLabel(fmProgress.phase) }}</span>
-          <span class="progress-text tnum">{{ fmProgressText }}</span>
-        </div>
-        <div class="progress-track" role="progressbar" :aria-valuenow="fmProgressWidth" aria-valuemin="0" aria-valuemax="100">
-          <div class="progress-fill" :style="{ width: `${fmProgressWidth}%` }" />
-        </div>
-      </div>
-
-      <!-- 失败：就地提示，保留已选目的地/包；仅可重试类给重试 -->
-      <div v-if="fmError" class="error-state">
-        <Icon icon="mdi:alert-circle-outline" />
-        <span>{{ fmError }}</span>
-        <button v-if="fmRetryable && fmState === 'idle'" class="btn" @click="retryLastFmAction">
-          <Icon icon="mdi:refresh" /> {{ $t('backupTransferRetry') }}
-        </button>
-      </div>
 
       <!-- 定时（可选，默认关闭）：只露 enabled + interval_hours，keep_count/dest_ids 原样透传 -->
       <details class="policy fm-schedule">

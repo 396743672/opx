@@ -544,3 +544,16 @@ test('fullmachine baselines can be deleted and auto-cleaned after upload', () =>
   assert.ok(backup.indexOf('fm-dest-picker') > backup.indexOf('fmSnapshots'), '选基线后选上传目的地')
   assert.ok(backup.indexOf('uploadFullMachine') > backup.indexOf('fm-dest-picker'), '选目的地后点上传')
 })
+
+test('fullmachine progress and errors render next to the triggering action, not at the page bottom', () => {
+  const fm = read('../src/modules/settings/components/FullmachineTab.vue')
+  assert.ok(fm.includes('const fmFeedbackArea'), '反馈归属纯计算')
+  assert.ok(fm.includes("fmFeedbackArea === 'backup' && fmProgress"), '创建/上传进度在备份区')
+  assert.ok(fm.includes("fmFeedbackArea === 'restore' && fmProgress"), '还原进度在还原区')
+  assert.ok(fm.includes("fmFeedbackArea === 'backup' && fmError"), '备份区失败提示就地')
+  assert.ok(fm.includes("fmFeedbackArea === 'restore' && fmError"), '还原区失败提示就地')
+  assert.equal(fm.includes('v-if="fmProgress" class="download-progress"'), false, '不得再有沉底的全局进度块')
+  assert.equal(/<!-- 进度条：唯一进度形态/.test(fm), false, '底部进度注释块已移除')
+  const backup = fm.slice(fm.indexOf('fullmachineGroupBackup'), fm.indexOf('fullmachineGroupRestore'))
+  assert.ok(backup.indexOf('download-progress') > backup.indexOf('createFullMachine'), '备份区进度紧跟创建按钮')
+})

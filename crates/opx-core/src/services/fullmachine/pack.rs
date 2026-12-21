@@ -4,8 +4,9 @@
 //!
 //! 点名文件：`crates/opx-core/src/services/fullmachine/pack.rs`。
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use chrono::Local;
 use zip::write::FileOptions;
@@ -98,6 +99,37 @@ fn rel_string(path: &Path, root: &Path) -> String {
         .replace('\\', "/")
 }
 
+/// 打包压缩等级：速度优先（等级 1 比默认 6 快 2~4 倍，2.2GB 基线体积仅增约 3~8%）。
+/// 灾备还原对包体大小不敏感，但对创建耗时敏感。
+const PACK_FAST_LEVEL: i32 = 1;
+/// 大文件读写缓冲（替代 std::io::copy 默认 8KiB，显著减少编码器调用开销）。
+const COPY_CHUNK: usize = 1024 * 1024;
+/// 进度节流：大文件内部也按时间推进，避免整个打包过程卡在一个百分比上不动。
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
+
+/// 已压缩格式：直接 Stored 存储，避免对不可压缩数据白耗 CPU（jar/zip/png/jpg 等）。
+fn is_precompressed(rel: &str) -> bool {
+    let ext = rel.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "zip" | "jar" | "war" | "ear" | "gz" | "tgz" | "bz2" | "xz" | "7z" | "rar" | "zst"
+            | "png" | "jpg" | "jpeg" | "webp" | "gif" | "mp4" | "mov" | "mkv"
+            | "mp3" | "aac" | "ogg" | "woff" | "woff2" | "apk" | "iso"
+    )
+}
+
+/// 按条目选择压缩策略：预压缩格式 Stored，其余 Deflate 等级 1。
+fn entry_options(rel: &str, large: bool) -> FileOptions {
+    let opts = if is_precompressed(rel) {
+        FileOptions::default().compression_method(CompressionMethod::Stored)
+    } else {
+        FileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .compression_level(Some(PACK_FAST_LEVEL))
+    };
+    opts.unix_permissions(0o755).large_file(large)
+}
+
 /// 预扫描：统计将被打包的文件总字节数（进度分母，元数据遍历，不读内容）。
 fn total_bytes(app_root: &Path) -> u64 {
     let mut total = 0u64;
@@ -136,6 +168,8 @@ fn pack_into(
     let mut written: u64 = 0;
     let mut last_percent = 0u8;
     let mut has_files = 0usize;
+    let mut buf = vec![0u8; COPY_CHUNK];
+    let mut last_emit = Instant::now();
 
     for entry in walkdir::WalkDir::new(app_root)
         .follow_links(false)
@@ -168,25 +202,35 @@ fn pack_into(
             .metadata()
             .map_err(|e| FullMachineError::PackFailed(format!("stat {rel}: {e}")))?
             .len();
-        zip.start_file(&rel, opts.large_file(len >= u32::MAX as u64))
+        let options = entry_options(&rel, len >= u32::MAX as u64);
+        zip.start_file(&rel, options)
             .map_err(|e| FullMachineError::PackFailed(format!("start {rel}: {e}")))?;
-        std::io::copy(&mut input, &mut zip)
-            .map_err(|e| FullMachineError::PackFailed(format!("copy {rel}: {e}")))?;
-        has_files += 1;
-        written += len;
-
-        let percent = if total == 0 {
-            0
-        } else {
-            ((written * 100 / total).min(100)) as u8
-        };
-        if percent > last_percent {
-            last_percent = percent;
-            events::emit_progress(
-                sink,
-                &progress_payload(FullMachinePhase::Packing, written, total, Some(meta.snapshot.id.clone())),
-            );
+        // 分块拷贝：大文件内部按 200ms 节流推进进度，同时避免 8KiB 小缓冲的编码器调用开销
+        loop {
+            let n = input
+                .read(&mut buf)
+                .map_err(|e| FullMachineError::PackFailed(format!("read {rel}: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            zip.write_all(&buf[..n])
+                .map_err(|e| FullMachineError::PackFailed(format!("copy {rel}: {e}")))?;
+            written += n as u64;
+            let percent = if total == 0 {
+                0
+            } else {
+                ((written * 100 / total).min(100)) as u8
+            };
+            if percent > last_percent && last_emit.elapsed() >= PROGRESS_INTERVAL {
+                last_percent = percent;
+                last_emit = Instant::now();
+                events::emit_progress(
+                    sink,
+                    &progress_payload(FullMachinePhase::Packing, written, total, Some(meta.snapshot.id.clone())),
+                );
+            }
         }
+        has_files += 1;
     }
 
     if has_files == 0 {
@@ -393,6 +437,21 @@ mod tests {
     }
 
     #[test]
+    fn precompressed_formats_bypass_deflate() {
+        for p in [
+            "apps/nacos/target/nacos-server.jar",
+            "apps/jdk/25.0.5.1+2/lib/src.zip",
+            "data/logo.PNG",
+            "data/demo.mp4",
+        ] {
+            assert!(is_precompressed(p), "应直接 Stored: {p}");
+        }
+        for p in ["apps/mysql/bin/mysqld.pdb", "data/springboot/app/common.js", "apps/jdk/lib/modules", "settings.json"] {
+            assert!(!is_precompressed(p), "应走 Deflate: {p}");
+        }
+    }
+
+    #[test]
     fn pack_into_writes_streaming_zip_and_meta() {
         let base = std::env::temp_dir().join(format!("opx_fm_pack_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -439,6 +498,14 @@ mod tests {
         assert!(names.contains(&"settings.json".to_string()));
         assert!(names.contains(&EMBEDDED_META_ENTRY.to_string()));
         assert!(!names.iter().any(|n| n.starts_with("cache/")));
+        {
+            let jar = zip.by_name("data/springboot/demo/app.jar").unwrap();
+            assert_eq!(jar.compression(), CompressionMethod::Stored, "已压缩格式直接存储");
+        }
+        {
+            let conf = zip.by_name("apps/nginx/1.0/nginx.conf").unwrap();
+            assert_eq!(conf.compression(), CompressionMethod::Deflated, "文本仍走 Deflate");
+        }
         // settings.json 条目是脱敏副本
         let mut entry = zip.by_name("settings.json").unwrap();
         let mut body = String::new();
