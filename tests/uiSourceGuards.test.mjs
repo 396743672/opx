@@ -572,3 +572,80 @@ test('fullmachine upload shows per-destination progress from backup-transfer eve
   const backup = fm.slice(fm.indexOf('fullmachineGroupBackup'), fm.indexOf('fullmachineGroupRestore'))
   assert.ok(backup.indexOf('fm-upload-progress') > backup.indexOf('uploadFullMachine'), '进度行紧随上传按钮')
 })
+
+// ---------------- 创建前停服确认 + 应用日志勾选项（整机基线创建契约） ----------------
+
+test('fullmachine create passes log/stop flags through IPC and parses the running-software error at the boundary', () => {
+  const api = read('../src/api/fullmachine.ts')
+  assert.ok(
+    api.includes('export function createFullMachineSnapshot(name?: string, note?: string, includeLogs?: boolean, stopRunning?: boolean): Promise<FullMachineSnapshotMeta>'),
+    '创建命令必须暴露 includeLogs / stopRunning 两个可选参数',
+  )
+  const createApi = api.slice(api.indexOf('export function createFullMachineSnapshot'), api.indexOf('export function listFullMachineSnapshots'))
+  assert.ok(createApi.includes("invoke<FullMachineSnapshotMeta>('create_fullmachine_snapshot'"), '仍走唯一 IPC 入口')
+  for (const arg of [
+    'name: name ?? null',
+    'note: note ?? null',
+    'includeLogs: includeLogs ?? false',
+    'stopRunning: stopRunning ?? false',
+  ]) assert.ok(createApi.includes(arg), `invoke 缺少 camelCase 参数 ${arg}`)
+
+  const fm = read('../src/modules/settings/components/FullmachineTab.vue')
+  assert.ok(fm.includes("const FM_SOFTWARE_RUNNING_PREFIX = 'i18n:fullmachineSoftwareRunning|'"), '错误码前缀必须逐字匹配')
+  const parse = code(fm.slice(fm.indexOf('function fmRunningSoftwareNames('), fm.indexOf('/** 8 个 phase')))
+  assert.ok(parse.includes('raw.startsWith(FM_SOFTWARE_RUNNING_PREFIX)'), '必须先 startsWith 精确判定，不能模糊 includes')
+  assert.ok(parse.includes('.split(\',\')'), '按逗号拆出名字数组')
+  assert.ok(parse.includes('.map((s) => s.trim())') && parse.includes('.filter(Boolean)'), '名字须去空白并丢空项')
+  assert.ok(parse.includes('return null'), '非该前缀的错误交回常规错误态')
+  const create = code(fm.slice(fm.indexOf('async function createFullMachine()'), fm.indexOf('async function uploadFullMachine()')))
+  assert.ok(create.includes('fmRunningSoftwareNames(String(e))'), '错误串在边界解析')
+  assert.ok(create.includes('if (!detected) throw e'), '其他错误仍走外层 fmFail')
+  assert.ok(create.includes('fmFail(String(e))'))
+  assert.equal(/translate\(String\(e\)\)/.test(create), false, '带 |名字 后缀的 raw 不得直接交给 translateError')
+})
+
+test('fullmachine create confirms stopping managed apps, retries with stopRunning, and cancels silently', () => {
+  const fm = read('../src/modules/settings/components/FullmachineTab.vue')
+  const create = code(fm.slice(fm.indexOf('async function createFullMachine()'), fm.indexOf('async function uploadFullMachine()')))
+  assert.ok(create.includes('await createFullMachineSnapshot(undefined, undefined, includeLogs)'), '首次创建不带 stopRunning')
+  assert.ok(create.includes("t('fullmachineSoftwareRunningConfirm', { names })"), '确认文案插值软件名')
+  assert.ok(create.includes("{ danger: true, okText: t('fullmachineStopAndCreate') }"), '危险确认 + 专用确认按钮')
+  const confirm = create.indexOf('confirmAsync(')
+  const retry = create.indexOf('createFullMachineSnapshot(undefined, undefined, includeLogs, true)')
+  assert.ok(confirm > 0 && retry > confirm, '必须先确认，确认后才带 stopRunning=true 重试')
+  assert.ok(create.includes('if (!confirmed) return'), '取消必须提前收尾')
+  const cancel = create.slice(create.indexOf('if (!confirmed) return'), retry)
+  assert.equal(/toast\(|fmFail\(/.test(cancel), false, '取消不进错误态、不弹 toast')
+})
+
+test('fullmachine log option is a labeled keyboard-accessible checkbox, default off and create-only', () => {
+  const fm = read('../src/modules/settings/components/FullmachineTab.vue')
+  assert.ok(fm.includes('const fmIncludeLogs = ref(false)'), '默认不保留应用日志，组件内 ref 即可')
+  const backup = fm.slice(fm.indexOf('fullmachineGroupBackup'), fm.indexOf('fullmachineGroupRestore'))
+  const at = backup.indexOf('<label class="fm-create-option"')
+  assert.ok(at > 0, '创建按钮附近必须有 fm-create-option')
+  const label = backup.slice(at, backup.indexOf('</label>', at))
+  assert.ok(label.includes('type="checkbox"'), '必须用原生 checkbox')
+  assert.ok(label.includes('v-model="fmIncludeLogs"'), '绑定到创建选项 ref')
+  assert.ok(label.includes(":disabled=\"fmState !== 'idle'\""), '创建中禁止改选项')
+  assert.ok(label.includes("$t('fullmachineIncludeLogs')"), '可见 label 走 i18n')
+  assert.ok(label.includes('aria-describedby="fm-include-logs-hint"') && label.includes('id="fm-include-logs-hint"'), '小字提示与控件关联')
+  assert.ok(label.includes("$t('fullmachineIncludeLogsHint')"), '数据库日志始终保留的提示')
+  assert.ok(fm.includes('.fm-create-option:has(input:focus-visible)'), '键盘焦点整行可见')
+  assert.ok(fm.includes(".fm-create-option input[type='checkbox']"))
+  const script = fm.slice(fm.indexOf('async function uploadFullMachine()'), fm.indexOf('</script>'))
+  assert.equal(/includeLogs/.test(script), false, '该选项不得影响上传/还原')
+})
+
+test('fullmachine log/stop i18n keys exist in both locales with {names} interpolation', () => {
+  for (const path of ['../src/locales/zh-CN.ts', '../src/locales/en-US.ts']) {
+    const src = read(path)
+    for (const key of [
+      'fullmachineIncludeLogs:',
+      'fullmachineIncludeLogsHint:',
+      'fullmachineSoftwareRunningConfirm:',
+      'fullmachineStopAndCreate:',
+    ]) assert.ok(src.includes(key), `${path} 缺少 ${key}`)
+    assert.ok(src.includes('{names}'), `${path} 确认文案必须用 {names} 插值软件名`)
+  }
+})

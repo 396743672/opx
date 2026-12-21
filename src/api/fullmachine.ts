@@ -10,8 +10,14 @@ import type {
   FullMachineSnapshotMeta,
 } from '@/models/fullmachine'
 
-export function createFullMachineSnapshot(name?: string, note?: string): Promise<FullMachineSnapshotMeta> {
-  return invoke<FullMachineSnapshotMeta>('create_fullmachine_snapshot', { name: name ?? null, note: note ?? null })
+export function createFullMachineSnapshot(name?: string, note?: string, includeLogs?: boolean, stopRunning?: boolean): Promise<FullMachineSnapshotMeta> {
+  return invoke<FullMachineSnapshotMeta>('create_fullmachine_snapshot', {
+    name: name ?? null,
+    note: note ?? null,
+    // Tauri camelCase → Rust snake_case；布尔必须显式给值，避免 undefined 序列化成 null
+    includeLogs: includeLogs ?? false,
+    stopRunning: stopRunning ?? false,
+  })
 }
 
 export function listFullMachineSnapshots(): Promise<FullMachineSnapshotMeta[]> {

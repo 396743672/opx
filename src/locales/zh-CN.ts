@@ -1568,6 +1568,8 @@ export default {
   fullmachineSectionDesc: '打包软件、数据、配置为一键还原的整机基线',
   fullmachineCreate: '创建整机基线',
   fullmachineCreateHint: '打包当前软件、数据与配置；密钥会自动移除',
+  fullmachineIncludeLogs: '保留应用日志',
+  fullmachineIncludeLogsHint: '数据库日志始终保留',
   fullmachineUpload: '上传到备份目的地',
   fullmachineRestore: '下载并还原整机',
   fullmachineRestoreHint: '仅在全新的软件、数据、配置目录上还原，避免覆盖',
@@ -1615,6 +1617,8 @@ export default {
   fullmachineUploadCleaned: '上传完成，本地基线已清理',
   fullmachineUploadProgress: '上传进度',
   fullmachineInUse: '该基线正在上传，暂不能删除',
+  fullmachineSoftwareRunningConfirm: '以下托管软件仍在运行：{names}。创建前需要先停止它们，确定继续吗？',
+  fullmachineStopAndCreate: '停止并创建',
   // 错误码（error.rs i18n_name）
   fullmachinePackFailed: '打包失败，请检查磁盘空间与文件权限',
   fullmachineNoDestination: '没有可用的备份目的地',

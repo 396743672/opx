@@ -1577,6 +1577,8 @@ export default {
   fullmachineSectionDesc: 'Package software, data and config into a one-click restore baseline',
   fullmachineCreate: 'Create baseline',
   fullmachineCreateHint: 'Package current software, data and config; secrets are removed automatically',
+  fullmachineIncludeLogs: 'Include application logs',
+  fullmachineIncludeLogsHint: 'Database logs are always included',
   fullmachineUpload: 'Upload to backup destination',
   fullmachineRestore: 'Download and restore full machine',
   fullmachineRestoreHint: 'Restore only onto fresh software/data/config directories to avoid overwriting',
@@ -1624,6 +1626,8 @@ export default {
   fullmachineUploadCleaned: 'Upload complete — local baseline cleaned up',
   fullmachineUploadProgress: 'Upload progress',
   fullmachineInUse: 'This baseline is uploading — it cannot be deleted yet',
+  fullmachineSoftwareRunningConfirm: 'These managed apps are still running: {names}. They must be stopped before the baseline can be created. Continue?',
+  fullmachineStopAndCreate: 'Stop and create',
   // Error codes (error.rs i18n_name)
   fullmachinePackFailed: 'Packaging failed — check disk space and file permissions',
   fullmachineNoDestination: 'No backup destination available',

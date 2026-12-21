@@ -7,6 +7,9 @@
 use std::sync::Arc;
 use tauri::State;
 
+use chrono::Local;
+use opx_core::event::EventSink;
+use opx_core::models::software::{InstalledSoftware, SoftwareStatus};
 use opx_core::services::backup_transfer::model::{validate_remote_key, TransferJob};
 use opx_core::services::backup_transfer::TransferService;
 use opx_core::services::fullmachine::error::{from_transfer, FullMachineError};
@@ -14,6 +17,7 @@ use opx_core::services::fullmachine::model::{
     FullMachineRestoreResult, FullMachineSchedule, FullMachineSnapshotMeta,
 };
 use opx_core::services::fullmachine::{manifest, pack, restore, schedule, upload};
+use opx_core::services::software_manager::{health_check, lifecycle, SoftwareManager};
 use opx_http::AppContext;
 
 fn err<T>(r: Result<T, FullMachineError>) -> Result<T, String> {
@@ -25,14 +29,156 @@ fn opx_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
+/// 状态命中 Running/Starting 的托管软件（纯函数，便于单测）。
+fn in_running_status(s: &InstalledSoftware) -> bool {
+    matches!(s.status, SoftwareStatus::Running | SoftwareStatus::Starting)
+}
+
+/// 真正仍在运行的托管软件：状态命中且进程存活。
+/// 复用 `health_check::is_process_alive`（zombie 视为已死），避免把「状态残留 Running
+/// 但进程早已退出」的实例误报给用户，导致弹窗拦住打包。
+fn running_alive_software(installed: &[InstalledSoftware]) -> Vec<InstalledSoftware> {
+    installed
+        .iter()
+        .filter(|s| in_running_status(s))
+        .filter(|s| s.pid.map(health_check::is_process_alive).unwrap_or(false))
+        .cloned()
+        .collect()
+}
+
+/// 按契约逐个停服：与 `software_manager/backup.rs` 的 StopAndBackup 分支同构——
+/// 停进程 → 更新 manager 状态 → 通过 sink 发 status-changed，任一失败即整条失败。
+fn stop_running_software(
+    manager: &SoftwareManager,
+    sink: &Arc<dyn EventSink>,
+    running: &[InstalledSoftware],
+) -> Result<(), FullMachineError> {
+    for sw in running {
+        let pid = match sw.pid {
+            Some(pid) => pid,
+            // running_alive_software 已过滤无 pid 的记录；此处仅作防御，绝不静默跳过存活实例。
+            None => {
+                return Err(FullMachineError::PackFailed(format!(
+                    "stop software {} failed: missing pid",
+                    sw.name
+                )))
+            }
+        };
+        let (stopped, status) = lifecycle::stop_one(pid);
+        if !stopped {
+            return Err(FullMachineError::PackFailed(format!(
+                "stop software {} failed: {}",
+                sw.name, status
+            )));
+        }
+        manager
+            .update_runtime_fields(
+                &sw.id,
+                SoftwareStatus::Stopped,
+                None,
+                None,
+                Some(Local::now().naive_local()),
+                None,
+            )
+            .map_err(|e| {
+                FullMachineError::PackFailed(format!("update software {} status: {e}", sw.name))
+            })?;
+        lifecycle::emit_status_changed(sink, &sw.id, SoftwareStatus::Stopped, None, None);
+    }
+    Ok(())
+}
+
 /// 创建整机基线（名/备注可选；长任务，进度走事件，命令 await 完成）。
+///
+/// `include_logs=false`（默认）排除 apps 下日志/缓存/临时目录；`stop_running=true`
+/// 时先停掉仍在运行的托管软件再打包，否则有运行实例即返回 SoftwareRunning 错误串。
 #[tauri::command]
 pub async fn create_fullmachine_snapshot(
     ctx: State<'_, AppContext>,
     name: Option<String>,
     note: Option<String>,
+    include_logs: Option<bool>,
+    stop_running: Option<bool>,
 ) -> Result<FullMachineSnapshotMeta, String> {
-    err(pack::create_snapshot(ctx.sink.as_ref(), opx_version(), name, note))
+    let running = running_alive_software(&ctx.software.get_installed());
+    if !running.is_empty() && stop_running != Some(true) {
+        let names = running.iter().map(|s| s.name.clone()).collect();
+        return Err(FullMachineError::SoftwareRunning(names).to_i18n_key());
+    }
+    if stop_running == Some(true) {
+        err(stop_running_software(ctx.software.as_ref(), &ctx.sink, &running))?;
+    }
+    err(pack::create_snapshot(
+        ctx.sink.as_ref(),
+        opx_version(),
+        name,
+        note,
+        include_logs.unwrap_or(false),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opx_core::models::software::InstallSource;
+
+    fn installed(id: &str, name: &str, status: SoftwareStatus) -> InstalledSoftware {
+        InstalledSoftware {
+            id: id.into(),
+            key: "custom".into(),
+            version: "1.0".into(),
+            name: name.into(),
+            install_path: "apps/custom/1.0".into(),
+            install_time: chrono::NaiveDate::from_ymd_opt(2024, 1, 1)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap(),
+            status,
+            port: 0,
+            config: serde_json::json!({}),
+            is_custom: true,
+            auto_start_on_app_start: false,
+            startup_order: 0,
+            source: InstallSource::Builtin {
+                version: "1.0".into(),
+            },
+            pid: None,
+            last_started_at: None,
+            last_stopped_at: None,
+            last_error: None,
+            custom_start_command: None,
+            icon: String::new(),
+            category: None,
+            depends_on: vec![],
+            auto_restart: false,
+        }
+    }
+
+    #[test]
+    fn running_status_filter_only_matches_running_and_starting() {
+        for st in [SoftwareStatus::Running, SoftwareStatus::Starting] {
+            assert!(in_running_status(&installed("id", "n", st)));
+        }
+        for st in [
+            SoftwareStatus::Stopped,
+            SoftwareStatus::Stopping,
+            SoftwareStatus::Error,
+            SoftwareStatus::Unknown,
+            SoftwareStatus::Initializing,
+        ] {
+            assert!(!in_running_status(&installed("id", "n", st)));
+        }
+    }
+
+    /// 无 pid 的运行态记录不得进入运行列表——否则会误报 SoftwareRunning 或停服失败。
+    #[test]
+    fn no_pid_software_is_not_treated_as_running() {
+        let list = vec![
+            installed("a", "Nginx", SoftwareStatus::Running),
+            installed("b", "MySQL", SoftwareStatus::Stopped),
+        ];
+        assert!(running_alive_software(&list).is_empty());
+    }
 }
 
 /// 列出全部整机基线（manifest 损坏 → 空列表 + warn，非错误）。

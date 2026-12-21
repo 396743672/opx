@@ -37,6 +37,8 @@ const destinations = ref<Destination[]>([])
 
 type FmBusy = 'creating' | 'uploading' | 'restoring'
 const fmState = ref<'idle' | FmBusy>('idle')
+/** 保留应用日志：仅作用于创建整机基线（默认不保留；数据库日志始终保留）。 */
+const fmIncludeLogs = ref(false)
 const fmSnapshots = ref<FullMachineSnapshotMeta[]>([])
 const fmLoading = ref(false)
 const fmListError = ref('')
@@ -79,6 +81,14 @@ let unlistenTransferCompleted: UnlistenFn | null = null
 
 function translate(code: string | null | undefined): string {
   return translateError(code, t, i18n.global.te as (k: string) => boolean)
+}
+
+/** 后端停服前置检查的错误串：i18n:fullmachineSoftwareRunning|名字A,名字B。 */
+const FM_SOFTWARE_RUNNING_PREFIX = 'i18n:fullmachineSoftwareRunning|'
+/** 边界解析：只在错误串命中该前缀时拆出名字数组；其他错误原样交回常规错误态。 */
+function fmRunningSoftwareNames(raw: string): string[] | null {
+  if (!raw.startsWith(FM_SOFTWARE_RUNNING_PREFIX)) return null
+  return raw.slice(FM_SOFTWARE_RUNNING_PREFIX.length).split(',').map((s) => s.trim()).filter(Boolean)
 }
 
 /** 8 个 phase 全部用 fullmachine 专用 key（修订契约 §4.7，禁止复用 phaseUploading 等旧 key）。 */
@@ -286,10 +296,25 @@ async function onTransferCompleted(p: TransferCompletedEvent) {
 
 async function createFullMachine() {
   if (fmState.value !== 'idle') return
+  const includeLogs = fmIncludeLogs.value
   fmBegin('creating', '', '')
   fmLastAction.value = 'create'
   try {
-    const meta = await createFullMachineSnapshot()
+    let meta: FullMachineSnapshotMeta
+    try {
+      meta = await createFullMachineSnapshot(undefined, undefined, includeLogs)
+    } catch (e) {
+      const detected = fmRunningSoftwareNames(String(e))
+      if (!detected) throw e
+      // 先征得同意再停服：取消直接收尾，不进错误态、不弹 toast
+      const names = detected.join(i18n.global.locale.value === 'zh-CN' ? '、' : ', ')
+      const confirmed = await confirmAsync(
+        t('fullmachineSoftwareRunningConfirm', { names }),
+        { danger: true, okText: t('fullmachineStopAndCreate') },
+      )
+      if (!confirmed) return
+      meta = await createFullMachineSnapshot(undefined, undefined, includeLogs, true)
+    }
     fmNotice.value = `${t('backupTransferStatusSucceeded')} · ${meta.id}`
     fmUploadSnapshotId.value = meta.id
     await loadFullMachineSnapshots()
@@ -478,6 +503,11 @@ onUnmounted(() => {
             {{ $t('fullmachineCreate') }}
           </button>
           <span class="section-desc">{{ $t('fullmachineCreateHint') }}</span>
+          <label class="fm-create-option">
+            <input v-model="fmIncludeLogs" type="checkbox" :disabled="fmState !== 'idle'" aria-describedby="fm-include-logs-hint" />
+            <span>{{ $t('fullmachineIncludeLogs') }}</span>
+            <span id="fm-include-logs-hint" class="section-desc">{{ $t('fullmachineIncludeLogsHint') }}</span>
+          </label>
         </div>
 
         <!-- 创建/上传进度：紧跟创建按钮就地展示，不落到还原区下方 -->
@@ -754,6 +784,13 @@ onUnmounted(() => {
 .fm-group { display: flex; flex-direction: column; gap: 12px; padding-top: 12px; border-top: 1px solid var(--color-border); }
 .fm-group-title { font-size: 13px; font-weight: 500; color: var(--color-foreground); }
 .fm-control { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+/* 创建选项：原生 checkbox + 可见 label；焦点整行可见，小字复用 section-desc 的色阶 */
+.fm-create-option { display: flex; align-items: center; gap: 8px; min-height: 32px; font-size: 12px; color: var(--color-foreground); cursor: pointer; }
+.fm-create-option input[type='checkbox'] { flex: 0 0 16px; width: 16px; height: 16px; margin: 0; accent-color: var(--color-primary); }
+.fm-create-option .section-desc { margin-top: 0; }
+.fm-create-option:focus-within { outline: 2px solid var(--color-primary); outline-offset: 2px; }
+.fm-create-option:has(input:focus-visible) { outline: 2px solid var(--color-primary); outline-offset: 2px; }
+.fm-create-option input:disabled { cursor: not-allowed; }
 .fm-snap-main { display: flex; align-items: flex-start; gap: 10px 16px; flex: 1 1 280px; min-width: 0; cursor: pointer; }
 .fm-snap-delete { flex: none; margin-top: 2px; }
 .btn-sm { height: 28px; padding: 0 8px; font-size: 12px; }

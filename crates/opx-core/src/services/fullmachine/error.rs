@@ -42,11 +42,21 @@ pub enum FullMachineError {
     InvalidPolicy(String),
     /// 该基线有上传任务在途（Queued/Running），暂不能删除
     InUse(String),
+    /// 创建整机基线前检测到托管软件仍在运行（只带软件名，不含任何敏感值）。
+    /// 前端按 `i18n:fullmachineSoftwareRunning|名字A,名字B` 的 `|` 拆出名字数组。
+    SoftwareRunning(Vec<String>),
 }
 
 impl FullMachineError {
+    /// 公共接口唯一的错误串表示（运行时防御：多种失败形态在此归一化，调用方不猜）。
     pub fn to_i18n_key(&self) -> String {
-        format!("i18n:{}", self.i18n_name())
+        match self {
+            // 契约：单个 `|` + 逗号分隔名字（无空格、无后缀），前端 startsWith 精确匹配
+            FullMachineError::SoftwareRunning(names) => {
+                format!("i18n:{}|{}", self.i18n_name(), names.join(","))
+            }
+            _ => format!("i18n:{}", self.i18n_name()),
+        }
     }
 
     /// i18n key 名字部分（不带 `i18n:` 前缀），与 §4.7 + 错误码 key 双份词条对齐。
@@ -68,6 +78,7 @@ impl FullMachineError {
             FullMachineError::Io(_) => "fullmachineIo",
             FullMachineError::InvalidPolicy(_) => "fullmachineInvalidPolicy",
             FullMachineError::InUse(_) => "fullmachineInUse",
+            FullMachineError::SoftwareRunning(_) => "fullmachineSoftwareRunning",
         }
     }
 
@@ -104,6 +115,9 @@ impl FullMachineError {
             FullMachineError::Io(s) => format!("io: {s}"),
             FullMachineError::InvalidPolicy(s) => format!("invalid policy: {s}"),
             FullMachineError::InUse(s) => format!("baseline in use: {s}"),
+            FullMachineError::SoftwareRunning(names) => {
+                format!("running software: {}", names.join(","))
+            }
         }
     }
 }
@@ -238,8 +252,9 @@ mod tests {
             (FullMachineError::Io("x".into()), false),
             (FullMachineError::InvalidPolicy("x".into()), false),
             (FullMachineError::InUse("s".into()), false),
+            (FullMachineError::SoftwareRunning(vec!["Nginx".into()]), false),
         ];
-        assert_eq!(cases.len(), 16);
+        assert_eq!(cases.len(), 17);
         for (e, expected) in cases {
             assert_eq!(e.is_retryable(), expected, "case: {}", e.i18n_name());
         }
@@ -274,10 +289,34 @@ mod tests {
             FullMachineError::Io("".into()).i18n_name(),
             FullMachineError::InvalidPolicy("".into()).i18n_name(),
             FullMachineError::InUse("".into()).i18n_name(),
+            FullMachineError::SoftwareRunning(vec![]).i18n_name(),
         ];
         for n in names {
             assert!(n.starts_with("fullmachine"), "bad key: {n}");
         }
+    }
+
+    /// 契约回归：错误串严格 `i18n:fullmachineSoftwareRunning|名字A,名字B`
+    /// （单竖线 + 逗号分隔 + 无空格），前端按 `|` 拆名字，格式漂移即弹窗失效。
+    #[test]
+    fn software_running_i18n_key_is_exact_contract() {
+        let one = FullMachineError::SoftwareRunning(vec!["Nginx".into()]);
+        assert_eq!(one.i18n_name(), "fullmachineSoftwareRunning");
+        assert_eq!(one.to_i18n_key(), "i18n:fullmachineSoftwareRunning|Nginx");
+
+        let many = FullMachineError::SoftwareRunning(vec![
+            "Nginx".into(),
+            "MySQL".into(),
+            "Nacos".into(),
+        ]);
+        assert_eq!(
+            many.to_i18n_key(),
+            "i18n:fullmachineSoftwareRunning|Nginx,MySQL,Nacos"
+        );
+        // detail 只含名字，不得携带 pid/路径/凭据等敏感值
+        let detail = many.detail();
+        assert_eq!(detail, "running software: Nginx,MySQL,Nacos");
+        assert!(!detail.contains("secret") && !detail.contains("pid"));
     }
 
     #[test]
