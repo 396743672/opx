@@ -2,7 +2,7 @@
 
 pub mod migrate;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
 use anyhow::Result;
@@ -26,11 +26,29 @@ impl DnsAccountManager {
     }
 
     fn load() -> Result<Vec<DnsAccount>> {
-        let p = Self::store_path();
-        if !p.exists() {
+        Self::load_from(&Self::store_path())
+    }
+
+    fn load_from(path: &Path) -> Result<Vec<DnsAccount>> {
+        if !path.exists() {
             return Ok(Vec::new());
         }
-        Ok(serde_json::from_str(&std::fs::read_to_string(&p)?)?)
+        Ok(serde_json::from_str(&std::fs::read_to_string(path)?)?)
+    }
+
+    /// 整机还原后从磁盘重建 DNS 账号内存快照。
+    ///
+    /// 失败语义：读取/解析失败时保留旧内存并返回 Err（不 panic、不清空）。
+    /// 文件不存在按空清单成功处理（与 `new()` 一致）。
+    pub fn reload(&self) -> Result<()> {
+        self.reload_from(&Self::store_path())
+    }
+
+    /// `reload` 的可注入路径版本：单测用临时目录，避免并行测试争抢全局 `OPX_APP_ROOT`。
+    fn reload_from(&self, path: &Path) -> Result<()> {
+        let accounts = Self::load_from(path)?; // Err → 旧内存原样保留
+        *self.accounts.write().unwrap_or_else(|e| e.into_inner()) = accounts;
+        Ok(())
     }
 
     fn save(list: &[DnsAccount]) -> Result<()> {
@@ -142,6 +160,38 @@ mod tests {
         let p = DnsAccountManager::store_path();
         assert_eq!(p.file_name().unwrap(), "dns-accounts.json");
         assert_eq!(p.parent().unwrap(), paths::config_dir());
+    }
+
+    /// 回归（整机还原）：dns-accounts.json 被还原包替换后，reload 必须换成磁盘快照；
+    /// 坏文件保留旧内存（账号里存着 API token，清空会直接影响 ACME 签发）。
+    #[test]
+    fn reload_swaps_accounts_and_keeps_old_on_corrupt_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("dns-accounts.json");
+        let base = DnsAccount {
+            id: "old".into(),
+            name: "old".into(),
+            provider: "cloudflare".into(),
+            token: "t".into(),
+            access_key_id: String::new(),
+            access_key_secret: String::new(),
+            zones: vec![],
+            tested_at: None,
+        };
+        let mgr = DnsAccountManager { accounts: RwLock::new(vec![base.clone()]) };
+        let fresh = DnsAccount {
+            id: "new".into(),
+            name: "restored".into(),
+            ..base
+        };
+        std::fs::write(&path, serde_json::to_string(&vec![fresh]).unwrap()).unwrap();
+
+        mgr.reload_from(&path).unwrap();
+        assert_eq!(mgr.list()[0].id, "new");
+
+        std::fs::write(&path, b"bad").unwrap();
+        assert!(mgr.reload_from(&path).is_err());
+        assert_eq!(mgr.list()[0].id, "new", "reload 失败必须保留旧内存");
     }
 
     /// 账号列表的序列化形状：Vec<DnsAccount> 的 JSON 必须是数组（不是对象）

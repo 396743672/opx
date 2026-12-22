@@ -179,6 +179,56 @@ mod tests {
         ];
         assert!(running_alive_software(&list).is_empty());
     }
+
+    fn restore_result() -> FullMachineRestoreResult {
+        FullMachineRestoreResult {
+            snapshot_id: "20260101_000000".into(),
+            opx_version: "0.5.12".into(),
+            restored_roots: vec!["config".into(), "apps".into()],
+            needs_refill: vec![],
+            web_token_regenerated: false,
+            applied_incrementals: vec![],
+            error_code: None,
+        }
+    }
+
+    /// 回归（整机还原）：6 个 manager 全部 reload 失败时，命令仍返回成功结果，
+    /// 且 token 重生标记正常置位——还原已落盘，缓存同步失败不能把成功读成失败。
+    #[test]
+    fn reload_failures_do_not_fail_restore_result() {
+        let outcomes: [(&'static str, anyhow::Result<()>); 6] = [
+            ("software", Err(anyhow::anyhow!("bad installed.json"))),
+            ("website", Err(anyhow::anyhow!("bad websites.json"))),
+            ("springboot", Err(anyhow::anyhow!("bad apps.json"))),
+            ("node", Err(anyhow::anyhow!("bad node-apps.json"))),
+            ("dns", Err(anyhow::anyhow!("bad dns-accounts.json"))),
+            ("stack", Err(anyhow::anyhow!("bad stacks.json"))),
+        ];
+        let all_reload_fail = || report_reload_results(outcomes);
+
+        let restored = finalize_restore(
+            restore_result(),
+            || Ok("token".to_string()),
+            all_reload_fail,
+        )
+        .expect("reload 全失败不应改变还原成功结果");
+
+        assert!(restored.web_token_regenerated);
+        assert_eq!(restored.snapshot_id, "20260101_000000");
+        assert_eq!(restored.restored_roots, vec!["config", "apps"]);
+    }
+
+    /// 反例：token 重生仍是硬错误，不能被新的 reload 兜底逻辑一起吞掉。
+    #[test]
+    fn token_regen_failure_still_fails_restore() {
+        let key = finalize_restore(
+            restore_result(),
+            || Err(std::io::Error::new(std::io::ErrorKind::Other, "disk full")),
+            || unreachable!("token 失败后不应执行 reload"),
+        )
+        .expect_err("token 重生失败必须返回命令级错误");
+        assert!(key.starts_with("i18n:"), "实际错误串: {key}");
+    }
 }
 
 /// 列出全部整机基线（manifest 损坏 → 空列表 + warn，非错误）。
@@ -213,9 +263,59 @@ pub async fn delete_fullmachine_snapshot(
     err(upload::delete_snapshot(&svc, &snapshot_id).await)
 }
 
+/// 整机还原落地后的收尾顺序：token 重生失败仍是硬错误（web 会拿旧 token 拒绝服务），
+/// manager 重载失败只记 warn——core 已成功落盘，重载只是把磁盘快照同步进内存。
+/// 两步走闭包注入，单测可在不碰磁盘/网络的前提下验证「reload 全失败也不改还原结果」。
+fn finalize_restore(
+    mut result: FullMachineRestoreResult,
+    regen_token: impl FnOnce() -> std::io::Result<String>,
+    reload_all: impl FnOnce(),
+) -> Result<FullMachineRestoreResult, String> {
+    match regen_token() {
+        Ok(_) => result.web_token_regenerated = true,
+        Err(e) => {
+            tracing::error!(error = %e, "整机还原后 web token 重生失败");
+            return Err(FullMachineError::Io(format!("web token regen: {e}")).to_i18n_key());
+        }
+    }
+    reload_all();
+    Ok(result)
+}
+
+/// 整机还原后统一重建各 manager 的内存快照。
+///
+/// 失败语义：每个 reload 独立执行，单个失败只记 warn 并保留该 manager 的旧内存，
+/// 不中断其余 reload，也不改变还原命令的成功结果（磁盘已落盘成功）。
+/// 边界：`opx-core` 不依赖 `AppContext`，统一编排只能留在命令层。
+/// firewall 无内存快照，不在覆盖范围（AppContext 也没有该字段）。
+fn reload_all_managers(ctx: &AppContext) {
+    report_reload_results([
+        ("software", ctx.software.reload()),
+        ("website", ctx.website.reload()),
+        ("springboot", ctx.springboot.reload()),
+        ("node", ctx.node.reload()),
+        ("dns", ctx.dns.reload()),
+        ("stack", ctx.stack.reload()),
+    ]);
+}
+
+/// 派发器兜住单个 reload 的失败：一个坏订阅者不许破坏整体流程。
+fn report_reload_results(results: impl IntoIterator<Item = (&'static str, anyhow::Result<()>)>) {
+    for (name, outcome) in results {
+        if let Err(e) = outcome {
+            tracing::warn!(
+                manager = name,
+                error = %e,
+                "整机还原后重载内存缓存失败，已保留该 manager 的旧内存"
+            );
+        }
+    }
+}
+
 /// 下载并还原整机（长任务，后台执行，进度走事件，命令 await 完成）。
 #[tauri::command]
 pub async fn download_and_restore_fullmachine(
+    ctx: State<'_, AppContext>,
     dest_id: String,
     remote_key: String,
     allow_runtime_config: Option<bool>,
@@ -227,7 +327,7 @@ pub async fn download_and_restore_fullmachine(
     }
     // 省略视为 false：默认不覆盖运行时配置，只有弹窗确认后才放行。
     let allow_runtime_config = allow_runtime_config.unwrap_or(false);
-    let mut result = err(restore::download_and_restore(
+    let result = err(restore::download_and_restore(
         &svc,
         &dest_id,
         &remote_key,
@@ -236,15 +336,9 @@ pub async fn download_and_restore_fullmachine(
     )
     .await)?;
 
-    // core 落地成功 → 触发 web token 重生（写文件走 write_file_restricted，单一事实源）
-    match opx_http::token::load_or_generate() {
-        Ok(_) => result.web_token_regenerated = true,
-        Err(e) => {
-            tracing::error!(error = %e, "整机还原后 web token 重生失败");
-            return Err(FullMachineError::Io(format!("web token regen: {e}")).to_i18n_key());
-        }
-    }
-    Ok(result)
+    // core 落地成功 → token 重生（写文件走 write_file_restricted，单一事实源）
+    // → 重建各 manager 内存快照（否则前端刷新事件拉到的还是 new() 时的旧空列表）。
+    finalize_restore(result, opx_http::token::load_or_generate, || reload_all_managers(&ctx))
 }
 
 /// 读取整机定时配置（缺省 = enabled:false）。

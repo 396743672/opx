@@ -3,6 +3,7 @@ pub mod jvm_opts;
 pub mod lifecycle;
 pub mod monitor;
 
+use std::path::Path;
 use std::sync::RwLock;
 
 use anyhow::Result;
@@ -18,16 +19,21 @@ pub struct SpringBootManager {
 
 impl SpringBootManager {
     pub fn new() -> Self {
-        let store = Self::load_store().unwrap_or_default();
-        // 启动时对账：将 Running/Starting/Stopping 重置为 Stopped
-        let mut store = store;
+        let mut store = Self::load_store().unwrap_or_default();
+        Self::reconcile_stale_on_load(&mut store);
+        Self { store: RwLock::new(store) }
+    }
+
+    /// 从磁盘加载时的状态对账：Running/Starting/Stopping 是瞬态，跨启动/跨还原
+    /// 不可能仍存活，统一重置为 Stopped。`new()` 与 `reload()` 共用同一套规则，
+    /// 避免还原后的应用列表出现「Running 但进程不在」的虚高状态。
+    fn reconcile_stale_on_load(store: &mut SpringBootStore) {
         for app in &mut store.applications {
             if matches!(app.status, AppStatus::Running | AppStatus::Starting | AppStatus::Stopping) {
                 app.status = AppStatus::Stopped;
                 app.pid = None;
             }
         }
-        Self { store: RwLock::new(store) }
     }
 
     /// 导出用：返回原始存储数据（不做路径解析，保持相对路径）
@@ -339,10 +345,29 @@ impl SpringBootManager {
         paths::data_dir().join("springboot").join("apps.json")
     }
 
+    /// 整机还原后从磁盘重建应用内存快照。
+    ///
+    /// 失败语义：读取/解析失败时保留旧内存并返回 Err（不 panic、不清空）。
+    /// 文件不存在按空 store 成功处理（与 `new()` 一致）。
+    pub fn reload(&self) -> Result<()> {
+        self.reload_from_path(&Self::store_path())
+    }
+
+    /// `reload` 的可注入路径版本：单测用临时目录，避免并行测试争抢全局 `OPX_APP_ROOT`。
+    fn reload_from_path(&self, path: &Path) -> Result<()> {
+        let mut store = Self::load_store_from(path)?; // Err → 旧内存原样保留
+        Self::reconcile_stale_on_load(&mut store);
+        *self.store.write().unwrap_or_else(|e| e.into_inner()) = store;
+        Ok(())
+    }
+
     fn load_store() -> Result<SpringBootStore> {
-        let path = Self::store_path();
+        Self::load_store_from(&Self::store_path())
+    }
+
+    fn load_store_from(path: &Path) -> Result<SpringBootStore> {
         if !path.exists() { return Ok(SpringBootStore::default()); }
-        let content = std::fs::read_to_string(&path)?;
+        let content = std::fs::read_to_string(path)?;
         Ok(serde_json::from_str(&content)?)
     }
 
@@ -534,6 +559,67 @@ pub fn read_port_from_jar(jar_path: &str) -> Option<u16> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod reload_tests {
+    use super::*;
+
+    fn app(id: &str, status: &str) -> SpringBootApp {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": id, "jar_path": "springboot/test/app.jar",
+            "version": "1.0", "spring_boot_version": "3.2.0", "jdk_installed_id": "jdk",
+            "jvm_opts": [], "program_args": [], "profile": "", "env_vars": [],
+            "status": status, "pid": 9999999, "port": 8080,
+            "log_path": "springboot/test/logs/console.log", "start_time": null,
+            "last_error": null, "dependencies": [], "auto_start": false, "startup_order": 0,
+            "auto_restart": false, "group": null, "jdk_type": "jdk", "stop_timeout_secs": 30,
+            "local_ip": "", "actuator_url": "", "actuator_username": "",
+            "actuator_password_set": false
+        })).expect("测试应用应可解析")
+    }
+
+    fn manager(apps: Vec<SpringBootApp>) -> SpringBootManager {
+        SpringBootManager {
+            store: RwLock::new(SpringBootStore {
+                applications: apps,
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// 回归（整机还原）：apps.json 被还原包替换后，reload 必须换成磁盘快照；
+    /// 沿用 new() 的对账规则，把还原出来的 Running 瞬态重置为 Stopped。
+    #[test]
+    fn reload_swaps_apps_and_reconciles_transient_status() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("apps.json");
+        let restored = SpringBootStore {
+            applications: vec![app("fresh", "Running")],
+            ..Default::default()
+        };
+        std::fs::write(&path, serde_json::to_string(&restored).unwrap()).unwrap();
+
+        let mgr = manager(vec![app("old", "Stopped")]);
+        mgr.reload_from_path(&path).unwrap();
+        let got = mgr.export_apps();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].id, "fresh");
+        assert_eq!(got[0].status, AppStatus::Stopped, "还原出的 Running 应重置");
+        assert_eq!(got[0].pid, None);
+    }
+
+    #[test]
+    fn reload_failure_preserves_old_apps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("apps.json");
+        std::fs::write(&path, b"broken json").unwrap();
+        let mgr = manager(vec![app("old", "Stopped")]);
+        assert!(mgr.reload_from_path(&path).is_err());
+        let got = mgr.export_apps();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].id, "old");
+    }
 }
 
 fn extract_port_from_config(content: &str) -> Option<u16> {

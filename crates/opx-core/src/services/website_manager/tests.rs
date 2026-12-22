@@ -26,6 +26,27 @@ fn package(base: &Path, site: &str, contents: &str) -> String {
     super::stage_site_bundle(base, site, &writer.finish().unwrap().into_inner()).unwrap()
 }
 
+/// 回归（整机还原）：websites.json 被还原包替换后，reload 必须换成磁盘快照；
+/// 坏文件则保留旧内存，绝不能把站点列表抹空。
+#[test]
+fn reload_swaps_sites_and_keeps_old_on_corrupt_store() {
+    let temp = tempfile::tempdir().unwrap();
+    let (wm, _) = setup(temp.path());
+    let store = temp.path().join("websites.json");
+
+    fs::write(&store, serde_json::to_string(&WebsiteList {
+        websites: vec![site("s2", "restored")],
+    }).unwrap()).unwrap();
+    wm.reload().unwrap();
+    let got = wm.list();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].id, "s2");
+
+    fs::write(&store, b"not json").unwrap();
+    assert!(wm.reload().is_err());
+    assert_eq!(wm.list()[0].id, "s2", "reload 失败必须保留旧内存");
+}
+
 #[test]
 fn similar_names_and_routes_have_independent_uploads() {
     let temp = tempfile::tempdir().unwrap();

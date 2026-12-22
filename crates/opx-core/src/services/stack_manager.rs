@@ -16,7 +16,7 @@
 //! - 就绪判定：`health_check::is_process_alive` + `is_port_free`
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -99,23 +99,40 @@ impl StackManager {
         paths::data_dir().join("stacks.json")
     }
 
-    fn read_stacks(path: &PathBuf) -> Vec<Stack> {
-        if !path.exists() {
-            return Vec::new();
-        }
-        match std::fs::read_to_string(path) {
-            Ok(c) => match serde_json::from_str::<Vec<Stack>>(&c) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("[stack] 解析 stacks.json 失败（已回退为空）: {}", e);
-                    Vec::new()
-                }
-            },
+    fn read_stacks(path: &Path) -> Vec<Stack> {
+        // new() 的启动兜底语义：坏文件回退空列表，不阻断启动。
+        // reload() 必须区分「读失败」与「文件不存在」，见 read_stacks_checked。
+        match Self::read_stacks_checked(path) {
+            Ok(v) => v,
             Err(e) => {
-                eprintln!("[stack] 读取 stacks.json 失败（已回退为空）: {}", e);
+                eprintln!("[stack] {e}（已回退为空）");
                 Vec::new()
             }
         }
+    }
+
+    /// 严格版读取：坏文件返回 Err，供 `reload` 保留旧内存。
+    /// 文件不存在视为空清单（与 `new()` / `new_with_path()` 一致），不算失败。
+    fn read_stacks_checked(path: &Path) -> anyhow::Result<Vec<Stack>> {
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let content = std::fs::read_to_string(path)
+            .map_err(|e| anyhow::anyhow!("读取 {} 失败: {e}", path.display()))?;
+        serde_json::from_str::<Vec<Stack>>(&content)
+            .map_err(|e| anyhow::anyhow!("解析 {} 失败: {e}", path.display()))
+    }
+
+    /// 整机还原后从磁盘重建栈内存快照。
+    ///
+    /// 失败语义：读取/解析失败时保留旧内存并返回 Err（不 panic、不清空）。
+    /// `data_path` 构造后不变，先取路径再重新加锁不会带来竞态。
+    pub fn reload(&self) -> anyhow::Result<()> {
+        let path = self.inner.lock().unwrap_or_else(|e| e.into_inner()).data_path.clone();
+        let stacks = Self::read_stacks_checked(&path)?; // Err → 旧内存原样保留
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.stacks = stacks;
+        Ok(())
     }
 
     // ------------------------- CRUD -------------------------
@@ -1136,6 +1153,36 @@ mod tests {
             auto_start: false,
             last_run_report: None,
         }
+    }
+
+    /// 回归（整机还原）：stacks.json 被还原包替换后，reload 必须换成磁盘快照；
+    /// 坏文件保留旧内存（栈里存着启动编排，清空会导致「一键启动」无内容）。
+    #[test]
+    fn reload_swaps_stacks_and_keeps_old_on_corrupt_file() {
+        let path = std::env::temp_dir().join(format!("opx_test_reload_stacks_{}.json", Uuid::new_v4()));
+        let mgr = StackManager::new_with_path(
+            Arc::new(SoftwareManager::new()),
+            Arc::new(SpringBootManager::new()),
+            path.clone(),
+        );
+        let old = make_stack(vec![item("old", 0, &[])]);
+        {
+            let mut inner = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.stacks = vec![old];
+        }
+
+        let mut fresh = make_stack(vec![item("fresh", 0, &[])]);
+        fresh.id = "fresh".into();
+        std::fs::write(&path, serde_json::to_string(&vec![fresh]).unwrap()).unwrap();
+        mgr.reload().unwrap();
+        let got = mgr.list();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].id, "fresh");
+
+        std::fs::write(&path, b"broken").unwrap();
+        assert!(mgr.reload().is_err());
+        assert_eq!(mgr.list()[0].id, "fresh", "reload 失败必须保留旧内存");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

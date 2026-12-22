@@ -32,6 +32,7 @@ mod version_change;
 pub use version_change::VersionChange;
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Mutex, RwLock};
 
 use anyhow::Result;
@@ -221,24 +222,46 @@ impl SoftwareManager {
     }
 
     fn load_installed_list() -> Result<InstalledSoftwareList> {
-        let path = paths::config_dir().join("installed.json");
+        Self::load_installed_list_from(&paths::config_dir().join("installed.json"))
+    }
+
+    fn load_installed_list_from(path: &Path) -> Result<InstalledSoftwareList> {
         if !path.exists() {
             return Ok(InstalledSoftwareList::default());
         }
-        let content = std::fs::read_to_string(&path)?;
+        let content = std::fs::read_to_string(path)?;
         let mut list: InstalledSoftwareList = serde_json::from_str(&content)?;
         if reconcile_stale_statuses(&mut list) {
-            let _ = Self::save_installed_list(&list);
+            let _ = Self::save_installed_list_to(path, &list);
         }
         Ok(list)
     }
 
     fn save_installed_list(list: &InstalledSoftwareList) -> Result<()> {
-        let path = paths::config_dir().join("installed.json");
+        Self::save_installed_list_to(&paths::config_dir().join("installed.json"), list)
+    }
+
+    fn save_installed_list_to(path: &Path, list: &InstalledSoftwareList) -> Result<()> {
         let content = serde_json::to_string_pretty(list)?;
         // 写后即收紧权限；installed.json 会被反复重写（每次启停/安装卸载），
         // write_file_restricted 内部先清只读位，避免 P2-6 只读位阻断覆盖写。
-        crate::utils::paths::write_file_restricted(&path, content)?;
+        crate::utils::paths::write_file_restricted(path, content)?;
+        Ok(())
+    }
+
+    /// 整机还原后从磁盘重建「已安装软件」内存快照。
+    ///
+    /// 失败语义：读取/解析失败时**保留旧内存**并返回 Err（不 panic、绝不清空为默认空列表）。
+    /// 与 `new()` 刻意不同——启动时坏文件用空列表兜底，还原后若照旧兜底会把刚落盘的
+    /// 已安装软件在界面上抹成「暂无已安装软件」。文件不存在按空清单成功处理。
+    pub fn reload(&self) -> Result<()> {
+        self.reload_from_path(&paths::config_dir().join("installed.json"))
+    }
+
+    /// `reload` 的可注入路径版本：单测用临时目录，避免并行测试争抢全局 `OPX_APP_ROOT`。
+    fn reload_from_path(&self, path: &Path) -> Result<()> {
+        let list = Self::load_installed_list_from(path)?; // Err → 旧内存原样保留
+        *self.installed.write().unwrap_or_else(|e| e.into_inner()) = list;
         Ok(())
     }
 
@@ -505,6 +528,47 @@ mod tests {
             catalog: RwLock::new(Catalog { updated_at: None, entries: vec![] }),
             install_tasks: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// 回归（整机还原）：磁盘 installed.json 被还原包替换后，reload 必须让
+    /// get_installed 看到磁盘里的新清单，而不是停留在 new() 读到的旧快照。
+    #[test]
+    fn reload_replaces_installed_cache_from_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("installed.json");
+        let mut fresh = entry("Stopped", None);
+        fresh.id = "t2".into();
+        fresh.key = "redis".into();
+        fresh.version = "2.0".into();
+        std::fs::write(&path, serde_json::to_string_pretty(&list(vec![fresh])).unwrap()).unwrap();
+
+        // 旧内存：mysql / t1（模拟还原前 new() 读到的空/旧状态）
+        let manager = test_manager(vec![entry("Stopped", None)]);
+        assert_eq!(manager.get_installed()[0].id, "t1");
+        manager.reload_from_path(&path).unwrap();
+        let got = manager.get_installed();
+        assert_eq!(got.len(), 1, "应完全替换为磁盘清单，不与旧内存合并");
+        assert_eq!(got[0].id, "t2");
+        assert_eq!(got[0].key, "redis");
+    }
+
+    /// reload 失败必须保留旧内存：坏 JSON 或不可读路径都不许把列表抹成空。
+    #[test]
+    fn reload_failure_preserves_old_installed_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = test_manager(vec![entry("Stopped", None)]);
+
+        let bad_json = tmp.path().join("bad.json");
+        std::fs::write(&bad_json, b"{ not json").unwrap();
+        assert!(manager.reload_from_path(&bad_json).is_err());
+        assert_eq!(manager.get_installed().len(), 1);
+        assert_eq!(manager.get_installed()[0].id, "t1");
+
+        // 路径是目录 → read_to_string 失败，同样保留旧内存
+        let unreadable = tmp.path().join("as_dir");
+        std::fs::create_dir(&unreadable).unwrap();
+        assert!(manager.reload_from_path(&unreadable).is_err());
+        assert_eq!(manager.get_installed()[0].key, "mysql");
     }
 
     #[test]

@@ -40,6 +40,29 @@ mod tests {
         }) }
     }
 
+    /// 回归（整机还原）：node-apps.json 被还原包替换后，reload 必须换成磁盘快照；
+    /// 坏文件保留旧内存，绝不能把应用列表抹空。
+    #[test]
+    fn reload_swaps_apps_and_keeps_old_on_corrupt_file() {
+        let root = tempfile::tempdir().unwrap();
+        let m = manager(root.path(), false); // 旧内存：id = "before"
+        let path = root.path().join("node-apps.json");
+        let fresh = from_value::<NodeApp>(json!({
+            "id": "fresh", "name": "restored", "entry_path": "node-apps/restored/restored.js",
+            "status": "stopped", "auto_restart": true, "pid": null
+        })).unwrap();
+        fs::write(&path, serde_json::to_string(&vec![fresh]).unwrap()).unwrap();
+
+        m.reload().unwrap();
+        let got = m.list();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].id, "fresh");
+
+        fs::write(&path, b"not json").unwrap();
+        assert!(m.reload().is_err());
+        assert_eq!(m.list()[0].id, "fresh", "reload 失败必须保留旧内存");
+    }
+
     #[test]
     fn list_preserves_watchdog_state_without_writing() {
         let root = tempfile::tempdir().unwrap();
@@ -188,13 +211,33 @@ impl NodeAppManager {
     }
 
     fn read_apps(data_path: &Path) -> Vec<NodeApp> {
+        // new() 的启动兜底语义：坏文件/不可读一律当空列表，不阻断启动。
+        // reload() 不能用这个兜底——还原后坏文件必须保留旧内存，见 read_apps_checked。
+        Self::read_apps_checked(data_path).unwrap_or_default()
+    }
+
+    /// 严格版读取：坏文件返回 Err，供 `reload` 区分「读失败」与「文件不存在」。
+    /// 文件不存在视为空清单（与 `new()` 一致），不算失败。
+    fn read_apps_checked(data_path: &Path) -> anyhow::Result<Vec<NodeApp>> {
         if !data_path.exists() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        match fs::read_to_string(data_path) {
-            Ok(c) => serde_json::from_str(&c).unwrap_or_default(),
-            Err(_) => Vec::new(),
-        }
+        let content = fs::read_to_string(data_path)
+            .map_err(|e| anyhow::anyhow!("读取 {} 失败: {e}", data_path.display()))?;
+        serde_json::from_str(&content)
+            .map_err(|e| anyhow::anyhow!("解析 {} 失败: {e}", data_path.display()))
+    }
+
+    /// 整机还原后从磁盘重建 Node 应用内存快照。
+    ///
+    /// 失败语义：读取/解析失败时保留旧内存并返回 Err（不 panic、不清空）。
+    /// `data_path` 构造后不变，先取路径再重新加锁不会带来竞态。
+    pub fn reload(&self) -> anyhow::Result<()> {
+        let path = self.inner.lock().unwrap_or_else(|e| e.into_inner()).data_path.clone();
+        let apps = Self::read_apps_checked(&path)?; // Err → 旧内存原样保留
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.apps = apps;
+        Ok(())
     }
 
     fn save(&self) -> Result<(), String> {

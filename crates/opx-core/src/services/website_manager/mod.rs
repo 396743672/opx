@@ -37,6 +37,21 @@ impl WebsiteManager {
         Self { websites: RwLock::new(websites), store }
     }
 
+    /// 整机还原后从磁盘重建站点内存快照。
+    ///
+    /// 失败语义：读取/解析失败时保留旧内存并返回 Err（不 panic、不清空）。
+    /// 文件不存在按空清单成功处理（与 `new()` / `with_store()` 的加载语义一致）。
+    pub fn reload(&self) -> Result<()> {
+        if !self.store.exists() {
+            *self.websites.write().unwrap_or_else(|e| e.into_inner()) = WebsiteList::default();
+            return Ok(());
+        }
+        let data = std::fs::read(&self.store)?;
+        let websites: WebsiteList = serde_json::from_slice(&data)?;
+        *self.websites.write().unwrap_or_else(|e| e.into_inner()) = websites;
+        Ok(())
+    }
+
     pub fn list(&self) -> Vec<Site> {
         self.websites.read().unwrap().websites.clone()
     }
