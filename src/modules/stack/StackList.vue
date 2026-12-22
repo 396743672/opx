@@ -122,6 +122,7 @@
 
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { onDataRefresh } from '@/composables/useDataRefresh'
 import { useI18n } from 'vue-i18n'
 import { Icon } from '@iconify/vue'
 import { open, save } from '@tauri-apps/plugin-dialog'
@@ -332,6 +333,12 @@ async function onDelete(stack: Stack) {
   await store.deleteStack(stack.id)
   if (selectedId.value === stack.id) selectedId.value = null
 }
+
+// 整机还原后 data 目录被整体替换：重读服务组与可选成员
+onDataRefresh(() => {
+  void store.loadStacks()
+  void store.loadCandidates()
+})
 
 onMounted(async () => {
   await store.loadStacks()

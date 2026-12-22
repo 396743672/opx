@@ -762,3 +762,106 @@ test('browser open button is disabled while web management is off', () => {
     assert.ok(read(path).includes('webOpenBrowserDisabledHint:'), `${path} 缺少禁用提示词条`)
   }
 })
+
+// ---------------- 整机还原完成后的跨模块刷新（A 方案：全局派发 + 页面自订阅） ----------------
+
+test('fullmachine completion dispatches one refresh only for Restore + Succeeded', () => {
+  const app = code(read('../src/App.vue'))
+  assert.ok(app.includes("listen<FullMachineCompleted>('fullmachine-completed'"), 'App 必须订阅完成事件')
+  assert.ok(app.includes("import type { FullMachineCompleted }"), 'payload 必须复用契约类型')
+  const handler = app.slice(
+    app.indexOf("listen<FullMachineCompleted>('fullmachine-completed'"),
+    app.indexOf('window.clearTimeout(bootTimeout)'),
+  )
+  assert.ok(handler.includes("p.operation !== 'Restore'"), 'Create 不得触发刷新')
+  assert.ok(handler.includes("p.status !== 'Succeeded'"), 'Failed 不得触发刷新')
+  const op = handler.indexOf("p.operation !== 'Restore'")
+  const status = handler.indexOf("p.status !== 'Succeeded'")
+  const dispatch = handler.indexOf('dispatchDataRefresh()')
+  assert.ok(op >= 0 && status >= 0 && op < status && status < dispatch, '两个独立事实都判断完才派发')
+  assert.equal((handler.match(/dispatchDataRefresh\(\)/g) ?? []).length, 1, '一个完成事件只派发一次')
+  assert.ok(app.includes('unlistenFullmachineCompleted?.()'), 'App 卸载必须退订')
+
+  // 不能靠 remount 绕过：设置页 KeepAlive 状态与用户当前操作必须保留
+  const layout = read('../src/layouts/MainLayout.vue')
+  assert.ok(layout.includes('<router-view v-slot="{ Component }">') && layout.includes("<KeepAlive :include=\"['SettingsPage']\">"), '路由缓存策略不变')
+  const view = layout.slice(layout.indexOf('<router-view'), layout.indexOf('</router-view>'))
+  assert.equal(/:key=/.test(view), false, '禁止给 router-view 加 key 强制 remount')
+
+  // 还原流程本身不改：原完成事件订阅、确认弹窗仍在 FullmachineTab
+  const fm = read('../src/modules/settings/components/FullmachineTab.vue')
+  assert.ok(fm.includes("listen<FullMachineCompleted>('fullmachine-completed'"), '原完成事件订阅保留')
+  assert.ok(fm.includes("confirmAsync(t('fullmachineRestoreHint')"), '还原确认逻辑保留')
+})
+
+test('data refresh helper isolates subscriber failures and detaches on unmount', () => {
+  const src = code(read('../src/composables/useDataRefresh.ts'))
+  assert.ok(src.includes("export const DATA_REFRESH_EVENT = 'opx:data-refresh'"), '事件名必须是唯一常量')
+  assert.ok(src.includes('window.addEventListener(DATA_REFRESH_EVENT, onRefresh)'), '挂载期订阅')
+  assert.ok(src.includes('return () => window.removeEventListener(DATA_REFRESH_EVENT, onRefresh)'), '退订函数必须摘掉同一个回调')
+  assert.ok(src.includes('onUnmounted(detach)'), '组件卸载自动退订')
+  assert.ok(src.includes('.then(handler)') && src.includes('.catch('), '同步抛错与 Promise reject 都要兜住')
+  assert.ok(src.includes("console.error('[opx:data-refresh] refresh failed:'"), '空 catch 不允许，错误要点名')
+  assert.ok(src.includes('window.dispatchEvent(new CustomEvent(DATA_REFRESH_EVENT))'), '一次调用只派发一个事件')
+  assert.equal(/invoke\(/.test(src), false, 'helper 不直接拉数据，刷新内容由各页面决定')
+})
+
+test('all eight stale-empty modules subscribe to refresh with their real loaders', () => {
+  const modules = [
+    {
+      path: '../src/modules/software-manager/pages/RepositoryPage.vue',
+      label: '软件仓库',
+      loaders: ['catalogStore.loadCatalog()', 'loadInstalled()', 'loadDefaultJre()'],
+    },
+    {
+      path: '../src/modules/software-manager/pages/SoftwareListPage.vue',
+      label: '软件管理',
+      loaders: ['loadInstalled()', 'loadUpgrades()'],
+    },
+    {
+      path: '../src/modules/website-manager/pages/WebsiteListPage.vue',
+      label: '网站管理',
+      loaders: ['load()'],
+    },
+    {
+      path: '../src/modules/dns-accounts/pages/DnsAccountsPage.vue',
+      label: 'DNS 账号',
+      loaders: ['load()'],
+    },
+    {
+      path: '../src/modules/springboot-manager/pages/SpringBootPage.vue',
+      label: '应用管理',
+      loaders: ['store.fetchApps()', 'store.fetchGroups()', 'store.fetchJdkList()', 'store.fetchDependencyCandidates()'],
+    },
+    {
+      path: '../src/modules/node-apps/NodeAppsPage.vue',
+      label: 'Node 应用',
+      loaders: ['load()'],
+    },
+    {
+      path: '../src/modules/stack/StackList.vue',
+      label: '服务组',
+      loaders: ['store.loadStacks()', 'store.loadCandidates()'],
+    },
+    {
+      path: '../src/modules/firewall/pages/FirewallPage.vue',
+      label: '端口与防火墙',
+      loaders: ['load(true)'],
+    },
+  ]
+  for (const { path, label, loaders } of modules) {
+    const src = code(read(path))
+    assert.match(
+      src,
+      /import\s*\{[^}]*onDataRefresh[^}]*\}\s*from\s*'@\/composables\/useDataRefresh'/,
+      `${label} 必须导入 onDataRefresh`,
+    )
+    assert.equal((src.match(/onDataRefresh\(/g) ?? []).length, 1, `${label} 只能订阅一次，避免重复刷新`)
+    const at = src.indexOf('onDataRefresh(')
+    const call = src.slice(at, src.indexOf('onMounted(', at))
+    assert.ok(call.length > 0, `${label} 订阅必须放在 onMounted 之前`)
+    for (const loader of loaders) {
+      assert.ok(call.includes(loader), `${label} 刷新必须调用真实的 ${loader}`)
+    }
+  }
+})

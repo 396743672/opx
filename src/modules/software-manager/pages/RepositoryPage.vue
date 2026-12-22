@@ -136,6 +136,7 @@
 
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
+import { onDataRefresh } from '@/composables/useDataRefresh'
 import { Icon } from '@iconify/vue'
 import { invoke } from '@/utils/ipc'
 import { listen, type UnlistenFn } from '@/utils/transport'
@@ -312,6 +313,13 @@ async function loadDefaultJre() {
     console.error('Failed to load settings:', e)
   }
 }
+
+// 整机还原后 data 目录被整体替换：重读目录、已装清单与默认 JRE
+onDataRefresh(() => {
+  void catalogStore.loadCatalog()
+  void loadInstalled()
+  void loadDefaultJre()
+})
 
 onMounted(async () => {
   await catalogStore.loadCatalog()

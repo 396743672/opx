@@ -183,6 +183,7 @@
 
 <script setup lang="ts">
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
+import { onDataRefresh } from '@/composables/useDataRefresh'
 import { Icon } from '@iconify/vue'
 import { invoke } from '@/utils/ipc'
 import { useI18n } from 'vue-i18n'
@@ -475,6 +476,17 @@ function handleLogs(id: string) {
     showLogViewer.value = true
   }
 }
+
+// 整机还原后 apps/data 被整体替换：重读应用、分组、JDK 与依赖候选。
+// Promise.all 同步发起全部请求，单个失败不会阻止其他请求发出。
+onDataRefresh(async () => {
+  await Promise.all([
+    store.fetchApps(),
+    store.fetchGroups(),
+    store.fetchJdkList(),
+    store.fetchDependencyCandidates(),
+  ])
+})
 
 onMounted(async () => {
   await Promise.all([

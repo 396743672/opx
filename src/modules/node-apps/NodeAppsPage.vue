@@ -147,6 +147,7 @@
 
 <script setup lang="ts">
 import { ref, onMounted, onBeforeUnmount } from 'vue'
+import { onDataRefresh } from '@/composables/useDataRefresh'
 import { Icon } from '@iconify/vue'
 import { invoke } from '@/utils/ipc'
 import { listen, isDesktop, type UnlistenFn } from '@/utils/transport'
@@ -371,6 +372,9 @@ function statusLabel(s: string): string {
   }
   return map[s] ?? 'unknown'
 }
+
+// 整机还原后 data 目录被整体替换：重读 Node 应用清单与 node 安装状态
+onDataRefresh(() => { void load() })
 
 onMounted(async () => {
   load()

@@ -287,4 +287,23 @@ mod tests {
         assert_eq!(back.snapshot.major_version, Some(1));
         assert_eq!(back.cloud, None);
     }
+
+    /// 固定 inbox 落点下的清理：只删 snapshot_id 子目录，保留 inbox 父目录；
+    /// 成功与失败共用本函数，重复调用幂等（先 symlink_metadata，不跟随符号链接）。
+    #[test]
+    fn cleanup_staging_removes_snapshot_dir_and_keeps_inbox() {
+        let root = std::env::temp_dir().join(format!("opx_cleanup_staging_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let inbox = root.join("fullmachine/inbox");
+        let staging = inbox.join("20261221_090000");
+        std::fs::create_dir_all(staging.join("expand/apps/jdk/bin")).unwrap();
+        std::fs::write(staging.join("expand/apps/jdk/bin/msvcp140.dll"), b"dll").unwrap();
+
+        cleanup_staging(&staging);
+        assert!(!staging.exists(), "zip/expand 必须随 staging 一起清空");
+        assert!(inbox.is_dir(), "inbox 父目录必须保留");
+        cleanup_staging(&staging);
+        assert!(inbox.is_dir(), "重复清理不得破坏父目录");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

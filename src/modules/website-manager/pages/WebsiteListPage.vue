@@ -97,6 +97,7 @@
 
 <script setup lang="ts">
 import { ref, onMounted } from 'vue'
+import { onDataRefresh } from '@/composables/useDataRefresh'
 import { Icon } from '@iconify/vue'
 import { invoke } from '@/utils/ipc'
 import { useI18n } from 'vue-i18n'
@@ -178,6 +179,9 @@ async function doDelete() {
     pageError.value = String(e)
   }
 }
+
+// 整机还原后 data 目录被整体替换：重读站点清单与 nginx 运行状态
+onDataRefresh(() => { void load() })
 
 onMounted(load)
 </script>

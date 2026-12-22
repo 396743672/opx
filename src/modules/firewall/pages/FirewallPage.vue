@@ -256,6 +256,7 @@
 
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import { onDataRefresh } from '@/composables/useDataRefresh'
 import { Icon } from '@iconify/vue'
 import { useI18n } from 'vue-i18n'
 import { invoke } from '@/utils/ipc'
@@ -603,6 +604,9 @@ async function submitEditSource() {
 }
 
 // 进入页面：有缓存就秒开旧清单并后台刷新，无缓存才走首屏加载态
+// 整机还原后端口清单随 data 一起替换：沿用静默刷新，不闪空态/loading
+onDataRefresh(() => { void load(true) })
+
 onMounted(() => load(true))
 </script>
 

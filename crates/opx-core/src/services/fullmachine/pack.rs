@@ -473,6 +473,26 @@ mod tests {
         }
     }
 
+    /// 整机还原固定落点 data/fullmachine/inbox/<snapshot_id>/ 不得进入新基线，
+    /// 否则还原产物会自包含套娃（zip / sidecar / expand / seed-backup 全算）。
+    #[test]
+    fn classify_excludes_fullmachine_inbox_staging() {
+        let id = "20261221_090000";
+        let paths = [
+            "data/fullmachine".to_string(),
+            "data/fullmachine/inbox".to_string(),
+            format!("data/fullmachine/inbox/{id}"),
+            format!("data/fullmachine/inbox/{id}/{id}.zip"),
+            format!("data/fullmachine/inbox/{id}/{id}.zip.sha256"),
+            format!("data/fullmachine/inbox/{id}/expand/apps/jdk/bin/msvcp140.dll"),
+            format!("data/fullmachine/inbox/{id}/seed-backup/settings.json"),
+        ];
+        for p in paths {
+            assert_eq!(classify(&rel(&p), false), PackAction::Skip, "path={p}");
+            assert_eq!(classify(&rel(&p), true), PackAction::Skip, "path={p}");
+        }
+    }
+
     #[test]
     fn classify_includes_destination_config() {
         assert_eq!(classify("data/backup_transfer/destinations.json", false), PackAction::Include);

@@ -49,7 +49,9 @@ import { getTransport } from '@/utils/transport'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { toast } from '@/composables/useToast'
+import { dispatchDataRefresh } from '@/composables/useDataRefresh'
 import { CloseWindowAction } from '@/models/settings'
+import type { FullMachineCompleted } from '@/models/fullmachine'
 
 const settingsStore = useSettingsStore()
 const systemStore = useSystemStore()
@@ -84,6 +86,7 @@ let unlistenAutoRestartGiveUp: UnlistenFn | null = null
 let unlistenProcessExited: UnlistenFn | null = null
 let unlistenResourceAlert: UnlistenFn | null = null
 let unlistenUpdateAvailable: UnlistenFn | null = null
+let unlistenFullmachineCompleted: UnlistenFn | null = null
 let exitTimer: number | null = null
 
 async function executeTray() {
@@ -254,6 +257,17 @@ onMounted(async () => {
     },
   )
 
+  // 整机还原成功后跨模块刷新：宿主比所有数据页面活得久，这里只发一个信号，
+  // 由各页面自己决定重读哪些数据（页面可能尚未挂载，挂载时本就会重读）。
+  // operation 与 status 是两个独立事实，各自判断：快照创建成功、还原失败都不刷新。
+  unlistenFullmachineCompleted = await listen<FullMachineCompleted>('fullmachine-completed', (e) => {
+    const p = e.payload
+    if (!p) return
+    if (p.operation !== 'Restore') return
+    if (p.status !== 'Succeeded') return
+    dispatchDataRefresh()
+  })
+
   window.clearTimeout(bootTimeout)
 })
 
@@ -266,6 +280,7 @@ onUnmounted(() => {
   unlistenProcessExited?.()
   unlistenResourceAlert?.()
   unlistenUpdateAvailable?.()
+  unlistenFullmachineCompleted?.()
   if (exitTimer) clearTimeout(exitTimer)
 })
 </script>

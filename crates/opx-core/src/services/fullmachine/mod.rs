@@ -11,6 +11,7 @@
 //! - [`pack`] —— 流式 zip + 内嵌 meta
 //! - [`manifest`] —— `data/fullmachine/manifest.json` 原子读写 + 滚动保留
 //! - [`restore_support`] —— zip slip / CRC / 原子落地 + 逆序回滚
+//! - [`restore_staging`] —— 固定 inbox 落点 + 同 snapshot_id 并发守卫 + 终态清理
 //! - [`restore`] —— 下载→校验→解压→落地→增量扫描编排
 //! - [`schedule`] —— 独立 `fullmachine_schedule.json`，默认关闭
 //! - [`error`] —— 统一错误 + i18n_name/detail/is_retryable
@@ -23,6 +24,7 @@ pub mod model;
 pub mod pack;
 pub mod redact;
 pub mod restore;
+pub mod restore_staging;
 pub mod restore_support;
 pub mod schedule;
 pub mod target;

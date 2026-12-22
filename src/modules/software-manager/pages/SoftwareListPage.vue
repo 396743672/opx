@@ -141,6 +141,7 @@
 
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
+import { onDataRefresh } from '@/composables/useDataRefresh'
 import { Icon } from '@iconify/vue'
 import { invoke } from '@/utils/ipc'
 import { listen, type UnlistenFn } from '@/utils/transport'
@@ -480,6 +481,12 @@ function onUninstalled() {
   uninstallTarget.value = null
   loadInstalled()
 }
+
+// 整机还原后 data 目录被整体替换：重读已装清单与可升级徽标
+onDataRefresh(() => {
+  void loadInstalled()
+  void loadUpgrades()
+})
 
 onMounted(async () => {
   await installStore.initEvents()

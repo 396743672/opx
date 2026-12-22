@@ -102,6 +102,7 @@
 
 <script setup lang="ts">
 import { ref, onMounted } from 'vue'
+import { onDataRefresh } from '@/composables/useDataRefresh'
 import { Icon } from '@iconify/vue'
 import { invoke } from '@/utils/ipc'
 import PageHeader from '@/components/PageHeader.vue'
@@ -157,6 +158,9 @@ async function doDelete() {
     pageError.value = String(e)
   }
 }
+
+// 整机还原后 data 目录被整体替换：重读 DNS 账号清单
+onDataRefresh(() => { void load() })
 
 onMounted(load)
 </script>
