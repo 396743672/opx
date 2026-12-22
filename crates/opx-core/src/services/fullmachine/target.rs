@@ -6,8 +6,8 @@
 //! 裁决后的两类路径集合：
 //! - `REQUIRED_EMPTY`（必须为空）：`apps/`、`data/`、`config/`（但 config 下仅允许
 //!   运行时可再生的 `web-token`）、`settings.json` 已由裁决放行（启动种子文件，
-//!   非空不拒，还原时覆盖）。`data/fullmachine/inbox/` 是整机还原 staging 固定落点，
-//!   还原后保留空目录，属 OPX 自有目录，不视为用户数据冲突。
+//!   非空不拒，还原时覆盖）。整机还原 staging 位于 `tmp/fullmachine-restore/`，
+//!   不在资产根内，无需白名单。
 //! - `ALLOW_EXIST`（放行）：`opx.exe`/`opx`、`resources/`、`*.dll`/`*.so`/
 //!   `*.dylib`、`portable.mode`、`uninstall.exe`、`fullmachine/`、`cache/`、
 //!   `tmp/`、`logs/`，加上裁决追加的 `settings.json` 与 config 内的 `web-token`。
@@ -84,25 +84,6 @@ fn classify_backup_transfer(dir: &Path) -> Result<(Vec<String>, Option<String>),
     Ok((runtime, conflict))
 }
 
-/// `dir` 的唯一子项是否为名为 `name` 的普通目录（非符号链接）。
-fn only_child_is_dir(dir: &Path, name: &str) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(dir.join(name)) else {
-        return false;
-    };
-    if !meta.is_dir() || meta.file_type().is_symlink() {
-        return false;
-    }
-    let mut rd = match std::fs::read_dir(dir) {
-        Ok(rd) => rd,
-        Err(_) => return false,
-    };
-    let Some(first) = rd.next() else { return false };
-    if first.map(|e| e.file_name().to_str() != Some(name)).unwrap_or(true) {
-        return false;
-    }
-    rd.next().is_none()
-}
-
 /// 分类一个"必须为空"的资产根。
 ///
 /// 返回 `(运行时配置相对路径列表, 首个真实冲突路径)`。只读不写。
@@ -165,13 +146,9 @@ fn classify_required_dir(
             }
             continue;
         } else if name == "data" && child == "fullmachine" {
-            // 整机还原 staging 固定落点：data/fullmachine/inbox/<snapshot_id>/。
-            // 成功后保留 inbox 空目录，下一次还原的预检不能把自己当冲突。
-            // 只放行唯一子项为 inbox 的形态；manifest.json / 历史基线 zip 仍在时
-            // 依旧按冲突处理，避免把真实数据藏进 OPX 目录后静默放行。
-            if child_type.is_dir() && only_child_is_dir(&entry.path(), "inbox") {
-                continue;
-            }
+            // 整机基线自身落点（manifest / 历史 zip）属于 data/ 内的用户数据，
+            // 还原目标非空时仍按冲突拒绝。整机还原 staging 已移到 tmp/，
+            // 不再需要为它开白名单。
             if conflict.is_none() {
                 conflict = Some("data".to_string());
             }
@@ -432,22 +409,22 @@ mod tests {
         fs::remove_dir_all(&r).unwrap();
     }
 
-    /// 整机还原固定落点：data/fullmachine/inbox/<snapshot_id>/ 是 OPX 自有 staging，
-    /// 成功后保留空目录，下一次还原的预检不得把上一次的落点当成用户数据拒绝。
+    /// 整机还原 staging 位于 tmp/ 下，不在资产根内，任何内容都不算还原目标冲突。
     #[test]
-    fn fullmachine_inbox_staging_is_not_a_conflict() {
-        let r = root("inbox");
-        let staging = r.join("data/fullmachine/inbox/20261221_090000");
+    fn fullmachine_staging_in_tmp_is_not_a_conflict() {
+        let r = root("staging-tmp");
+        let staging = r.join("tmp/fullmachine-restore/20261221_090000");
         fs::create_dir_all(staging.join("expand/apps/jdk/bin")).unwrap();
         fs::write(staging.join("expand/apps/jdk/bin/msvcp140.dll"), b"dll").unwrap();
         fs::write(staging.join("20261221_090000.zip"), b"zip").unwrap();
         for allow in [false, true] {
             assert!(
                 check_target_empty(&r, allow).is_ok(),
-                "OPX 自有 inbox staging 不得算冲突（allow={allow}）"
+                "tmp 下的 staging 不得算冲突（allow={allow}）"
             );
         }
-        // 但 fullmachine 下出现其它内容（如本地基线 manifest）仍是真实冲突。
+        // data/fullmachine 下的内容（本地基线 manifest）仍是真实冲突。
+        fs::create_dir_all(r.join("data/fullmachine")).unwrap();
         fs::write(r.join("data/fullmachine/manifest.json"), b"[]").unwrap();
         for allow in [false, true] {
             assert_eq!(

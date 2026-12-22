@@ -49,11 +49,8 @@ pub async fn download_and_restore(
     // 不共享 staging，杜绝两个任务互相删文件（守卫 RAII 释放名额）。
     let _guard = restore_staging::try_acquire(&snapshot_id)?;
     let staging = restore_staging::staging_dir(&snapshot_id)?;
-    let handoff = restore_staging::handoff_dir(&snapshot_id)?;
 
-    // 目标空目录判定必须在建 staging 之前取快照：staging 现在位于 data/ 下，
-    // 先建会被 check_target_empty 当成 data 里的用户数据而拒绝。判定结果延后到
-    // 原步骤 3 才返回，阶段事件顺序与错误码完全不变。
+    // staging 位于 tmp/ 下，不在 check_target_empty 校验的资产根内，顺序无冲突。
     let app_root = paths::app_root();
     let target_check = target::check_target_empty(&app_root, allow_runtime_config);
 
@@ -72,14 +69,13 @@ pub async fn download_and_restore(
         &app_root,
         target_check,
         &staging,
-        &handoff,
         &cancel,
     )
     .await;
 
     // 成功与失败统一清理：zip / sidecar / expand / seed-backup 全部删除，
-    // 保留 data/fullmachine/inbox/ 空目录（安全软件加白一次永久生效）。
-    restore_staging::cleanup_after_restore(&restore_staging::inbox_dir(), &staging, &handoff);
+    // 保留 tmp/fullmachine-restore/ 空目录（安全软件加白一次永久生效）。
+    restore_staging::cleanup_after_restore(&staging);
     match &result {
         Ok(r) => emit_completed(
             svc.inner.sink.as_ref(),
@@ -106,7 +102,6 @@ async fn restore_inner(
     app_root: &Path,
     target_check: Result<(), FullMachineError>,
     staging: &Path,
-    handoff: &Path,
     cancel: &CancellationToken,
 ) -> Result<FullMachineRestoreResult, FullMachineError> {
     let sink = svc.inner.sink.as_ref();
@@ -173,15 +168,10 @@ async fn restore_inner(
     support::check_version(&embedded.snapshot.opx_version, current_version)?;
 
     // 5. [原子替换] apps → data → config → settings.json；失败逆序回滚。
-    //    land_assets 会整体替换 app_root/data；staging 若留在 data/fullmachine/inbox
-    //    会被一起删掉（连 expand/data 源也没了）。落地前把 staging 整体移到 tmp
-    //    交接目录，终态由调用方统一清理；inbox 空目录在清理阶段重建。
+    //    staging 在 tmp/ 下，land_assets 整体替换 data/ 不会误删 expand/data 源。
     emit(FullMachinePhase::Landing, 0, 0);
-    restore_staging::prepare_handoff(handoff)?;
-    std::fs::rename(staging, handoff)
-        .map_err(|e| FullMachineError::Io(format!("handoff staging: {e}")))?;
-    let expand_land = handoff.join("expand");
-    let seed_backup = handoff.join("seed-backup");
+    let expand_land = staging.join("expand");
+    let seed_backup = staging.join("seed-backup");
     let (restored_roots, _journal) =
         support::land_assets(&app_root, &expand_land, &seed_backup, allow_runtime_config)?;
 
