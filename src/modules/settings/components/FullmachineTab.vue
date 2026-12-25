@@ -56,6 +56,7 @@ const fmRemoteError = ref('')
 const fmProgress = ref<FullMachineProgress | null>(null)
 /** 上传进度：backup-transfer-progress 事件驱动，按目的地一行；与本次上传的 snapshot_id 绑定。 */
 interface FmUploadRow {
+  jobId: string
   destId: string
   destName: string
   phase: TransferPhase
@@ -65,7 +66,8 @@ interface FmUploadRow {
 }
 const fmUploadRows = ref<FmUploadRow[]>([])
 const fmUploadActiveSnapshot = ref('')
-const fmUploadPending = ref(0)
+// 小文件可能先完成、后收到入队响应。每个任务只保留最新事件，且终态不能被迟到的进度覆盖。
+let earlyUploads: Map<string, TransferProgressEvent | TransferCompletedEvent> | null = null
 const fmError = ref('')
 const fmRetryable = ref(false)
 const fmNotice = ref('')
@@ -297,16 +299,36 @@ async function deleteBaseline(s: FullMachineSnapshotMeta) {
   }
 }
 
+function onTransferProgress(p: TransferProgressEvent) {
+  if (p.snapshot_id !== fmUploadActiveSnapshot.value) return
+  if (!fmUploadDestIds.value.includes(p.destination_id)) return
+  if (earlyUploads) {
+    const prior = earlyUploads.get(p.job_id)
+    if (!prior || !('status' in prior)) earlyUploads.set(p.job_id, p)
+    return
+  }
+  const row = fmUploadRows.value.find((r) => r.jobId === p.job_id)
+  if (!row) return
+  row.phase = p.phase
+  row.percent = Math.min(100, Math.max(0, p.percent))
+  row.bytesSent = p.bytes_sent
+  row.bytesTotal = p.bytes_total
+}
+
 /** 上传任务完成（backup-transfer-completed）：收起该目的地进度行；全部目的地成功后后端自动清理本地基线。 */
 async function onTransferCompleted(p: TransferCompletedEvent) {
   if (p.snapshot_id === fmUploadActiveSnapshot.value) {
-    const row = fmUploadRows.value.find((r) => r.destId === p.destination_id)
-    fmUploadRows.value = fmUploadRows.value.filter((r) => r.destId !== p.destination_id)
-    fmUploadPending.value = Math.max(0, fmUploadPending.value - 1)
-    if (fmUploadPending.value === 0) fmUploadActiveSnapshot.value = ''
+    if (earlyUploads) {
+      earlyUploads.set(p.job_id, p)
+      return
+    }
+    const row = fmUploadRows.value.find((r) => r.jobId === p.job_id)
+    if (!row) return
+    fmUploadRows.value = fmUploadRows.value.filter((r) => r.jobId !== p.job_id)
+    if (!fmUploadRows.value.length) fmUploadActiveSnapshot.value = ''
     if (p.status !== 'Succeeded' && p.status !== 'Skipped') {
       const reason = p.error_code ? translate(p.error_code) : t('backupTransferStatusFailed')
-      fmError.value = `${row?.destName ?? p.destination_id}：${reason}`
+      fmError.value = `${row.destName}：${reason}`
     }
   }
   if (p.status !== 'Succeeded') return
@@ -351,30 +373,38 @@ async function createFullMachine() {
 }
 
 async function uploadFullMachine() {
-  if (fmState.value !== 'idle' || !fmUploadSnapshotId.value || !fmUploadDestIds.value.length) return
+  if (fmState.value !== 'idle' || fmUploadActiveSnapshot.value || !fmUploadSnapshotId.value || !fmUploadDestIds.value.length) return
   fmBegin('uploading', fmUploadSnapshotId.value, fmUploadDestIds.value.join(','))
   fmLastAction.value = 'upload'
   // 进度行只属于本次上传；先绑定 snapshot 再发命令，避免事件早于命令返回时漏接
   fmUploadActiveSnapshot.value = fmUploadSnapshotId.value
-  fmUploadPending.value = fmUploadDestIds.value.length
+  earlyUploads = new Map()
   fmUploadRows.value = []
   try {
     const jobs = await uploadFullMachineSnapshot(fmUploadSnapshotId.value, [...fmUploadDestIds.value])
     fmNotice.value = t('fullmachineUploadQueued', { count: jobs.length })
-    // 命令返回时事件可能已到达：已有行保留事件里的实时状态，未到达的目的地先占位
-    const live = fmUploadRows.value
-    fmUploadRows.value = jobs.map((j) => live.find((r) => r.destId === j.destination_id) ?? {
+    fmUploadRows.value = jobs.map((j) => ({
+      jobId: j.id,
       destId: j.destination_id,
       destName: destinations.value.find((d) => d.id === j.destination_id)?.name ?? j.destination_id,
       phase: 'hashing' as TransferPhase,
       percent: 0,
       bytesSent: j.bytes_sent,
       bytesTotal: j.bytes_total,
-    })
+    }))
+    const buffered = earlyUploads
+    earlyUploads = null
+    if (!jobs.length) fmUploadActiveSnapshot.value = ''
+    for (const job of jobs) {
+      const event = buffered.get(job.id)
+      if (!event) continue
+      if ('status' in event) void onTransferCompleted(event)
+      else onTransferProgress(event)
+    }
   } catch (e) {
     const raw = String(e)
     fmUploadActiveSnapshot.value = ''
-    fmUploadPending.value = 0
+    earlyUploads = null
     fmUploadRows.value = []
     fmFail(raw)
     // 基线可能已被别处删除（含自动清理）：IPC 层已把 i18n key 转成当前文案，两种形态都要识别
@@ -513,20 +543,7 @@ onMounted(async () => {
   })
   // 上传进度走 backup-transfer-progress（非 fullmachine-progress）：只收本次上传的 snapshot + 目的地
   unlistenTransferProgress = await listen<TransferProgressEvent>('backup-transfer-progress', (e) => {
-    const p = e.payload
-    if (p.snapshot_id !== fmUploadActiveSnapshot.value) return
-    if (!fmUploadDestIds.value.includes(p.destination_id)) return
-    const row: FmUploadRow = {
-      destId: p.destination_id,
-      destName: destinations.value.find((d) => d.id === p.destination_id)?.name ?? p.destination_id,
-      phase: p.phase,
-      percent: Math.min(100, Math.max(0, p.percent)),
-      bytesSent: p.bytes_sent,
-      bytesTotal: p.bytes_total,
-    }
-    const idx = fmUploadRows.value.findIndex((r) => r.destId === row.destId)
-    if (idx >= 0) fmUploadRows.value[idx] = row
-    else fmUploadRows.value.push(row)
+    onTransferProgress(e.payload)
   })
   // 上传任务完成（backup-transfer-completed）：收起进度行；全部目的地成功后后端自动清理本地基线
   unlistenTransferCompleted = await listen<TransferCompletedEvent>('backup-transfer-completed', (e) => {
@@ -665,7 +682,7 @@ onUnmounted(() => {
 
         <!-- 上传到哪些目的地 -->
         <div class="fm-control">
-          <fieldset class="fm-dest-picker" :disabled="fmState !== 'idle'">
+          <fieldset class="fm-dest-picker" :disabled="fmState !== 'idle' || !!fmUploadActiveSnapshot">
             <legend class="field-label">
               {{ $t('fullmachineUploadDestLabel') }}
               <span v-if="fmUploadDestIds.length" class="kind-chip tnum">{{ fmUploadDestIds.length }}</span>
@@ -697,7 +714,7 @@ onUnmounted(() => {
         </div>
 
         <div class="fm-control">
-          <button class="btn" :disabled="fmState !== 'idle' || !fmUploadSnapshotId || !fmUploadDestIds.length" @click="uploadFullMachine">
+          <button class="btn" :disabled="fmState !== 'idle' || !!fmUploadActiveSnapshot || !fmUploadSnapshotId || !fmUploadDestIds.length" @click="uploadFullMachine">
             <Icon v-if="fmState === 'uploading'" icon="mdi:refresh" class="spinning" />
             <Icon v-else icon="mdi:cloud-upload-outline" />
             {{ $t('fullmachineUpload') }}

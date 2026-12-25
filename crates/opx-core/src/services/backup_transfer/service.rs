@@ -97,10 +97,15 @@ impl TransferService {
         });
         let semaphore = Arc::new(Semaphore::new(policy.concurrency));
 
-        let state = TransferState::load().unwrap_or_else(|e| {
+        let mut state = TransferState::load().unwrap_or_else(|e| {
             tracing::error!(error = %e.detail(), "传输 state 损坏，重建为空");
             TransferState::default()
         });
+        if state.cancel_interrupted() {
+            if let Err(e) = state.persist() {
+                tracing::warn!(error = %e.detail(), "重启后更新中断任务失败");
+            }
+        }
         if let Err(e) = state.backfill_history_if_empty() {
             tracing::warn!(error = %e.detail(), "回填传输历史失败（已跳过）");
         }
@@ -478,16 +483,15 @@ impl TransferService {
         version: &str,
         dest: &Destination,
     ) -> Result<TransferJob, TransferError> {
-        {
-            let state = self.inner.state.lock().await;
-            if let Some(existing) = state.find_finished(&meta.id, &dest.id) {
-                let mut skipped = existing.clone();
-                skipped.status = JobStatus::Skipped;
-                return Ok(skipped); // 幂等：Succeeded/Skipped 命中
-            }
-            if let Some(existing) = state.find_inflight(&meta.id, &dest.id) {
-                return Ok(existing.clone()); // 并发去重
-            }
+        // 同一临界区内完成去重和登记，避免两个调用同时通过检查。
+        let mut state = self.inner.state.lock().await;
+        if let Some(existing) = state.find_finished(installed_id, &meta.id, &dest.id) {
+            let mut skipped = existing.clone();
+            skipped.status = JobStatus::Skipped;
+            return Ok(skipped); // 幂等：Succeeded/Skipped 命中
+        }
+        if let Some(existing) = state.find_inflight(installed_id, &meta.id, &dest.id) {
+            return Ok(existing.clone()); // 并发去重
         }
 
         let ctx = PathRenderContext {
@@ -521,7 +525,7 @@ impl TransferService {
             created_at: now,
             finished_at: None,
         };
-        self.inner.state.lock().await.upsert(&job)?;
+        state.upsert(&job)?;
 
         let cancel = CancellationToken::new();
         self.inner.handles.lock().await.insert(
@@ -618,7 +622,13 @@ impl TransferService {
             created_at: now,
             finished_at: None,
         };
-        self.inner.state.lock().await.upsert(&new_job)?;
+        {
+            let mut state = self.inner.state.lock().await;
+            if new_job.package_kind == PackageKind::FullMachine && state.fullmachine_in_use(&new_job.snapshot_id) {
+                return Err(TransferError::InvalidState("upload in progress".into()));
+            }
+            state.upsert(&new_job)?;
+        }
         let cancel = CancellationToken::new();
         self.inner
             .handles

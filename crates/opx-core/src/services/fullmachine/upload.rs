@@ -22,8 +22,6 @@ pub async fn enqueue_upload(
     snapshot_id: &str,
     dest_ids: &[String],
 ) -> Result<Vec<TransferJob>, FullMachineError> {
-    let meta = manifest::find_by_id(snapshot_id)
-        .ok_or_else(|| FullMachineError::SnapshotNotFound(snapshot_id.to_string()))?;
     if dest_ids.is_empty() {
         return Err(FullMachineError::NoDestination);
     }
@@ -36,17 +34,25 @@ pub async fn enqueue_upload(
         .filter(|d| d.enabled && d.deleted_at.is_none())
         .cloned()
         .collect();
-    if targets.is_empty() {
+    // 不能静默跳过已删除/禁用的目的地：其余任务成功后将触发本地清理。
+    if targets.len() != dest_ids.iter().collect::<std::collections::HashSet<_>>().len() {
         return Err(FullMachineError::NoDestination);
     }
 
-    let mut jobs = Vec::new();
-    for dest in targets {
-        // 百度 4GiB 单文件上限：入队前大声失败，不上传半截（§5.3）
-        if dest.kind == DestinationKind::CloudApi && meta.size_bytes > FULLMACHINE_BAIDU_MAX {
-            return Err(FullMachineError::PackageTooLarge);
-        }
+    let mut state = svc.inner.state.lock().await;
+    let meta = manifest::find_by_id(snapshot_id)
+        .ok_or_else(|| FullMachineError::SnapshotNotFound(snapshot_id.to_string()))?;
+    if state.fullmachine_in_use(snapshot_id) {
+        return Err(FullMachineError::InUse(snapshot_id.to_string()));
+    }
+    if meta.size_bytes > FULLMACHINE_BAIDU_MAX
+        && targets.iter().any(|d| d.kind == DestinationKind::CloudApi)
+    {
+        return Err(FullMachineError::PackageTooLarge);
+    }
 
+    let mut jobs = Vec::with_capacity(targets.len());
+    for dest in &targets {
         let remote = RemotePath {
             template: "fullmachine/".into(),
             dir: "fullmachine/".into(),
@@ -72,23 +78,22 @@ pub async fn enqueue_upload(
             created_at: now,
             finished_at: None,
         };
-        svc.inner.state.lock().await.upsert(&job).map_err(|e| from_transfer(&e))?;
-
-        let cancel = CancellationToken::new();
-        svc.inner
-            .handles
-            .lock()
-            .await
-            .insert(job.id.clone(), crate::services::backup_transfer::service::JobHandle {
-                cancel: cancel.clone(),
-            });
-        let svc_clone = svc.clone();
-        let job_id = job.id.clone();
-        let dest_clone = dest.clone();
-        tokio::spawn(async move {
-            crate::services::backup_transfer::runner::run_job(&svc_clone, &job_id, &dest_clone, cancel).await;
-        });
         jobs.push(job);
+    }
+
+    // 第一份小文件可能在第二个任务入队前传完。完整登记后再启动，防止误删源文件。
+    let mut handles = svc.inner.handles.lock().await;
+    state.upsert_batch(&jobs).map_err(|e| from_transfer(&e))?;
+    for (job, dest) in jobs.iter().zip(targets) {
+        let cancel = CancellationToken::new();
+        handles.insert(job.id.clone(), crate::services::backup_transfer::service::JobHandle {
+            cancel: cancel.clone(),
+        });
+        let svc = svc.clone();
+        let job_id = job.id.clone();
+        tokio::spawn(async move {
+            crate::services::backup_transfer::runner::run_job(&svc, &job_id, &dest, cancel).await;
+        });
     }
     Ok(jobs)
 }
@@ -100,16 +105,9 @@ pub async fn delete_snapshot(
     svc: &TransferService,
     snapshot_id: &str,
 ) -> Result<(), FullMachineError> {
-    {
-        let st = svc.inner.state.lock().await;
-        let busy = st.list(Some(FULLMACHINE_SENTINEL_ID)).iter().any(|j| {
-            j.package_kind == PackageKind::FullMachine
-                && j.snapshot_id == snapshot_id
-                && matches!(j.status, JobStatus::Queued | JobStatus::Running)
-        });
-        if busy {
-            return Err(FullMachineError::InUse(snapshot_id.to_string()));
-        }
+    let state = svc.inner.state.lock().await;
+    if state.fullmachine_in_use(snapshot_id) {
+        return Err(FullMachineError::InUse(snapshot_id.to_string()));
     }
     manifest::delete(snapshot_id)
 }
@@ -118,16 +116,14 @@ pub async fn delete_snapshot(
 /// 删除本地基线（zip + manifest 条目）——本地只是暂存，远端才是备份。
 /// 有任一失败/在途则保留基线，便于重试或手动清理。
 pub async fn cleanup_after_upload(svc: &TransferService, snapshot_id: &str) {
-    let should_clean = {
-        let st = svc.inner.state.lock().await;
-        let jobs = st.list(Some(FULLMACHINE_SENTINEL_ID));
-        uploads_all_succeeded(&jobs, snapshot_id)
-    };
-    if !should_clean {
+    let state = svc.inner.state.lock().await;
+    let jobs = state.list(Some(FULLMACHINE_SENTINEL_ID));
+    if state.fullmachine_in_use(snapshot_id) || !uploads_all_succeeded(&jobs, snapshot_id) {
         return;
     }
     match manifest::delete(snapshot_id) {
         Ok(()) => tracing::info!(snapshot_id = %snapshot_id, "整机基线上传完成，已自动清理本地基线"),
+        Err(FullMachineError::SnapshotNotFound(_)) => {} // 另一目的地已完成清理
         Err(e) => tracing::warn!(snapshot_id = %snapshot_id, error = %e.detail(), "整机基线上传后自动清理失败"),
     }
 }

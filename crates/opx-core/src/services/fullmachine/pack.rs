@@ -14,6 +14,7 @@ use zip::{CompressionMethod, ZipWriter};
 
 use crate::event::EventSink;
 use crate::services::backup_transfer::integrity::sha256_file;
+use crate::services::backup_transfer::TransferService;
 use crate::services::software_manager::backup::parse_major_version;
 use crate::utils::paths;
 
@@ -297,14 +298,15 @@ fn pack_into(
 /// 创建整机基线：`create_fullmachine_snapshot(name, note, include_logs)` 的 core 实现。
 /// `include_logs=false` 时排除 apps 下日志/缓存/临时目录与 `*.log`（data 不受影响）。
 pub fn create_snapshot(
-    sink: &dyn EventSink,
+    transfer: &TransferService,
     version: &str,
     name: Option<String>,
     note: Option<String>,
     include_logs: bool,
     keep_count: Option<usize>,
 ) -> Result<FullMachineSnapshotMeta, FullMachineError> {
-    let result = create_snapshot_inner(sink, version, name, note, include_logs, keep_count);
+    let sink = transfer.inner.sink.as_ref();
+    let result = create_snapshot_inner(transfer, version, name, note, include_logs, keep_count);
     match &result {
         Ok(meta) => emit_completed(
             sink,
@@ -319,13 +321,14 @@ pub fn create_snapshot(
 }
 
 fn create_snapshot_inner(
-    sink: &dyn EventSink,
+    transfer: &TransferService,
     version: &str,
     name: Option<String>,
     note: Option<String>,
     include_logs: bool,
     keep_count: Option<usize>,
 ) -> Result<FullMachineSnapshotMeta, FullMachineError> {
+    let sink = transfer.inner.sink.as_ref();
     let app_root = paths::app_root();
     let dir = fullmachine_dir();
     std::fs::create_dir_all(&dir)
@@ -422,7 +425,11 @@ fn create_snapshot_inner(
     // parse_major_version 在此不参与校验，仅确保版本串可被下游解析时无需 panic；
     // 实际跨版本提示由 restore 的 VersionMismatch 负责。
     let _ = parse_major_version(version);
-    super::manifest::upsert(meta.clone(), keep)?;
+    // 只在提交清单时与上传入队、清理共用状态锁，压缩过程不阻塞上传。
+    {
+        let state = transfer.inner.state.blocking_lock();
+        super::manifest::upsert_protected(&dir, meta.clone(), keep, |id| state.fullmachine_in_use(id))?;
+    }
 
     events::emit_progress(
         sink,

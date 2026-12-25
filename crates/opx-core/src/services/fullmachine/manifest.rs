@@ -1,8 +1,7 @@
 //! 整机基线 manifest 读写（§3.2）：`data/fullmachine/manifest.json`。
 //!
 //! 原子写：tempfile + fsync + `persist_keeping_readonly`（Windows 只读位坑）。
-//! 滚动保留 `snapshot_keep`；删除旧基线 zip 与 manifest 条目顺序：先删 zip 再写
-//! manifest（沿用 backup.rs:414-435 防孤立）。
+//! 滚动保留最近的基线以及仍在上传的旧包。提交清单后才清理被淘汰的 zip。
 //!
 //! 坏文件不静默当空——记录 warn（区别于 backup.rs 既有口径）。
 
@@ -63,19 +62,13 @@ pub fn find_by_id(id: &str) -> Option<FullMachineSnapshotMeta> {
 fn write_in(
     dir: &Path,
     metas: &[FullMachineSnapshotMeta],
-    keep: usize,
 ) -> Result<(), FullMachineError> {
     std::fs::create_dir_all(dir)
         .map_err(|e| FullMachineError::Io(format!("mkdir fullmachine dir: {e}")))?;
     let p = manifest_path_in(dir);
-    let kept = if metas.len() > keep {
-        &metas[metas.len() - keep..]
-    } else {
-        metas
-    };
     let mut candidate = tempfile::NamedTempFile::new_in(dir)
         .map_err(|e| FullMachineError::Io(format!("create manifest temp: {e}")))?;
-    serde_json::to_writer_pretty(candidate.as_file_mut(), kept)
+    serde_json::to_writer_pretty(candidate.as_file_mut(), metas)
         .map_err(|e| FullMachineError::Io(format!("serialize manifest: {e}")))?;
     candidate
         .as_file()
@@ -96,6 +89,15 @@ fn upsert_in(
     meta: FullMachineSnapshotMeta,
     keep: usize,
 ) -> Result<(), FullMachineError> {
+    upsert_protected(dir, meta, keep, |_| false)
+}
+
+pub(super) fn upsert_protected(
+    dir: &Path,
+    meta: FullMachineSnapshotMeta,
+    keep: usize,
+    in_use: impl Fn(&str) -> bool,
+) -> Result<(), FullMachineError> {
     let keep = keep.max(1);
     let mut metas = read_in(dir);
     if let Some(slot) = metas.iter_mut().find(|m| m.id == meta.id) {
@@ -103,15 +105,19 @@ fn upsert_in(
     } else {
         metas.push(meta);
     }
-    let dropped: Vec<String> = if metas.len() > keep {
-        metas[..metas.len() - keep]
-            .iter()
-            .map(|m| m.id.clone())
-            .collect()
-    } else {
-        Vec::new()
-    };
-    write_in(dir, &metas, keep)?;
+    let mut dropped = Vec::new();
+    if metas.len() > keep {
+        let latest = metas.split_off(metas.len() - keep);
+        metas.retain(|m| {
+            if in_use(&m.id) {
+                return true;
+            }
+            dropped.push(m.id.clone());
+            false
+        });
+        metas.extend(latest);
+    }
+    write_in(dir, &metas)?;
     for id in dropped {
         let old = zip_path_in(dir, &id);
         if old.exists() {
@@ -147,7 +153,7 @@ fn delete_in(dir: &Path, id: &str) -> Result<(), FullMachineError> {
                 .map_err(|e2| FullMachineError::Io(format!("delete baseline zip: {e2} / {e}")))?;
         }
     }
-    write_in(dir, &metas, metas.len().max(1))
+    write_in(dir, &metas)
 }
 
 /// 生成不与既有 zip 冲突的 snapshot id（`resolve_snapshot_id` 同款逻辑）。
@@ -214,7 +220,21 @@ mod tests {
     }
 
     #[test]
-    fn retention_drops_old_zips_before_manifest() {
+    fn retention_keeps_uploads_in_addition_to_latest_baseline() {
+        let d = tempfile::tempdir().unwrap();
+        for id in ["uploading", "old", "latest"] {
+            std::fs::write(zip_path_in(d.path(), id), b"zip").unwrap();
+            upsert_protected(d.path(), meta(id), 1, |id| id == "uploading").unwrap();
+        }
+        assert_eq!(read_in(d.path()), vec![meta("uploading"), meta("latest")]);
+        assert!(zip_path_in(d.path(), "uploading").exists());
+        assert!(!zip_path_in(d.path(), "old").exists());
+        upsert_in(d.path(), meta("next"), 1).unwrap();
+        assert!(!zip_path_in(d.path(), "uploading").exists());
+    }
+
+    #[test]
+    fn retention_drops_old_zips_after_manifest() {
         let d = dir("retention");
         for i in 0..6 {
             let m = meta(&format!("s{i}"));

@@ -95,12 +95,14 @@ fn stop_running_software(
 #[tauri::command]
 pub async fn create_fullmachine_snapshot(
     ctx: State<'_, AppContext>,
+    svc: State<'_, Arc<TransferService>>,
     name: Option<String>,
     note: Option<String>,
     include_logs: Option<bool>,
     stop_running: Option<bool>,
 ) -> Result<FullMachineSnapshotMeta, String> {
     let ctx = ctx.inner().clone();
+    let svc = svc.inner().clone();
     tokio::task::spawn_blocking(move || {
         let _guard = err(opx_core::services::fullmachine::try_acquire("create"))?;
         let running = running_alive_software(&ctx.software.get_installed());
@@ -112,7 +114,7 @@ pub async fn create_fullmachine_snapshot(
             err(stop_running_software(ctx.software.as_ref(), &ctx.sink, &running))?;
         }
         err(pack::create_snapshot(
-            ctx.sink.as_ref(),
+            &svc,
             opx_version(),
             name,
             note,

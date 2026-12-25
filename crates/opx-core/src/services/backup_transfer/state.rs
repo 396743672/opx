@@ -77,8 +77,47 @@ impl TransferState {
     }
 
     pub fn upsert(&mut self, job: &TransferJob) -> Result<(), TransferError> {
-        self.jobs.insert(job.id.clone(), job.clone());
-        self.persist()
+        self.upsert_batch(std::slice::from_ref(job))
+    }
+
+    /// 同一基线的所有目的地一次落盘；写入失败时内存也恢复原状。
+    pub(crate) fn upsert_batch(&mut self, jobs: &[TransferJob]) -> Result<(), TransferError> {
+        let previous: Vec<_> = jobs.iter()
+            .map(|j| self.jobs.insert(j.id.clone(), j.clone()))
+            .collect();
+        if let Err(error) = self.persist() {
+            for (job, old) in jobs.iter().zip(previous).rev() {
+                if let Some(old) = old {
+                    self.jobs.insert(job.id.clone(), old);
+                } else {
+                    self.jobs.remove(&job.id);
+                }
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn fullmachine_in_use(&self, snapshot_id: &str) -> bool {
+        self.jobs.values().any(|j| {
+            j.package_kind == super::model::PackageKind::FullMachine
+                && j.snapshot_id == snapshot_id
+                && matches!(j.status, JobStatus::Queued | JobStatus::Running)
+        })
+    }
+
+    /// 进程重启后旧任务已没有 runner；保留断点供重试，不能一直占着基线。
+    pub(crate) fn cancel_interrupted(&mut self) -> bool {
+        let mut changed = false;
+        for job in self.jobs.values_mut() {
+            if matches!(job.status, JobStatus::Queued | JobStatus::Running) {
+                job.status = JobStatus::Cancelled;
+                job.error_code = Some(TransferError::Cancelled.to_i18n_key());
+                job.finished_at = Some(super::config::now_rfc3339());
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn get(&self, job_id: &str) -> Option<&TransferJob> {
@@ -109,10 +148,12 @@ impl TransferState {
         v
     }
 
-    /// 幂等键命中：同 (snapshot_id, destination_id) 已 Succeeded/Skipped → 跳过。
-    pub fn find_finished(&self, snapshot_id: &str, dest_id: &str) -> Option<&TransferJob> {
+    /// 幂等键命中：同 (installed_id, snapshot_id, destination_id) 已 Succeeded/Skipped → 跳过。
+    pub fn find_finished(&self, installed_id: &str, snapshot_id: &str, dest_id: &str) -> Option<&TransferJob> {
         self.jobs.values().find(|j| {
-            j.snapshot_id == snapshot_id
+            j.package_kind == super::model::PackageKind::Instance
+                && j.installed_id == installed_id
+                && j.snapshot_id == snapshot_id
                 && j.destination_id == dest_id
                 && matches!(
                     j.status,
@@ -122,9 +163,11 @@ impl TransferState {
     }
 
     /// 同 key 存在未终态 job（Queued/Running）→ 返回既有 job（并发去重）。
-    pub fn find_inflight(&self, snapshot_id: &str, dest_id: &str) -> Option<&TransferJob> {
+    pub fn find_inflight(&self, installed_id: &str, snapshot_id: &str, dest_id: &str) -> Option<&TransferJob> {
         self.jobs.values().find(|j| {
-            j.snapshot_id == snapshot_id
+            j.package_kind == super::model::PackageKind::Instance
+                && j.installed_id == installed_id
+                && j.snapshot_id == snapshot_id
                 && j.destination_id == dest_id
                 && matches!(
                     j.status,
@@ -264,16 +307,36 @@ mod tests {
         }
     }
 
-    /// 幂等：同 (snap,dest) 已 Succeeded/Skipped → find_finished 命中；Queued/Running → find_inflight 命中。
+    #[test]
+    fn interrupted_jobs_release_baseline_and_keep_checkpoint() {
+        let mut st = TransferState::default();
+        let mut active = job("upload", "s1", "disk", JobStatus::Running);
+        active.package_kind = crate::services::backup_transfer::model::PackageKind::FullMachine;
+        active.bytes_sent = 42;
+        st.jobs.insert(active.id.clone(), active);
+        st.jobs.insert("ok".into(), job("ok", "s2", "disk", JobStatus::Succeeded));
+        assert!(st.fullmachine_in_use("s1"));
+        assert!(st.find_inflight("i", "s1", "disk").is_none());
+        assert!(st.cancel_interrupted());
+        assert!(!st.fullmachine_in_use("s1"));
+        assert_eq!(st.get("upload").unwrap().bytes_sent, 42);
+        assert_eq!(st.get("upload").unwrap().status, JobStatus::Cancelled);
+        assert_eq!(st.get("ok").unwrap().status, JobStatus::Succeeded);
+        assert!(!st.cancel_interrupted());
+    }
+
+    /// 幂等：同 (installed_id,snap,dest) 已 Succeeded/Skipped → find_finished 命中；Queued/Running → find_inflight 命中。
     #[test]
     fn idempotency_and_inflight_lookup() {
         let mut st = TransferState::default();
         st.jobs.insert("j1".into(), job("j1", "s1", "d1", JobStatus::Succeeded));
         st.jobs.insert("j2".into(), job("j2", "s2", "d2", JobStatus::Running));
-        assert!(st.find_finished("s1", "d1").is_some(), "已成功 → 跳过");
-        assert!(st.find_finished("s2", "d2").is_none(), "Running 不算终态");
-        assert!(st.find_inflight("s2", "d2").is_some(), "运行中 → 并发去重");
-        assert!(st.find_inflight("s1", "d1").is_none());
+        assert!(st.find_finished("i", "s1", "d1").is_some(), "已成功 → 跳过");
+        assert!(st.find_finished("i", "s2", "d2").is_none(), "Running 不算终态");
+        assert!(st.find_inflight("i", "s2", "d2").is_some(), "运行中 → 并发去重");
+        assert!(st.find_inflight("i", "s1", "d1").is_none());
+        assert!(st.find_finished("other", "s1", "d1").is_none());
+        assert!(st.find_inflight("other", "s2", "d2").is_none());
     }
 
     #[test]

@@ -108,7 +108,7 @@ pub async fn run_due(
     }
     let guard = super::try_acquire("scheduled")?;
     let manager = transfer.inner.manager.clone();
-    let sink = transfer.inner.sink.clone();
+    let worker = transfer.clone();
     let created = tokio::task::spawn_blocking(move || {
         use crate::models::software::SoftwareStatus;
         use crate::services::software_manager::health_check::is_process_alive;
@@ -121,7 +121,7 @@ pub async fn run_due(
             return Ok(None);
         }
         super::pack::create_snapshot(
-            sink.as_ref(), opx_version, None, None, false, Some(schedule.keep_count),
+            &worker, opx_version, None, None, false, Some(schedule.keep_count),
         ).map(Some)
     }).await.map_err(|e| FullMachineError::PackFailed(format!("schedule worker: {e}")))??;
     if let Some(meta) = created {

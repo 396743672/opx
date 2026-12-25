@@ -574,6 +574,16 @@ test('fullmachine progress and errors render next to the triggering action, not 
   assert.ok(fm.includes('fm-progress-percent') && fm.includes('fm-progress-track'), '打包进度共用大号百分比与主进度条')
 })
 
+test('fullmachine upload correlates early completions by returned job id, not shared snapshot timestamps', () => {
+  const fm = read('../src/modules/settings/components/FullmachineTab.vue')
+  const upload = fm.slice(fm.indexOf('async function uploadFullMachine()'), fm.indexOf('async function restoreFullMachine()'))
+  assert.ok(upload.indexOf('earlyUploads = new Map()') >= 0)
+  assert.ok(upload.indexOf('earlyUploads = new Map()') < upload.indexOf('await uploadFullMachineSnapshot('))
+  assert.ok(upload.indexOf('buffered.get(job.id)') > upload.indexOf('fmUploadRows.value = jobs.map('))
+  assert.ok(fm.includes('r.jobId !== p.job_id'), '完成事件只能删除对应 job 的行')
+  assert.ok(!fm.includes('fmUploadRows.value.push('), '迟到的进度不能复活已完成的行')
+})
+
 test('fullmachine upload shows per-destination progress from backup-transfer events', () => {
   const fm = read('../src/modules/settings/components/FullmachineTab.vue')
   assert.ok(fm.includes("listen<TransferProgressEvent>('backup-transfer-progress'"), '上传进度订阅传输事件而非整机进度事件')
