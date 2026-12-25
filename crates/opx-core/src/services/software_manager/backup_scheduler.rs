@@ -24,43 +24,34 @@ fn schedules_path() -> PathBuf {
 }
 
 /// 读取调度配置（installed_id → 分钟间隔；0 表示关闭）
-fn read_schedules() -> HashMap<String, u64> {
+fn read_schedules() -> anyhow::Result<HashMap<String, u64>> {
     let path = schedules_path();
-    if !path.exists() {
-        return HashMap::new();
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|e| anyhow::anyhow!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+        Err(e) => Err(e.into()),
     }
-    std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
 }
 
-/// 保存调度配置
-pub fn write_schedules(schedules: &HashMap<String, u64>) -> anyhow::Result<()> {
-    let path = schedules_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let content = serde_json::to_string_pretty(schedules)?;
-    std::fs::write(&path, content)?;
-    Ok(())
-}
+static SCHEDULE_WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// 设置某实例的定时备份间隔（分钟；0 关闭），返回更新后的完整配置
 pub fn set_schedule(installed_id: &str, minutes: u64) -> anyhow::Result<HashMap<String, u64>> {
-    let mut schedules = read_schedules();
+    let _guard = SCHEDULE_WRITER.lock().unwrap();
+    let mut schedules = read_schedules()?;
     if minutes == 0 {
         schedules.remove(installed_id);
     } else {
         schedules.insert(installed_id.to_string(), minutes);
     }
-    write_schedules(&schedules)?;
+    paths::write_config_atomic(&schedules_path(), &serde_json::to_vec_pretty(&schedules)?)?;
     Ok(schedules)
 }
 
 /// 查询某实例的定时备份间隔（0 = 未启用）
-pub fn get_schedule(installed_id: &str) -> u64 {
-    read_schedules().get(installed_id).copied().unwrap_or(0)
+pub fn get_schedule(installed_id: &str) -> anyhow::Result<u64> {
+    Ok(read_schedules()?.get(installed_id).copied().unwrap_or(0))
 }
 
 /// 判断某实例是否距最新快照超期，应触发备份
@@ -99,7 +90,10 @@ pub async fn run_scheduler(
     tick.tick().await; // 消耗初始化 tick
     loop {
         tick.tick().await;
-        let schedules = read_schedules();
+        let schedules = read_schedules().unwrap_or_else(|e| {
+            tracing::error!(error = %e, "实例备份计划读取失败，跳过本轮实例调度");
+            HashMap::new()
+        });
         // 遍历已装软件，对启用了定时备份且到期的执行 Hot 备份
         for sw in manager.get_installed() {
             let minutes = schedules.get(&sw.id).copied().unwrap_or(0);

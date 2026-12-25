@@ -158,10 +158,14 @@ fn delete_in(dir: &Path, id: &str) -> Result<(), FullMachineError> {
 
 /// 生成不与既有 zip 冲突的 snapshot id（`resolve_snapshot_id` 同款逻辑）。
 pub fn resolve_id(dir: &Path, ts: &str) -> (String, PathBuf) {
+    resolve_unused_id(dir, ts, |_| false)
+}
+
+pub(crate) fn resolve_unused_id(dir: &Path, ts: &str, seen: impl Fn(&str) -> bool) -> (String, PathBuf) {
     let mut id = ts.to_string();
     let mut path = zip_path_in(dir, &id);
     let mut seq = 1u32;
-    while path.exists() {
+    while path.exists() || seen(&id) {
         id = format!("{ts}-{seq}");
         path = zip_path_in(dir, &id);
         seq += 1;
@@ -270,6 +274,10 @@ mod tests {
         std::fs::write(p1, b"x").unwrap();
         let (id2, _) = resolve_id(&d, "20261221_090000");
         assert_eq!(id2, "20261221_090000-1");
+        // 固定时钟，模拟上传成功且本地清理后，同秒生成新基线。
+        std::fs::remove_file(zip_path_in(&d, &id1)).unwrap();
+        let (next, _) = resolve_unused_id(&d, "20261221_090000", |id| id == id1 || id == id2);
+        assert_eq!(next, "20261221_090000-2");
         std::fs::remove_dir_all(&d).unwrap();
     }
 

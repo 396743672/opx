@@ -253,7 +253,8 @@ async function loadSchedule() {
       scheduleValue.value = 1
       scheduleUnit.value = 'hour'
     }
-  } catch {
+  } catch (e) {
+    toast(String(e), 'err')
     scheduleEnabled.value = false
   }
 }
@@ -262,7 +263,8 @@ async function onScheduleChange() {
   try {
     await ops.setBackupSchedule(selectedId.value, minutes)
   } catch (e) {
-    console.error('set backup schedule failed:', e)
+    toast(String(e), 'err')
+    await loadSchedule()
   }
 }
 

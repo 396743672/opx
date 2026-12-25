@@ -55,16 +55,104 @@ fn manifest_path(installed_id: &str) -> PathBuf {
     backups_root(installed_id).join("manifest.json")
 }
 
-fn read_manifest(installed_id: &str) -> Vec<SnapshotMeta> {
-    let p = manifest_path(installed_id);
-    if !p.exists() {
-        return Vec::new();
+fn read_manifest(installed_id: &str) -> anyhow::Result<Vec<SnapshotMeta>> {
+    match fs::read(manifest_path(installed_id)) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
     }
-    let content = match std::fs::read_to_string(&p) {
-        Ok(c) => c,
-        Err(_) => return Vec::new(),
-    };
-    serde_json::from_str(&content).unwrap_or_default()
+}
+
+// 登记、淘汰、下载和手动删除共享同一把短锁；锁不跨越上传或等待网络。
+#[derive(Default)]
+struct Pin {
+    users: usize,
+    deferred: bool,
+}
+
+type Pins = std::collections::HashMap<PathBuf, Pin>;
+static PINS: std::sync::LazyLock<std::sync::Mutex<Pins>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Pins::new()));
+
+pub(crate) struct SnapshotPin {
+    installed_id: String,
+    snapshot_id: String,
+    path: PathBuf,
+}
+
+pub(crate) fn pin_snapshot(installed_id: &str, id: &str) -> anyhow::Result<SnapshotPin> {
+    let mut pins = PINS.lock().unwrap();
+    let path = backups_root(installed_id).join(format!("{id}.zip"));
+    anyhow::ensure!(
+        path.is_file() && read_manifest(installed_id)?.iter().any(|m| m.id == id),
+        "快照不存在: {id}"
+    );
+    pins.entry(path.clone()).or_default().users += 1;
+    Ok(SnapshotPin {
+        installed_id: installed_id.into(),
+        snapshot_id: id.into(),
+        path,
+    })
+}
+
+impl Drop for SnapshotPin {
+    fn drop(&mut self) {
+        let mut pins = PINS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pin) = pins.get_mut(&self.path) else {
+            return;
+        };
+        pin.users -= 1;
+        if pin.users != 0 {
+            return;
+        }
+        let deferred = pin.deferred;
+        pins.remove(&self.path);
+        if deferred && backups_root(&self.installed_id) == self.path.parent().unwrap() {
+            if let Err(e) = delete_locked(&self.installed_id, &self.snapshot_id) {
+                tracing::warn!(error = %e, path = %self.path.display(), "延迟清理快照失败");
+            }
+        }
+    }
+}
+
+/// 先提交含在途条目的完整清单，再淘汰未被占用的文件。
+fn rotate(
+    pins: &mut Pins,
+    installed_id: &str,
+    mut metas: Vec<SnapshotMeta>,
+    keep: usize,
+) -> anyhow::Result<()> {
+    let root = backups_root(installed_id);
+    let cutoff = metas.len().saturating_sub(keep.max(1));
+    let mut dropped = Vec::new();
+    let mut pending = Vec::new();
+    let mut index = 0;
+    metas.retain(|meta| {
+        let old = index < cutoff;
+        index += 1;
+        let path = root.join(format!("{}.zip", meta.id));
+        if pins.contains_key(&path) {
+            pending.push((path, old));
+            true
+        } else if old {
+            dropped.push(path);
+            false
+        } else {
+            true
+        }
+    });
+    write_manifest(installed_id, &metas, metas.len())?;
+    for (path, deferred) in pending {
+        if let Some(pin) = pins.get_mut(&path) {
+            pin.deferred = deferred;
+        }
+    }
+    for path in dropped {
+        if let Err(e) = fs::remove_file(&path) {
+            tracing::warn!(path = %path.display(), error = %e, "清理已淘汰快照失败");
+        }
+    }
+    Ok(())
 }
 
 /// 每实例快照滚动保留数量的默认值（可配置，见 AppSettings.snapshot_keep）
@@ -86,8 +174,7 @@ fn write_manifest(
         metas
     };
     // 原子写：先写同目录临时文件 → fsync → rename 覆盖。
-    // 旧实现直接 `fs::write` 到目标路径，写到一半断电/崩溃会留下半截 JSON，
-    // 而 `read_manifest` 把解析失败当成空列表 → 所有快照记录一次性丢失（zip 还在但查不到）。
+    // 断电或崩溃时保留上一个可读版本。
     let mut candidate = tempfile::NamedTempFile::new_in(dir)?;
     serde_json::to_writer_pretty(candidate.as_file_mut(), kept)?;
     candidate.as_file().sync_all()?;
@@ -268,20 +355,12 @@ pub fn create_snapshot(
         name,
         note,
     };
-    let mut manifest = read_manifest(installed_id);
-    // 预先计算将被滚动淘汰的最旧快照（写 manifest 前先删其 zip，避免孤立文件）
-    let max_keep = max_keep.max(1);
-    let dropped: Vec<String> = if manifest.len() >= max_keep {
-        manifest
-            .iter()
-            .take(manifest.len() - max_keep + 1)
-            .map(|m| m.id.clone())
-            .collect()
-    } else {
-        Vec::new()
-    };
-    manifest.push(meta.clone());
-    if let Err(e) = write_manifest(installed_id, &manifest, max_keep) {
+    let mut pins = PINS.lock().unwrap();
+    let commit = read_manifest(installed_id).and_then(|mut manifest| {
+        manifest.push(meta.clone());
+        rotate(&mut pins, installed_id, manifest, max_keep)
+    });
+    if let Err(e) = commit {
         // 清单没写成功 → 刚落的 zip 不在任何列表里，`resolve_snapshot_id` 又会按 zip 存在
         // 继续顺延，于是它永远查不到也清不掉（孤立快照）。必须回删已落盘的 zip。
         if let Err(rm) = std::fs::remove_file(&zip_path) {
@@ -293,40 +372,78 @@ pub fn create_snapshot(
         }
         return Err(e);
     }
-    // 清理被淘汰快照的 zip 文件（manifest 已由 write_manifest 裁剪保留最近 max_keep 个）
-    for id in dropped {
-        let old_zip = backups_root(installed_id).join(format!("{}.zip", id));
-        if old_zip.exists() {
-            if let Err(e) = std::fs::remove_file(&old_zip) {
-                tracing::warn!(
-                    path = %old_zip.display(),
-                    error = %e,
-                    "旧快照已从清单淘汰但 zip 未删除，文件成为可手工清理的孤立快照"
-                );
-            }
-        }
-    }
     Ok(meta)
 }
 
 /// 列出某实例的全部快照（读 manifest.json）
 pub fn list_snapshots(installed_id: &str) -> anyhow::Result<Vec<SnapshotMeta>> {
-    Ok(read_manifest(installed_id))
+    read_manifest(installed_id)
 }
 
 /// 把一条快照元数据按 id upsert 进 `<backups>/<installed_id>/manifest.json`。
 ///
-/// 远程恢复专用新 API：复用本文件既有 `read_manifest` + `write_manifest`，不复制
-/// manifest 读写逻辑；`create_snapshot` / `restore_snapshot` / `delete_snapshot`
-/// 行为一律不变（04-remote-restore-spec §4.1）。
+/// 与本地创建、删除及在途保护共用清单事务。
 pub fn upsert_snapshot_meta(
     installed_id: &str,
     meta: SnapshotMeta,
     max_keep: usize,
 ) -> anyhow::Result<()> {
-    let mut metas = read_manifest(installed_id);
+    let mut pins = PINS.lock().unwrap();
+    upsert_locked(&mut pins, installed_id, meta, max_keep)
+}
+
+fn upsert_locked(
+    pins: &mut Pins,
+    installed_id: &str,
+    meta: SnapshotMeta,
+    max_keep: usize,
+) -> anyhow::Result<()> {
+    let path = backups_root(installed_id).join(format!("{}.zip", meta.id));
+    anyhow::ensure!(!pins.contains_key(&path), "快照正在上传");
+    let mut metas = read_manifest(installed_id)?;
+    let updating = metas.iter().any(|m| m.id == meta.id);
     upsert_in_vec(&mut metas, meta);
-    write_manifest(installed_id, &metas, max_keep)
+    if updating {
+        // 修改元数据不是新建快照，不借机触发轮换或删除本次刚复用的本地 ZIP。
+        write_manifest(installed_id, &metas, metas.len())
+    } else {
+        rotate(pins, installed_id, metas, max_keep)
+    }
+}
+
+/// 仅新建或复用内容完全一致的 ZIP。清单提交失败只回滚本次新建的文件。
+pub(crate) fn land_download(
+    installed_id: &str,
+    id: &str,
+    candidate: tempfile::NamedTempFile,
+    digest: &str,
+    meta: Option<SnapshotMeta>,
+    keep: usize,
+) -> anyhow::Result<()> {
+    let mut pins = PINS.lock().unwrap();
+    let path = backups_root(installed_id).join(format!("{id}.zip"));
+    anyhow::ensure!(!pins.contains_key(&path), "快照正在上传");
+    let created = match candidate.persist_noclobber(&path) {
+        Ok(_) => true,
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let (previous, _) = crate::services::backup_transfer::integrity::sha256_file(&path)?;
+            anyhow::ensure!(
+                previous.eq_ignore_ascii_case(digest),
+                "本地同名快照内容不同: {id}"
+            );
+            false
+        }
+        Err(e) => return Err(e.error.into()),
+    };
+    if let Some(meta) = meta {
+        if let Err(e) = upsert_locked(&mut pins, installed_id, meta, keep) {
+            if created {
+                fs::remove_file(&path).context("回滚下载文件失败")?;
+            }
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 /// 纯内存 upsert（按 id 去重）；抽出以便并行安全地测幂等性。
@@ -357,7 +474,7 @@ pub fn restore_snapshot(
         }
     }
 
-    let manifest = read_manifest(installed_id);
+    let manifest = read_manifest(installed_id)?;
     let meta = manifest
         .iter()
         .find(|m| m.id == snapshot_id)
@@ -415,8 +532,16 @@ pub fn restore_snapshot(
 pub fn delete_snapshot(
     installed_id: &str,
     snapshot_id: &str,
-    max_keep: usize,
+    _max_keep: usize,
 ) -> anyhow::Result<()> {
+    let pins = PINS.lock().unwrap();
+    let path = backups_root(installed_id).join(format!("{snapshot_id}.zip"));
+    anyhow::ensure!(!pins.contains_key(&path), "快照正在上传");
+    delete_locked(installed_id, snapshot_id)
+}
+
+fn delete_locked(installed_id: &str, snapshot_id: &str) -> anyhow::Result<()> {
+    let mut manifest = read_manifest(installed_id)?;
     // 先删 zip 再写清单：反序（先写清单）一旦 zip 删不掉，就会留下「清单里没有、
     // 文件还在」的孤立快照，永远查不到也清不掉。zip 删不掉就整条失败、清单保持原样，
     // 用户可以重试。
@@ -428,9 +553,8 @@ pub fn delete_snapshot(
             return Err(e).with_context(|| format!("删除快照文件失败: {}", zip_path.display()))
         }
     }
-    let mut manifest = read_manifest(installed_id);
     manifest.retain(|m| m.id != snapshot_id);
-    write_manifest(installed_id, &manifest, max_keep)?;
+    write_manifest(installed_id, &manifest, manifest.len())?;
     Ok(())
 }
 
@@ -933,7 +1057,7 @@ mod tests {
         write_manifest(&id, &first, 5).unwrap();
         write_manifest(&id, &second, 5).unwrap();
         let raw = fs::read_to_string(manifest_path(&id)).unwrap();
-        let got = read_manifest(&id);
+        let got = read_manifest(&id).unwrap();
         let entries: Vec<String> = fs::read_dir(&backups)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -996,12 +1120,12 @@ mod tests {
         fs::write(backups.join("a.zip"), "zip").unwrap();
         delete_snapshot(&id, "a", 5).unwrap();
         assert!(!backups.join("a.zip").exists());
-        assert_eq!(read_manifest(&id).len(), 1);
+        assert_eq!(read_manifest(&id).unwrap().len(), 1);
 
         // zip 删不掉（被同名目录占住）→ 整条失败，清单里那条仍在，用户可重试
         fs::create_dir(backups.join("b.zip")).unwrap();
         assert!(delete_snapshot(&id, "b", 5).is_err());
-        let left = read_manifest(&id);
+        let left = read_manifest(&id).unwrap();
         fs::remove_dir_all(&backups).unwrap();
         assert_eq!(left.len(), 1, "zip 未删成功时不得先改清单");
         assert_eq!(left[0].id, "b");
@@ -1013,7 +1137,7 @@ mod tests {
         let id = format!("__qa_retention_{}", unique_suffix());
         let metas: Vec<SnapshotMeta> = (0..6).map(|i| meta(&format!("s{}", i))).collect();
         write_manifest(&id, &metas, DEFAULT_MAX_SNAPSHOTS).unwrap();
-        let got = read_manifest(&id);
+        let got = read_manifest(&id).unwrap();
         // 清理：避免污染 target 目录下的数据目录
         let _ = fs::remove_dir_all(data_dir().join("backups").join(&id));
         assert!(
@@ -1029,7 +1153,7 @@ mod tests {
         let id = format!("__qa_retention_cfg_{}", unique_suffix());
         let metas: Vec<SnapshotMeta> = (0..6).map(|i| meta(&format!("s{}", i))).collect();
         write_manifest(&id, &metas, 10).unwrap();
-        let got = read_manifest(&id);
+        let got = read_manifest(&id).unwrap();
         let _ = fs::remove_dir_all(data_dir().join("backups").join(&id));
         assert_eq!(got.len(), 6, "max_keep=10 时 6 条应全部保留");
     }

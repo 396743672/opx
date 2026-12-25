@@ -62,6 +62,7 @@
             <label v-else class="field">
               <span class="field-label">{{ $t('backupTransferRemoteBase') }}</span>
               <input v-model="draft.remote_base" class="input mono" @blur="remoteTouched = true" />
+              <span v-if="draft.kind === 'local_dir'" class="hint">{{ $t('backupTransferLocalPathHint') }}</span>
               <span v-if="remoteError" class="field-error">{{ remoteError }}</span>
             </label>
 
@@ -96,6 +97,7 @@
             <label class="field">
               <span class="field-label">{{ $t('keepCount') }}</span>
               <input v-model.number="draft.keep_count" type="number" min="1" max="100" class="input small" />
+              <small v-if="!validKeep" class="field-error">{{ $t('backupTransferInvalidPolicy') }} (1–100)</small>
             </label>
 
             <label v-if="needsInternalAck" class="chk-block">
@@ -411,14 +413,15 @@ const templateError = computed(() => {
 const nameError = computed(() => (nameTouched.value && !draft.name.trim() ? t('backupTransferNameRequired') : ''))
 const remoteError = computed(() => (remoteTouched.value && !draft.remote_base.trim() ? t('backupTransferRemoteRequired') : ''))
 const needsInternalAck = computed(() => /^https?:\/\//i.test(draft.remote_base.trim()) && internalHost(draft.remote_base))
-const canTest = computed(() => !!draft.remote_base.trim() && templateCheck.value.ok)
+const validKeep = computed(() => Number.isInteger(draft.keep_count) && draft.keep_count >= 1 && draft.keep_count <= 100)
+const canTest = computed(() => validKeep.value && !!draft.remote_base.trim() && templateCheck.value.ok)
 const canNext = computed(() => {
   if (step.value === 1) return !!draft.name.trim() && KIND_OPTIONS.some((k) => k.value === draft.kind && k.enabled)
-  if (step.value === 2) return !!draft.remote_base.trim() && templateCheck.value.ok && (!needsInternalAck.value || internalAck.value)
+  if (step.value === 2) return canTest.value && (!needsInternalAck.value || internalAck.value)
   if (step.value === 3) return !props.degraded || degradeAck.value
   return true
 })
-const canSave = computed(() => canNext.value && !!draft.name.trim() && !!draft.remote_base.trim() && templateCheck.value.ok)
+const canSave = computed(() => canNext.value && !!draft.name.trim() && canTest.value)
 
 function internalHost(raw: string): boolean {
   const m = raw.match(/^https?:\/\/([^/:]+)/i)

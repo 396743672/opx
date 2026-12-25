@@ -190,8 +190,10 @@ impl SoftwareManager {
             if self.is_installing(&source.key, &source.version) {
                 anyhow::bail!("版本切换中，暂时无法卸载");
             }
-            removed = installed.software.remove(pos);
-            Self::save_installed_list(&installed)?;
+            let mut next = installed.clone();
+            removed = next.software.remove(pos);
+            Self::save_installed_list(&next)?;
+            *installed = next;
         } // 写锁在此释放
 
         // 删除安装目录（锁已释放）
@@ -242,10 +244,11 @@ impl SoftwareManager {
     }
 
     fn save_installed_list_to(path: &Path, list: &InstalledSoftwareList) -> Result<()> {
-        let content = serde_json::to_string_pretty(list)?;
-        // 写后即收紧权限；installed.json 会被反复重写（每次启停/安装卸载），
-        // write_file_restricted 内部先清只读位，避免 P2-6 只读位阻断覆盖写。
-        crate::utils::paths::write_file_restricted(path, content)?;
+        let parent = path.parent().ok_or_else(|| anyhow::anyhow!("安装清单路径无效"))?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer_pretty(&mut tmp, list)?;
+        tmp.as_file().sync_all()?;
+        paths::persist_file_restricted(tmp, path)?;
         Ok(())
     }
 

@@ -75,11 +75,11 @@ pub(crate) async fn run_job(
                 .lock()
                 .await
                 .get(job_id)
-                .map(|j| (j.snapshot_id.clone(), j.package_kind));
+                .cloned();
             // 整机基线：全部目的地上传成功后自动清理本地基线——必须在 emit_completed
             // 之前做完，否则前端收到完成事件后刷新列表仍会看到已删的基线。
-            if let Some((snap_id, PackageKind::FullMachine)) = &finished {
-                crate::services::fullmachine::upload::cleanup_after_upload(svc, snap_id).await;
+            if let Some(job) = finished.as_ref().filter(|j| j.package_kind == PackageKind::FullMachine) {
+                crate::services::fullmachine::upload::cleanup_after_upload(svc, &job.snapshot_id).await;
             }
             emit_completed(
                 svc.inner.sink.as_ref(),
@@ -87,12 +87,13 @@ pub(crate) async fn run_job(
                     job_id: job_id.to_string(),
                     status: "Succeeded".into(),
                     destination_id: dest.id.clone(),
-                    snapshot_id: finished.as_ref().map(|(s, _)| s.clone()).unwrap_or_default(),
+                    snapshot_id: finished.as_ref().map(|j| j.snapshot_id.clone()).unwrap_or_default(),
                     error_code: None,
                 },
             );
             // 重复快照查 state 命中 Succeeded 跳过（§5.2）；保留策略删失败告警不回滚上传
-            if let Err(e) = backend.apply_retention(dest, cred.as_ref(), dest.keep_count).await {
+            let Some(job) = finished else { return };
+            if let Err(e) = backend.retain_after_upload(dest, cred.as_ref(), &job).await {
                 tracing::warn!(dest_id = %dest.id, error = %e.detail(), "远端保留策略失败（上传已成功）");
             }
         }
@@ -120,6 +121,8 @@ async fn attempt_upload(
     backend: &dyn TransferBackend,
     cancel: &CancellationToken,
 ) -> Result<Option<Secret>, TransferError> {
+    super::validate_keep(dest.keep_count)?;
+    super::validate_remote_base(dest)?;
     let mut job = svc.get_job(job_id).await?;
     let cred = resolve_cred(svc, dest)?;
     let local = job_zip_path(&job);

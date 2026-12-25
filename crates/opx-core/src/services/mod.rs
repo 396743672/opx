@@ -27,6 +27,7 @@
 //!   解除「事件产出方反向依赖 opx-http」的死锁。
 
 pub mod acme;
+mod app_directory;
 pub mod autostart;
 pub mod backup_transfer;
 pub mod ddns;

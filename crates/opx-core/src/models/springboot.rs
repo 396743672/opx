@@ -206,6 +206,13 @@ pub struct CreateAppParams {
     pub actuator_password: Option<String>,
 }
 
+// 字段缺省由 default 返回 None；显式 null 则经此函数产生 Some(None)。
+fn nullable_update<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateAppParams {
     pub name: Option<String>,
@@ -214,12 +221,14 @@ pub struct UpdateAppParams {
     pub program_args: Option<Vec<String>>,
     pub profile: Option<String>,
     pub env_vars: Option<Vec<(String, String)>>,
-    pub port: Option<u16>,
+    #[serde(default, deserialize_with = "nullable_update", skip_serializing_if = "Option::is_none")]
+    pub port: Option<Option<u16>>,
     pub log_path: Option<String>,
     pub dependencies: Option<Vec<String>>,
     pub auto_start: Option<bool>,
     pub startup_order: Option<u32>,
     pub auto_restart: Option<bool>,
+    #[serde(default, deserialize_with = "nullable_update", skip_serializing_if = "Option::is_none")]
     pub group: Option<Option<String>>,
     pub jdk_type: Option<String>,
     pub stop_timeout_secs: Option<u64>,

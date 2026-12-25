@@ -26,7 +26,14 @@ pub use service::TransferService;
 
 use model::Destination;
 
-/// 校验远端根路径（§8.1）：本地目录目标先 resolve_data_path，再查 `..` 逃逸；
+pub(crate) fn validate_keep(keep: usize) -> Result<(), TransferError> {
+    if !(1..=100).contains(&keep) {
+        return Err(TransferError::InvalidPolicy("keep_count: 1..=100".into()));
+    }
+    Ok(())
+}
+
+/// 校验远端根路径：本地目录不得位于 OPX 采集范围内或包含该范围。
 /// WebDAV/SFTP 只查协议白名单与 `..`（协议专属校验在 backend 内）。
 pub fn validate_remote_base(dest: &Destination) -> Result<(), TransferError> {
     if dest.remote_base.is_empty() {
@@ -34,11 +41,7 @@ pub fn validate_remote_base(dest: &Destination) -> Result<(), TransferError> {
     }
     match dest.kind {
         model::DestinationKind::LocalDir => {
-            let resolved = crate::utils::paths::resolve_data_path(&dest.remote_base);
-            let s = resolved.to_string_lossy();
-            if s.contains("..") {
-                return Err(TransferError::InvalidPath("path traversal".into()));
-            }
+            backends::local_dir::resolved_base(dest)?;
         }
         model::DestinationKind::Webdav => {
             if !(dest.remote_base.starts_with("https://") || dest.remote_base.starts_with("http://")) {
@@ -91,7 +94,7 @@ mod tests {
     #[test]
     fn validate_remote_base_rules() {
         assert!(validate_remote_base(&dest("", DestinationKind::LocalDir)).is_err());
-        assert!(validate_remote_base(&dest("/ok/path", DestinationKind::LocalDir)).is_ok());
+        assert!(validate_remote_base(&dest(&tempfile::tempdir().unwrap().path().to_string_lossy(), DestinationKind::LocalDir)).is_ok());
         assert!(validate_remote_base(&dest("../escape", DestinationKind::LocalDir)).is_err());
         assert!(validate_remote_base(&dest("ftp://x", DestinationKind::Webdav)).is_err());
         assert!(validate_remote_base(&dest("https://nas/dav", DestinationKind::Webdav)).is_ok());

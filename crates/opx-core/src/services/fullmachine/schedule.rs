@@ -73,6 +73,7 @@ pub fn save(s: &FullMachineSchedule) -> Result<FullMachineSchedule, FullMachineE
         .map_err(|e| FullMachineError::Io(format!("serialize schedule: {e}")))?;
     paths::write_file_restricted(&p, content.as_bytes())
         .map_err(|e| FullMachineError::Io(format!("write schedule: {e}")))?;
+    if !s.enabled && pending_path().exists() { write_pending(&Pending::new())?; }
     Ok(s.clone())
 }
 
@@ -91,21 +92,94 @@ pub fn should_run(latest_created_at: Option<&str>, interval_hours: u64, now: chr
     elapsed_hours >= interval_hours as i64
 }
 
+// 只登记调度器生成的基线，不把同目录下的手动快照当作待上传项。
+// enqueue_upload 整批登记；若登记后进程崩溃，则以持久化任务记录为准。
+type Pending = std::collections::BTreeMap<String, Vec<String>>;
+
+fn pending_path() -> PathBuf {
+    super::manifest::fullmachine_dir().join("pending-uploads.json")
+}
+
+fn read_pending() -> Result<Pending, FullMachineError> {
+    match std::fs::read(pending_path()) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|e| FullMachineError::Io(format!("parse pending uploads: {e}"))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Pending::new()),
+        Err(e) => Err(FullMachineError::Io(format!("read pending uploads: {e}"))),
+    }
+}
+
+fn write_pending(pending: &Pending) -> Result<(), FullMachineError> {
+    let bytes = serde_json::to_vec(pending).map_err(|e| FullMachineError::Io(e.to_string()))?;
+    paths::write_config_atomic(&pending_path(), &bytes)
+        .map_err(|e| FullMachineError::Io(format!("write pending uploads: {e}")))
+}
+
+async fn retry_pending(
+    transfer: &crate::services::backup_transfer::TransferService,
+    schedule: &FullMachineSchedule,
+    pending: &mut Pending,
+) -> Result<(), FullMachineError> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let jobs = transfer
+        .inner
+        .state
+        .lock()
+        .await
+        .list(Some(super::model::FULLMACHINE_SENTINEL_ID));
+    let mut error = None;
+    let before = pending.clone();
+    for (id, targets) in &before {
+        let remaining: Vec<_> = targets
+            .iter()
+            .filter(|dest| {
+                schedule.dest_ids.contains(dest)
+                    && !jobs
+                        .iter()
+                        .any(|j| j.snapshot_id == *id && j.destination_id == **dest)
+            })
+            .cloned()
+            .collect();
+        if !remaining.is_empty()
+            && super::manifest::find_by_id(id).is_some()
+            && super::manifest::zip_path(id).is_file()
+        {
+            if let Err(e) = super::upload::enqueue_upload(transfer, id, &remaining).await {
+                pending.insert(id.clone(), remaining);
+                error = Some(e);
+                continue;
+            }
+        }
+        pending.remove(id);
+    }
+    if *pending != before {
+        write_pending(pending)?;
+    }
+    error.map_or(Ok(()), Err)
+}
+
 /// 每个调度 tick 最多执行一次；没有用户确认时绝不自动停止正在运行的服务。
 pub async fn run_due(
     transfer: &crate::services::backup_transfer::TransferService,
     opx_version: &'static str,
 ) -> Result<(), FullMachineError> {
+    static TICK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _tick = TICK.lock().await;
     let schedule = load()?;
     if !schedule.enabled { return Ok(()); }
+    let mut pending = read_pending()?;
+    let retry = retry_pending(transfer, &schedule, &mut pending).await;
     let uploaded = transfer.inner.state.lock().await.latest_uploaded_baseline();
     let local = super::manifest::read_manifest().iter()
         .filter_map(|meta| chrono::DateTime::parse_from_rfc3339(&meta.created_at).ok())
         .max().map(|date| date.with_timezone(&chrono::Utc));
     let latest = local.max(uploaded).map(|date| date.to_rfc3339());
     if !should_run(latest.as_deref(), schedule.interval_hours, chrono::Utc::now()) {
-        return Ok(());
+        return retry;
     }
+    // 旧任务入队失败不能阻塞下一周期的本地生产。
     let guard = super::try_acquire("scheduled")?;
     let manager = transfer.inner.manager.clone();
     let worker = transfer.clone();
@@ -126,8 +200,12 @@ pub async fn run_due(
     }).await.map_err(|e| FullMachineError::PackFailed(format!("schedule worker: {e}")))??;
     if let Some(meta) = created {
         tracing::info!(snapshot_id = %meta.id, "定时整机备份完成");
-        if !schedule.dest_ids.is_empty() {
+        if !schedule.dest_ids.is_empty() && load()? == schedule {
+            pending.insert(meta.id.clone(), schedule.dest_ids.clone());
+            write_pending(&pending)?;
             super::upload::enqueue_upload(transfer, &meta.id, &schedule.dest_ids).await?;
+            pending.remove(&meta.id);
+            write_pending(&pending)?;
         }
     }
     Ok(())

@@ -1701,7 +1701,7 @@ pub async fn set_backup_schedule(
 /// 查询某实例的定时备份间隔（分钟；0 表示未启用）
 #[tauri::command]
 pub async fn get_backup_schedule(installed_id: String) -> Result<u64, String> {
-    Ok(backup_scheduler::get_schedule(&installed_id))
+    backup_scheduler::get_schedule(&installed_id).map_err(|e| e.to_string())
 }
 
 /// 一键重置（对每个 data_dir 重建空态，含护栏）

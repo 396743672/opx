@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::models::springboot::{AppGroup, AppStatus, CreateAppParams, SpringBootApp, SpringBootStore, UpdateAppParams};
 use crate::utils::paths;
-use crate::services::springboot_credentials;
+use crate::services::{app_directory, springboot_credentials};
 
 pub struct SpringBootManager {
     store: RwLock<SpringBootStore>,
@@ -101,23 +101,49 @@ impl SpringBootManager {
         }
     }
 
-    pub fn create_app(&self, params: CreateAppParams) -> Result<SpringBootApp> {
+    /// 删除、换包和旧包导入都必须使用登记的实际目录，不按显示名推算。
+    pub fn exclusive_directory(&self, id: &str) -> Result<std::path::PathBuf> {
+        let store = self.store.read().unwrap();
+        Self::checked_dir(&store, id)
+    }
+
+    fn checked_dir(store: &SpringBootStore, id: &str) -> Result<std::path::PathBuf> {
+        let app = store
+            .applications
+            .iter()
+            .find(|a| a.id == id)
+            .ok_or_else(|| anyhow::anyhow!("未找到应用: {id}"))?;
+        app_directory::exclusive(
+            &paths::data_dir(),
+            "springboot",
+            &app.jar_path,
+            store
+                .applications
+                .iter()
+                .filter(|a| a.id != id)
+                .map(|a| a.jar_path.as_str()),
+        )
+    }
+
+    pub fn create_app(&self, mut params: CreateAppParams) -> Result<SpringBootApp> {
+        let mut store = self.store.write().unwrap();
+        params.name = app_directory::name(&params.name)?;
+        anyhow::ensure!(!store.applications.iter().any(|a| app_directory::same_name(&a.name, &params.name)), "应用名称已存在");
         let src = std::path::Path::new(&params.jar_path);
         if !src.exists() {
             anyhow::bail!("JAR 文件不存在: {}", params.jar_path);
         }
-        // ponytail: 复制 JAR 到数据目录，不原地运行
-        let app_dir = paths::data_dir().join("springboot").join(&params.name);
-        std::fs::create_dir_all(&app_dir)?;
-        let target_jar = app_dir.join("app.jar");
-        // 覆盖前先放开旧文件权限：上传暂存件可能带只读位/0600，`fs::copy` 会连带继承，
-        // 之后再换包就会 `Permission denied`（Windows 只读属性 / Unix 0444）。
-        paths::relax_file_permissions(&target_jar);
+        if params.actuator_password.as_deref().is_some_and(|password| !password.is_empty())
+            && params.actuator_username.trim().is_empty()
+        {
+            anyhow::bail!("配置 Actuator 密码时必须同时填写用户名");
+        }
+        let id = Uuid::new_v4().to_string();
+        let dir = app_directory::allocate(&paths::data_dir().join("springboot"), &id)?;
+        let target_jar = dir.path().join("app.jar");
         std::fs::copy(src, &target_jar)?;
-        // jar 不是敏感文件：统一 0644，保证 java 进程可读、后续换包可覆盖
         paths::relax_file_permissions(&target_jar);
-        // ponytail: 存相对路径 springboot/{name}/app.jar，避免 data_dir 绝对路径写死
-        let jar_path = format!("springboot/{}/app.jar", params.name);
+        let jar_path = format!("springboot/{id}/app.jar");
 
         let version = read_jar_version(
             &paths::data_dir().join(&jar_path).to_string_lossy().to_string()
@@ -128,7 +154,7 @@ impl SpringBootManager {
         );
         // ponytail: 日志在 JAR 同级的 logs/ 目录下
         let log_path = if params.log_path.is_empty() {
-            format!("springboot/{}/logs/console.log", params.name)
+            format!("springboot/{id}/logs/console.log")
         } else {
             Self::relativize_data_path(&params.log_path)
         };
@@ -136,13 +162,8 @@ impl SpringBootManager {
         let port = params.port.or_else(|| read_port_from_jar(
             &paths::data_dir().join(&jar_path).to_string_lossy().to_string()
         ));
-        if params.actuator_password.as_deref().is_some_and(|password| !password.is_empty())
-            && params.actuator_username.trim().is_empty()
-        {
-            anyhow::bail!("配置 Actuator 密码时必须同时填写用户名");
-        }
         let app = SpringBootApp {
-            id: Uuid::new_v4().to_string(),
+            id,
             name: params.name,
             jar_path,
             version,
@@ -179,11 +200,18 @@ impl SpringBootManager {
         }
         let mut app_clone = app.clone();
         app_clone.actuator_password_set = springboot_credentials::has_password(&app.id);
-        {
-            let mut store = self.store.write().unwrap();
-            store.applications.push(app);
-            Self::save_store(&store)?;
+        let mut candidate = store.clone();
+        candidate.applications.push(app);
+        if let Err(e) = Self::save_store(&candidate) {
+            if params.actuator_password.as_deref().is_some_and(|p| !p.is_empty()) {
+                if let Err(err) = springboot_credentials::clear_password(&app_clone.id) {
+                    tracing::warn!(error = %err, "回滚新应用凭据失败");
+                }
+            }
+            return Err(e);
         }
+        let _ = dir.keep();
+        *store = candidate;
         Ok(app_clone)
     }
 
@@ -220,13 +248,18 @@ impl SpringBootManager {
             anyhow::bail!("配置 Actuator 密码时必须同时填写用户名");
         }
 
-        if let Some(v) = params.name { app.name = v; }
+        if let Some(v) = params.name {
+            let name = app_directory::name(&v)?;
+            anyhow::ensure!(!store.applications.iter().any(|a| a.id != id && app_directory::same_name(&a.name, &name)), "应用名称已存在");
+            if name != app.name { Self::checked_dir(&store, id)?; }
+            app.name = name;
+        }
         if let Some(v) = params.jdk_installed_id { app.jdk_installed_id = v; }
         if let Some(v) = params.jvm_opts { app.jvm_opts = v; }
         if let Some(v) = params.program_args { app.program_args = v; }
         if let Some(v) = params.profile { app.profile = v; }
         if let Some(v) = params.env_vars { app.env_vars = v; }
-        if let Some(v) = params.port { app.port = Some(v); }
+        if let Some(v) = params.port { app.port = v; }
         if let Some(v) = params.log_path {
             // ponytail: 若 log_path 在 data_dir 下则存相对路径，避免绝对路径写死
             app.log_path = Self::relativize_data_path(&v);
@@ -268,14 +301,13 @@ impl SpringBootManager {
         if matches!(app.status, AppStatus::Running | AppStatus::Starting) {
             anyhow::bail!("运行中的应用不可删除");
         }
-        let app_name = app.name.clone();
-        let app_id = app.id.clone();
-        springboot_credentials::clear_password(&app_id).map_err(|e| anyhow::anyhow!(e))?;
-        store.applications.remove(pos);
-        // ponytail: 删除应用目录（jar/logs/config等）
-        let app_dir = paths::data_dir().join("springboot").join(&app_name);
-        let _ = std::fs::remove_dir_all(&app_dir);
-        Self::save_store(&store)?;
+        let app_dir = Self::checked_dir(&store, id)?;
+        let mut candidate = store.clone();
+        candidate.applications.remove(pos);
+        Self::save_store(&candidate)?;
+        *store = candidate;
+        springboot_credentials::clear_password(id).map_err(|e| anyhow::anyhow!(e))?;
+        if app_dir.exists() { std::fs::remove_dir_all(&app_dir)?; }
         Ok(())
     }
 
@@ -377,7 +409,7 @@ impl SpringBootManager {
             std::fs::create_dir_all(parent)?;
         }
         let content = serde_json::to_string_pretty(store)?;
-        std::fs::write(&path, content)?;
+        paths::write_config_atomic(&path, content.as_bytes())?;
         Ok(())
     }
 }

@@ -1502,6 +1502,7 @@ export default {
   backupTransferKindSmb: 'SMB',
   backupTransferKindCloudApi: 'Cloud drive',
   backupTransferNameRequired: 'Enter a destination name',
+  backupTransferLocalPathHint: 'Use the absolute path of a dedicated backup folder outside OPX, not a drive root.',
   backupTransferRemoteRequired: 'Enter a target address',
   backupTransferInvalidTemplateEmpty: 'The template cannot be empty — choose Default to restore the classic layout',
   backupTransferInvalidTemplateUnknown: 'Path template has an unknown variable',

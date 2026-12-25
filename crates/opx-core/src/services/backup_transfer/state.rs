@@ -98,6 +98,11 @@ impl TransferState {
         Ok(())
     }
 
+    pub(crate) fn baseline_seen(&self, snapshot_id: &str) -> bool {
+        self.jobs.values().any(|j| j.package_kind == super::model::PackageKind::FullMachine
+            && j.snapshot_id == snapshot_id)
+    }
+
     pub(crate) fn fullmachine_in_use(&self, snapshot_id: &str) -> bool {
         self.jobs.values().any(|j| {
             j.package_kind == super::model::PackageKind::FullMachine
@@ -149,12 +154,13 @@ impl TransferState {
     }
 
     /// 幂等键命中：同 (installed_id, snapshot_id, destination_id) 已 Succeeded/Skipped → 跳过。
-    pub fn find_finished(&self, installed_id: &str, snapshot_id: &str, dest_id: &str) -> Option<&TransferJob> {
+    pub fn find_finished(&self, installed_id: &str, snapshot_id: &str, dest_id: &str, location: &str) -> Option<&TransferJob> {
         self.jobs.values().find(|j| {
             j.package_kind == super::model::PackageKind::Instance
                 && j.installed_id == installed_id
                 && j.snapshot_id == snapshot_id
                 && j.destination_id == dest_id
+                && j.location_key.as_deref() == Some(location)
                 && matches!(
                     j.status,
                     super::model::JobStatus::Succeeded | super::model::JobStatus::Skipped
@@ -163,12 +169,13 @@ impl TransferState {
     }
 
     /// 同 key 存在未终态 job（Queued/Running）→ 返回既有 job（并发去重）。
-    pub fn find_inflight(&self, installed_id: &str, snapshot_id: &str, dest_id: &str) -> Option<&TransferJob> {
+    pub fn find_inflight(&self, installed_id: &str, snapshot_id: &str, dest_id: &str, location: &str) -> Option<&TransferJob> {
         self.jobs.values().find(|j| {
             j.package_kind == super::model::PackageKind::Instance
                 && j.installed_id == installed_id
                 && j.snapshot_id == snapshot_id
                 && j.destination_id == dest_id
+                && j.location_key.as_deref() == Some(location)
                 && matches!(
                     j.status,
                     super::model::JobStatus::Queued | super::model::JobStatus::Running
@@ -299,6 +306,7 @@ mod tests {
             destination_id: dest.into(), source_key: "nginx".into(),
             software_name: "nginx".into(), software_version: "1.24".into(),
             snapshot_created_at: "2026-12-17T09:31:04+08:00".into(),
+            location_key: Some("location".into()),
             remote_path: Some(RemotePath {
                 template: "x".into(), dir: "nginx/i/".into(), filename: "s.zip".into(),
             }),
@@ -316,7 +324,7 @@ mod tests {
         st.jobs.insert(active.id.clone(), active);
         st.jobs.insert("ok".into(), job("ok", "s2", "disk", JobStatus::Succeeded));
         assert!(st.fullmachine_in_use("s1"));
-        assert!(st.find_inflight("i", "s1", "disk").is_none());
+        assert!(st.find_inflight("i", "s1", "disk", "location").is_none());
         assert!(st.cancel_interrupted());
         assert!(!st.fullmachine_in_use("s1"));
         assert_eq!(st.get("upload").unwrap().bytes_sent, 42);
@@ -331,12 +339,12 @@ mod tests {
         let mut st = TransferState::default();
         st.jobs.insert("j1".into(), job("j1", "s1", "d1", JobStatus::Succeeded));
         st.jobs.insert("j2".into(), job("j2", "s2", "d2", JobStatus::Running));
-        assert!(st.find_finished("i", "s1", "d1").is_some(), "已成功 → 跳过");
-        assert!(st.find_finished("i", "s2", "d2").is_none(), "Running 不算终态");
-        assert!(st.find_inflight("i", "s2", "d2").is_some(), "运行中 → 并发去重");
-        assert!(st.find_inflight("i", "s1", "d1").is_none());
-        assert!(st.find_finished("other", "s1", "d1").is_none());
-        assert!(st.find_inflight("other", "s2", "d2").is_none());
+        assert!(st.find_finished("i", "s1", "d1", "location").is_some(), "已成功 → 跳过");
+        assert!(st.find_finished("i", "s2", "d2", "location").is_none(), "Running 不算终态");
+        assert!(st.find_inflight("i", "s2", "d2", "location").is_some(), "运行中 → 并发去重");
+        assert!(st.find_inflight("i", "s1", "d1", "location").is_none());
+        assert!(st.find_finished("other", "s1", "d1", "location").is_none());
+        assert!(st.find_inflight("other", "s2", "d2", "location").is_none());
     }
 
     #[test]

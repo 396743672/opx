@@ -362,6 +362,21 @@ pub fn persist_file_restricted(
     result.map_err(|e| e.error)
 }
 
+/// 普通配置用同目录临时文件提交；不解除用户设置的只读保护。
+pub fn write_config_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    fs::create_dir_all(parent)?;
+    if fs::metadata(path).is_ok_and(|m| m.permissions().readonly()) {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
 /// 原子替换配置类文件，**保留目标原有的只读保护状态**（仅 Windows 有该属性）。
 ///
 /// 顺序：记录目标只读位 → 清除（NTFS 只读属性会让 rename 覆盖被拒）→ `persist`

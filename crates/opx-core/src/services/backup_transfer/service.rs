@@ -156,19 +156,22 @@ impl TransferService {
         {
             return Err(TransferError::UnknownKind(dest.kind.as_str().to_string()));
         }
+        super::validate_keep(dest.keep_count)?;
         super::validate_remote_base(&dest)?;
         super::validate_template(&dest.path_template)?;
         dest.updated_at = now_rfc3339();
         if dest.created_at.is_empty() {
             dest.created_at = dest.updated_at.clone();
         }
-        let mut cfg = self.inner.config.lock().await;
+        let mut current = self.inner.config.lock().await;
+        let mut cfg = current.clone();
         if let Some(slot) = cfg.items.iter_mut().find(|d| d.id == dest.id) {
             *slot = dest.clone();
         } else {
             cfg.items.push(dest.clone());
         }
         super::config::save_config(&cfg)?;
+        *current = cfg;
         Ok(dest)
     }
 
@@ -192,12 +195,14 @@ impl TransferService {
     }
 
     pub async fn delete_destination(&self, id: &str) -> Result<(), TransferError> {
-        let mut cfg = self.inner.config.lock().await;
+        let mut current = self.inner.config.lock().await;
+        let mut cfg = current.clone();
         if let Some(d) = cfg.items.iter_mut().find(|d| d.id == id) {
             d.deleted_at = Some(now_rfc3339()); // 软删，永不物理删
             d.enabled = false;
         }
         super::config::save_config(&cfg)?;
+        *current = cfg;
         Ok(())
     }
 
@@ -215,7 +220,8 @@ impl TransferService {
         dest_ids: &[String],
         enabled: bool,
     ) -> Result<(), TransferError> {
-        let mut cfg = self.inner.config.lock().await;
+        let mut current = self.inner.config.lock().await;
+        let mut cfg = current.clone();
         for d in cfg.items.iter_mut().filter(|d| dest_ids.contains(&d.id)) {
             if enabled {
                 d.auto_upload = true;
@@ -233,6 +239,7 @@ impl TransferService {
             d.updated_at = now_rfc3339();
         }
         super::config::save_config(&cfg)?;
+        *current = cfg;
         Ok(())
     }
 
@@ -254,10 +261,12 @@ impl TransferService {
         let result = self.inner.credentials.set(dest_id, &s);
         s.zeroize();
         let backend = result.map_err(|e| cred_error(dest_id, e))?;
-        if let Ok(mut cfg) = self.inner.config.try_lock() {
+        if let Ok(mut current) = self.inner.config.try_lock() {
+            let mut cfg = current.clone();
             if let Some(d) = cfg.items.iter_mut().find(|d| d.id == dest_id) {
                 d.credential_backend_hint = Some(backend);
-                let _ = super::config::save_config(&cfg);
+                super::config::save_config(&cfg)?;
+                *current = cfg;
             }
         }
         Ok(backend)
@@ -298,10 +307,12 @@ impl TransferService {
         };
         let backend = self.baidu_store_cred(dest_id, &cred)?;
         {
-            let mut cfg = self.inner.config.lock().await;
+            let mut current = self.inner.config.lock().await;
+            let mut cfg = current.clone();
             if let Some(d) = cfg.items.iter_mut().find(|d| d.id == dest_id) {
                 d.credential_backend_hint = Some(backend);
-                let _ = super::config::save_config(&cfg);
+                super::config::save_config(&cfg)?;
+                *current = cfg;
             }
         }
         self.inner
@@ -483,14 +494,17 @@ impl TransferService {
         version: &str,
         dest: &Destination,
     ) -> Result<TransferJob, TransferError> {
+        super::validate_keep(dest.keep_count)?;
+        super::validate_remote_base(dest)?;
+        let location = dest.location_key()?;
         // 同一临界区内完成去重和登记，避免两个调用同时通过检查。
         let mut state = self.inner.state.lock().await;
-        if let Some(existing) = state.find_finished(installed_id, &meta.id, &dest.id) {
+        if let Some(existing) = state.find_finished(installed_id, &meta.id, &dest.id, &location) {
             let mut skipped = existing.clone();
             skipped.status = JobStatus::Skipped;
             return Ok(skipped); // 幂等：Succeeded/Skipped 命中
         }
-        if let Some(existing) = state.find_inflight(installed_id, &meta.id, &dest.id) {
+        if let Some(existing) = state.find_inflight(installed_id, &meta.id, &dest.id, &location) {
             return Ok(existing.clone()); // 并发去重
         }
 
@@ -515,6 +529,7 @@ impl TransferService {
             software_name: name.to_string(),
             software_version: version.to_string(),
             snapshot_created_at: meta.created_at.clone(),
+            location_key: Some(location),
             remote_path: Some(remote),
             status: JobStatus::Queued,
             package_kind: PackageKind::Instance,
@@ -525,6 +540,7 @@ impl TransferService {
             created_at: now,
             finished_at: None,
         };
+        let pin = crate::services::software_manager::backup::pin_snapshot(installed_id, &meta.id)?;
         state.upsert(&job)?;
 
         let cancel = CancellationToken::new();
@@ -537,6 +553,7 @@ impl TransferService {
         let job_id = job.id.clone();
         let dest_clone = dest.clone();
         tokio::spawn(async move {
+            let _pin = pin;
             super::runner::run_job(&svc, &job_id, &dest_clone, cancel).await;
         });
 
@@ -598,11 +615,17 @@ impl TransferService {
             .await
             .items
             .iter()
-            .find(|d| d.id == old.destination_id)
+            .find(|d| d.id == old.destination_id && d.enabled && d.deleted_at.is_none())
             .cloned()
             .ok_or(TransferError::NoDestination)?;
 
         let now = now_rfc3339();
+        super::validate_keep(dest.keep_count)?;
+        super::validate_remote_base(&dest)?;
+        let location = dest.location_key()?;
+        if old.location_key.as_ref().is_some_and(|key| key != &location) {
+            return Err(TransferError::InvalidState("destination changed; enqueue a new upload".into()));
+        }
         let new_job = TransferJob {
             id: new_id(),
             snapshot_id: old.snapshot_id.clone(),
@@ -612,6 +635,7 @@ impl TransferService {
             software_name: old.software_name.clone(),
             software_version: old.software_version.clone(),
             snapshot_created_at: old.snapshot_created_at.clone(),
+            location_key: Some(location.clone()),
             remote_path: old.remote_path.clone(),
             status: JobStatus::Queued,
             package_kind: old.package_kind, // 整机 job 重试保持类型
@@ -622,10 +646,16 @@ impl TransferService {
             created_at: now,
             finished_at: None,
         };
+        let pin = if new_job.package_kind == PackageKind::Instance {
+            Some(crate::services::software_manager::backup::pin_snapshot(&new_job.installed_id, &new_job.snapshot_id)?)
+        } else { None };
         {
             let mut state = self.inner.state.lock().await;
             if new_job.package_kind == PackageKind::FullMachine && state.fullmachine_in_use(&new_job.snapshot_id) {
                 return Err(TransferError::InvalidState("upload in progress".into()));
+            }
+            if let Some(active) = state.find_inflight(&new_job.installed_id, &new_job.snapshot_id, &dest.id, &location) {
+                return Ok(active.clone());
             }
             state.upsert(&new_job)?;
         }
@@ -639,6 +669,7 @@ impl TransferService {
         let jid = new_job.id.clone();
         let d = dest.clone();
         tokio::spawn(async move {
+            let _pin = pin;
             super::runner::run_job(&svc, &jid, &d, cancel).await;
         });
         Ok(new_job)
@@ -700,6 +731,7 @@ pub(crate) fn failed_job(
         software_name: name.to_string(),
         software_version: version.to_string(),
         snapshot_created_at: meta.created_at.clone(),
+        location_key: None,
         remote_path: None,
         status: JobStatus::Failed,
         package_kind: PackageKind::Instance,

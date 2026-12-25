@@ -39,6 +39,11 @@ pub async fn enqueue_upload(
         return Err(FullMachineError::NoDestination);
     }
 
+    for dest in &targets {
+        crate::services::backup_transfer::validate_keep(dest.keep_count)
+            .and_then(|_| crate::services::backup_transfer::validate_remote_base(dest))
+            .map_err(|e| from_transfer(&e))?;
+    }
     let mut state = svc.inner.state.lock().await;
     let meta = manifest::find_by_id(snapshot_id)
         .ok_or_else(|| FullMachineError::SnapshotNotFound(snapshot_id.to_string()))?;
@@ -68,6 +73,7 @@ pub async fn enqueue_upload(
             software_name: FULLMACHINE_SOFTWARE_NAME.to_string(),
             software_version: meta.opx_version.clone(),
             snapshot_created_at: meta.created_at.clone(),
+            location_key: Some(dest.location_key().map_err(|e| from_transfer(&e))?),
             remote_path: Some(remote),
             status: JobStatus::Queued,
             package_kind: PackageKind::FullMachine,
@@ -173,6 +179,7 @@ mod tests {
             software_name: FULLMACHINE_SOFTWARE_NAME.to_string(),
             software_version: "0.5.12".to_string(),
             snapshot_created_at: "2026-12-21T09:00:00+08:00".to_string(),
+            location_key: None,
             remote_path: None,
             status,
             package_kind: PackageKind::FullMachine,

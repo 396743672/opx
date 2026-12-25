@@ -610,7 +610,7 @@ const valid = computed(() => {
 
 /** 检查名称是否已被其他应用使用 */
 function isNameDuplicate(name: string, excludeId?: string): boolean {
-  return store.apps.some(a => a.name === name.trim() && a.id !== excludeId)
+  return store.apps.some(a => a.name.trim().toLowerCase() === name.trim().toLowerCase() && a.id !== excludeId)
 }
 
 onMounted(async () => {

@@ -231,8 +231,13 @@ async function stop(a: NodeApp) {
 }
 async function remove(a: NodeApp) {
   if (!confirm(t('confirmDeleteNodeApp') + `「${a.name}」？`)) return
-  await invoke('delete_node_app', { id: a.id })
-  await load()
+  try {
+    await invoke('delete_node_app', { id: a.id })
+  } catch (e) {
+    alert(String(e))
+  } finally {
+    await load()
+  }
 }
 
 function openEdit(a?: NodeApp) {
@@ -279,7 +284,7 @@ async function browse() {
 /**
  * Web 端上传入口文件：读成 base64 → 后端落到 `uploads/node/` → 拿返回路径当 entry_path。
  *
- * 真正运行时用的仍是 `node-apps/<name>/<name>.js`（后端保存时复制过去），
+ * 真正运行时用的仍是 `node-apps/<id>/app.<ext>`（后端保存时复制过去），
  * 暂存文件只做一次中转，因此这里不需要处理"运行目录"的权限/覆盖问题。
  */
 async function onWebEntry(e: Event) {
@@ -308,6 +313,11 @@ async function save() {
     alert(t('configRequiredMissing', { field: t('nodeAppName') }))
     return
   }
+  const name = form.value.name.trim()
+  if (apps.value.some((a) => a.id !== editTarget.value?.id && a.name.trim().toLowerCase() === name.toLowerCase())) {
+    alert(t('appNameAlreadyExists', { name }))
+    return
+  }
   saving.value = true
   try {
     const env_vars: [string, string][] = form.value.envText
@@ -322,7 +332,7 @@ async function save() {
       })
       .filter((x): x is [string, string] => x !== null)
     const base = {
-      name: form.value.name.trim(),
+      name,
       node_installed_id: form.value.node_installed_id || '',
       args: form.value.argsText.split('\n').map((s) => s.trim()).filter(Boolean),
       env_vars,

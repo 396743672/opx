@@ -20,7 +20,7 @@ use crate::utils::paths;
 
 use super::error::{completed_payload, progress_payload, FullMachineError};
 use super::event_degrade::emit_completed;
-use super::manifest::{fullmachine_dir, resolve_id};
+use super::manifest::{fullmachine_dir, resolve_unused_id};
 use super::model::{
     EmbeddedMeta, FullMachinePhase, FullMachineSnapshotMeta,
     EMBEDDED_META_ENTRY, EMBEDDED_META_SCHEMA_VERSION,
@@ -356,7 +356,10 @@ fn create_snapshot_inner(
 
     // 3. 分配 id + 临时 zip（同目录 tempfile，persist 原子落点）
     let ts = Local::now().format("%Y%m%d_%H%M%S").to_string();
-    let (id, zip_path) = resolve_id(&dir, &ts);
+    let (id, zip_path) = {
+        let state = transfer.inner.state.blocking_lock();
+        resolve_unused_id(&dir, &ts, |id| state.baseline_seen(id))
+    };
     let mut candidate = tempfile::NamedTempFile::new_in(&dir)
         .map_err(|e| FullMachineError::PackFailed(format!("create zip temp: {e}")))?;
 
@@ -404,7 +407,7 @@ fn create_snapshot_inner(
     // 4. 流式 sha256 + 持久化（Windows 只读位坑）
     let (sha256_hex, size_bytes) = sha256_file(candidate.path())
         .map_err(|e| super::error::from_transfer(&e))?;
-    paths::persist_keeping_readonly(candidate, &zip_path)
+    candidate.persist_noclobber(&zip_path)
         .map_err(|e| FullMachineError::PackFailed(format!("persist zip: {e}")))?;
 
     // 5. 写 manifest（滚动保留）

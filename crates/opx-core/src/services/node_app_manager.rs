@@ -6,6 +6,7 @@ use std::sync::Mutex;
 use crate::models::node_app::{
     CreateNodeAppParams, NodeApp, NodeAppStatus, UpdateNodeAppParams,
 };
+use crate::services::app_directory;
 use crate::services::software_manager::health_check;
 use crate::services::software_manager::lifecycle;
 use crate::utils::paths;
@@ -246,55 +247,36 @@ impl NodeAppManager {
     }
 
     fn persist(path: &Path, apps: &[NodeApp]) -> anyhow::Result<()> {
-        let parent = path.parent().ok_or_else(|| anyhow::anyhow!("应用清单路径无效"))?;
-        fs::create_dir_all(parent)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer_pretty(&mut tmp, apps)?;
-        tmp.as_file().sync_all()?;
-        tmp.persist(path)?;
+        paths::write_config_atomic(path, &serde_json::to_vec_pretty(apps)?)?;
         Ok(())
     }
 
-    /// 校验并规范化名称（非空 + 无路径非法字符），用于目录/入口命名
-    fn sanitize_name(name: &str) -> Result<String, String> {
-        let t = name.trim().to_string();
-        if t.is_empty() || t == "." || t == ".." {
-            return Err("名称不能为空".to_string());
+    fn extension(path: &Path) -> Result<String, String> {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        match ext.as_str() {
+            "js" | "cjs" | "mjs" | "ts" => Ok(ext),
+            _ => Err("仅支持 .js / .mjs / .cjs / .ts 入口文件".into()),
         }
-        if t.chars().any(|c| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')) {
-            return Err("名称包含非法字符（/\\:*?\"<>|）".to_string());
-        }
-        Ok(t)
     }
 
-    /// 入口文件相对路径：`node-apps/{name}/{name}.js`（目录与文件名均与应用名一致）
-    fn entry_rel(name: &str) -> String {
-        format!("node-apps/{}/{}.js", name, name)
-    }
-
-    /// 日志相对路径：`node-apps/{name}/logs/console.log`
-    fn log_rel(name: &str) -> String {
-        format!("node-apps/{}/logs/console.log", name)
-    }
-
-    /// 把源入口文件复制到应用运行目录 <app_data>/node-apps/{name}/{name}.js（覆盖旧版），
-    /// 返回相对路径。
-    fn copy_entry_to_appdir(src: &Path, name: &str) -> Result<String, String> {
-        if !src.exists() {
-            return Err(format!("入口文件不存在: {}", src.display()));
-        }
-        let app_dir = paths::data_dir().join("node-apps").join(name);
-        fs::create_dir_all(&app_dir).map_err(|e| format!("创建目录失败: {}", e))?;
-        // 隔离外部 module 类型（父目录可能存在 "type":"module" 的 package.json），
-        // 让运行目录内的 .js 按 CommonJS 解析，避免 require 报错
-        let _ = fs::write(app_dir.join("package.json"), "{ \"type\": \"commonjs\" }\n");
-        let target = app_dir.join(format!("{}.js", name));
-        // 覆盖前放开旧入口权限（上传暂存件可能带只读位/0600，copy 会继承），
-        // 复制后再归一成 0644：入口只需被 node 读取，且下次换入口必须能覆盖。
-        paths::relax_file_permissions(&target);
-        fs::copy(src, &target).map_err(|e| format!("复制入口文件失败: {}", e))?;
-        paths::relax_file_permissions(&target);
-        Ok(Self::entry_rel(name))
+    fn directory(inner: &NodeAppManagerInner, idx: usize) -> Result<PathBuf, String> {
+        let root = inner.data_path.parent().ok_or("应用清单路径无效")?;
+        app_directory::exclusive(
+            root,
+            "node-apps",
+            &inner.apps[idx].entry_path,
+            inner
+                .apps
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != idx)
+                .map(|(_, a)| a.entry_path.as_str()),
+        )
+        .map_err(|e| e.to_string())
     }
 
     pub fn list(&self) -> Vec<NodeApp> {
@@ -308,16 +290,33 @@ impl NodeAppManager {
     }
 
     pub fn create(&self, payload: CreateNodeAppParams) -> Result<NodeApp, String> {
-        let name = Self::sanitize_name(&payload.name)?;
+        let name = app_directory::name(&payload.name).map_err(|e| e.to_string())?;
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner
+            .apps
+            .iter()
+            .any(|a| app_directory::same_name(&a.name, &name))
         {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if inner.apps.iter().any(|a| a.name == name) {
-                return Err("应用名称已存在，请更换名称".to_string());
-            }
+            return Err("应用名称已存在，请更换名称".into());
         }
         let id = uuid::Uuid::new_v4().to_string();
-        let entry_rel = Self::copy_entry_to_appdir(Path::new(&payload.entry_path), &name)?;
-        let log_path = Self::log_rel(&name);
+        let ext = Self::extension(Path::new(&payload.entry_path))?;
+        let base = inner
+            .data_path
+            .parent()
+            .ok_or("应用清单路径无效")?
+            .join("node-apps");
+        let dir = app_directory::allocate(&base, &id).map_err(|e| e.to_string())?;
+        let target = dir.path().join(format!("app.{ext}"));
+        fs::write(
+            dir.path().join("package.json"),
+            b"{ \"type\": \"commonjs\" }\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::copy(&payload.entry_path, &target).map_err(|e| format!("复制入口文件失败: {e}"))?;
+        paths::relax_file_permissions(&target);
+        let entry_rel = format!("node-apps/{id}/app.{ext}");
+        let log_path = format!("node-apps/{id}/logs/console.log");
         let app = NodeApp {
             id,
             name,
@@ -333,10 +332,11 @@ impl NodeAppManager {
             last_error: None,
             log_path,
         };
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.apps.push(app.clone());
-        drop(inner);
-        let _ = self.save();
+        let mut next = inner.apps.clone();
+        next.push(app.clone());
+        Self::persist(&inner.data_path, &next).map_err(|e| format!("写入失败: {e}"))?;
+        let _ = dir.keep();
+        inner.apps = next;
         Ok(app)
     }
 
@@ -350,13 +350,13 @@ impl NodeAppManager {
         // 名称唯一校验（在取得可变借用前，避免借用冲突）
         let mut rename_to: Option<String> = None;
         if let Some(v) = params.name {
-            let nn = Self::sanitize_name(&v)?;
+            let nn = app_directory::name(&v).map_err(|e| e.to_string())?;
             if nn != inner.apps[idx].name {
                 let conflict = inner
                     .apps
                     .iter()
                     .enumerate()
-                    .any(|(i, x)| i != idx && x.name == nn);
+                    .any(|(i, x)| i != idx && app_directory::same_name(&x.name, &nn));
                 if conflict {
                     return Err("应用名称已存在，请更换名称".to_string());
                 }
@@ -368,12 +368,19 @@ impl NodeAppManager {
         }
 
         let mut app = inner.apps[idx].clone();
-        if let Some(nn) = rename_to {
-            app.name = nn;
-            app.entry_path = Self::entry_rel(&app.name);
-            app.log_path = Self::log_rel(&app.name);
-        }
         let upload = params.entry_path.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if rename_to.is_some() || upload.is_some() {
+            let dir = Self::directory(&inner, idx)?;
+            let legacy = dir.file_name().and_then(|s| s.to_str()) != Some(app.id.as_str());
+            let ext = Self::extension(Path::new(upload.unwrap_or(&app.entry_path)))?;
+            if let Some(nn) = rename_to { app.name = nn; }
+            if legacy {
+                app.entry_path = format!("node-apps/{0}/{0}.{ext}", app.name);
+                app.log_path = format!("node-apps/{}/logs/console.log", app.name);
+            } else {
+                app.entry_path = format!("node-apps/{}/app.{ext}", app.id);
+            }
+        }
         if let Some(v) = params.node_installed_id {
             app.node_installed_id = v;
         }
@@ -396,7 +403,7 @@ impl NodeAppManager {
         next[idx] = app.clone();
         let commit = || Self::persist(&inner.data_path, &next);
         let old = &inner.apps[idx];
-        if old.name != app.name || upload.is_some() {
+        if old.entry_path != app.entry_path || upload.is_some() {
             let root = inner.data_path.parent().ok_or("应用清单路径无效")?;
             Self::replace_entry(root, old, &app, upload, commit).map_err(|e| e.to_string())?;
         } else {
@@ -415,9 +422,11 @@ impl NodeAppManager {
         commit: impl FnOnce() -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         let base = root.join("node-apps");
-        let from = base.join(&old.name);
-        let to = base.join(&app.name);
-        let renamed = old.name != app.name;
+        let old_entry = root.join(&old.entry_path);
+        let target = root.join(&app.entry_path);
+        let from = old_entry.parent().ok_or_else(|| anyhow::anyhow!("原应用目录无效"))?;
+        let to = target.parent().ok_or_else(|| anyhow::anyhow!("目标应用目录无效"))?;
+        let renamed = from != to;
         if renamed && to.try_exists()? {
             // 先确认源目录在，才能区分「目标已存在」与「源目录缺失」；
             // 直接 canonicalize()? 会因源不存在报 io 错误，掩盖真正的冲突原因。
@@ -443,8 +452,7 @@ impl NodeAppManager {
         if renamed {
             fs::rename(&from, &to)?;
         }
-        let original = to.join(format!("{}.js", old.name));
-        let target = to.join(format!("{}.js", app.name));
+        let original = to.join(old_entry.file_name().unwrap());
         let backup = to.join(format!(".{}.bak", uuid::Uuid::new_v4()));
         let mut moved = false;
         let mut installed = false;
@@ -475,30 +483,25 @@ impl NodeAppManager {
         Ok(())
     }
 
-    pub fn delete(&self, id: &str) -> bool {
+    pub fn delete(&self, id: &str) -> Result<bool, String> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let rm_name = inner.apps.iter().find(|a| a.id == id).map(|a| a.name.clone());
-        let running = inner
+        let idx = inner
             .apps
             .iter()
-            .any(|a| a.id == id && a.status == NodeAppStatus::Running);
-        if running {
-            drop(inner);
-            return false;
+            .position(|a| a.id == id)
+            .ok_or("未找到应用")?;
+        if inner.apps[idx].status == NodeAppStatus::Running {
+            return Err("运行中的应用不可删除".into());
         }
-        let before = inner.apps.len();
-        inner.apps.retain(|a| a.id != id);
-        let removed = inner.apps.len() != before;
-        drop(inner);
-        if removed {
-            // 删除应用运行目录（入口 JS / 日志 等）
-            if let Some(n) = rm_name {
-                let dir = paths::data_dir().join("node-apps").join(n);
-                let _ = fs::remove_dir_all(&dir);
-            }
-            let _ = self.save();
+        let dir = Self::directory(&inner, idx)?;
+        let mut next = inner.apps.clone();
+        next.remove(idx);
+        Self::persist(&inner.data_path, &next).map_err(|e| format!("写入失败: {e}"))?;
+        inner.apps = next;
+        if dir.exists() {
+            fs::remove_dir_all(dir).map_err(|e| format!("记录已删除，运行目录清理失败: {e}"))?;
         }
-        removed
+        Ok(true)
     }
 
     /// 用指定 node.exe 启动应用（stdout/stderr 重定向到 <app_data>/node-logs/<id>.log）
@@ -528,7 +531,9 @@ impl NodeAppManager {
         for (k, v) in &app.env_vars {
             cmd.env(k, v);
         }
-        let log_rel = Self::log_rel(&app.name);
+        let log_rel = if app.log_path.is_empty() {
+            format!("node-apps/{}/logs/console.log", app.name)
+        } else { app.log_path.clone() };
         let log_path = paths::resolve_data_path(&log_rel);
         if let Some(parent) = log_path.parent() {
             let _ = fs::create_dir_all(parent);

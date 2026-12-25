@@ -1,7 +1,7 @@
 //! 本地目录后端：远端目标是一个本地路径（含挂载的网络盘）。
 //!
 //! - `.part` → `.zip` 同目录 rename；`.sha256` sidecar。
-//! - 路径穿越防护：`resolve_data_path()` 解析相对路径 + §8.1 归一化复核。
+//! - 仅使用 OPX 目录之外的独立绝对路径。
 //! - 断点续传：以 `OpenOptions.append` 追加（offset 由 state + remote_size 对齐）。
 
 use std::io::SeekFrom;
@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::services::backup_transfer::backend::{part_path, resolve_remote_full_path, TransferBackend};
 use crate::services::backup_transfer::error::TransferError;
-use crate::services::backup_transfer::integrity::sha256_copy;
+use crate::services::backup_transfer::integrity::{sha256_copy, sha256_file};
 use crate::services::backup_transfer::model::{
     validate_remote_key, Destination, DownloadedFile, RemoteBackupEntry, RemoteEntryKind,
     RemoteManifestSidecar, Secret, TestResult, TransferJob,
@@ -21,20 +21,175 @@ use crate::utils::paths;
 
 pub struct LocalDirBackend;
 
-/// 解析本地目标绝对路径（相对路径先 resolve_data_path，硬约束 #3）。
-fn resolved_base(dest: &Destination) -> PathBuf {
-    paths::resolve_data_path(&dest.remote_base)
+// 尚未创建的目标也要校验：先解析最近存在的祖先（包括盘符、联接点和符号链接）。
+fn canonical_candidate(path: &Path) -> Result<PathBuf, TransferError> {
+    let mut ancestor = path;
+    loop {
+        match ancestor.canonicalize() {
+            Ok(real) => return Ok(real.join(path.strip_prefix(ancestor).unwrap())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                ancestor = ancestor
+                    .parent()
+                    .ok_or_else(|| TransferError::InvalidPath(path.display().to_string()))?;
+            }
+            Err(e) => return Err(TransferError::Io(format!("resolve directory: {e}"))),
+        }
+    }
 }
 
-impl LocalDirBackend {
-    /// 校验路径在允许根内（§8.1）：归一化后不得含 `..` 逃逸。
-    fn guard_path(p: &Path) -> Result<(), TransferError> {
-        let s = p.to_string_lossy();
-        if s.contains("..") {
-            return Err(TransferError::InvalidPath("path traversal".into()));
-        }
-        Ok(())
+fn path_key(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    return PathBuf::from(path.to_string_lossy().to_lowercase());
+    #[cfg(not(windows))]
+    path.to_owned()
+}
+
+pub(crate) fn resolved_base(dest: &Destination) -> Result<PathBuf, TransferError> {
+    let path = Path::new(&dest.remote_base);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(TransferError::InvalidPath(
+            "use a dedicated absolute backup directory".into(),
+        ));
     }
+    let base = canonical_candidate(path)?;
+    let root = std::path::absolute(paths::app_root()).map_err(io_error)?;
+    let key = path_key(&base);
+    // data 等子目录也可能是联接点，不能只比较应用根的字符串前缀。
+    for source in [
+        root.clone(),
+        root.join("data"),
+        root.join("apps"),
+        root.join("config"),
+        root.join("logs"),
+    ] {
+        let source = path_key(&canonical_candidate(&source)?);
+        if key.starts_with(&source) || source.starts_with(&key) || base.parent().is_none() {
+            return Err(TransferError::InvalidPath(
+                "backup directory overlaps OPX or is a volume root".into(),
+            ));
+        }
+    }
+    Ok(base)
+}
+
+fn io_error(e: std::io::Error) -> TransferError {
+    TransferError::Io(format!("local backup: {e}"))
+}
+
+fn local_zip(dest: &Destination, job: &TransferJob) -> Result<PathBuf, TransferError> {
+    let base = resolved_base(dest)?;
+    let mut resolved = dest.clone();
+    resolved.remote_base = base.to_string_lossy().into_owned();
+    let zip = resolve_remote_full_path(job, &resolved)?;
+    let parent = zip
+        .parent()
+        .ok_or_else(|| TransferError::InvalidPath("missing parent".into()))?;
+    if !path_key(&canonical_candidate(parent)?).starts_with(path_key(&base)) {
+        return Err(TransferError::InvalidPath(
+            "backup subdirectory escapes destination".into(),
+        ));
+    }
+    for file in [
+        &zip,
+        &part_path(&zip),
+        &zip.with_extension("zip.sha256"),
+        &zip.with_extension("manifest.json"),
+    ] {
+        match file.symlink_metadata() {
+            Ok(m) if !m.is_file() => {
+                return Err(TransferError::InvalidPath(file.display().to_string()))
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io_error(e)),
+            _ => {}
+        }
+    }
+    Ok(zip)
+}
+
+// 只有完整且相互匹配的 OPX 文件组才参与滚动；损坏、未知或不完整的文件一律不动。
+fn managed_zip(zip: &Path) -> bool {
+    use crate::services::backup_transfer::{
+        model::snapshot_id_from_filename, restore_support::parse_manifest_sidecar,
+    };
+    let Some(id) = zip
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(snapshot_id_from_filename)
+    else {
+        return false;
+    };
+    let manifest = zip.with_extension("manifest.json");
+    let checksum = zip.with_extension("zip.sha256");
+    if !manifest
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= 1024 * 1024)
+        || !checksum
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() == 64)
+    {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(manifest) else {
+        return false;
+    };
+    let Ok(meta) = parse_manifest_sidecar(&bytes, &id) else {
+        return false;
+    };
+    meta.snapshot.format == "zip"
+        && !meta.installed_id.is_empty()
+        && zip
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() == meta.snapshot.size_bytes)
+        && std::fs::read(checksum).is_ok_and(|s| s.iter().all(u8::is_ascii_hexdigit))
+}
+
+fn prune(base: &Path, keep: usize, protected: Option<&Path>) -> Result<(), TransferError> {
+    crate::services::backup_transfer::validate_keep(keep)?;
+    if !base.try_exists().map_err(io_error)? {
+        return Ok(());
+    }
+    let mut zips = Vec::new();
+    for entry in walkdir::WalkDir::new(base).follow_links(false) {
+        let entry = entry.map_err(|e| TransferError::Io(format!("scan backups: {e}")))?;
+        let zip = entry.path();
+        if entry.file_type().is_file()
+            && zip.extension().is_some_and(|e| e == "zip")
+            && managed_zip(zip)
+        {
+            let modified = zip
+                .with_extension("manifest.json")
+                .metadata()
+                .and_then(|m| m.modified())
+                .map_err(io_error)?;
+            zips.push((modified, entry.into_path()));
+        }
+    }
+    zips.sort_unstable_by(|a, b| b.cmp(a));
+    for (_, zip) in zips.into_iter().skip(keep) {
+        if protected == Some(zip.as_path()) || !managed_zip(&zip) {
+            continue;
+        }
+        // 仅对即将淘汰的文件回读摘要，防止用户替换 ZIP 后误删同名文件。
+        let checksum =
+            std::fs::read_to_string(zip.with_extension("zip.sha256")).map_err(io_error)?;
+        if !sha256_file(&zip)?.0.eq_ignore_ascii_case(&checksum) {
+            continue;
+        }
+        for file in [
+            &zip,
+            &zip.with_extension("zip.sha256"),
+            &zip.with_extension("manifest.json"),
+        ] {
+            #[cfg(windows)]
+            paths::relax_file_permissions(file);
+            std::fs::remove_file(file).map_err(io_error)?;
+        }
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -45,9 +200,8 @@ impl TransferBackend for LocalDirBackend {
 
     async fn test(&self, dest: &Destination, _cred: Option<&Secret>) -> Result<TestResult, TransferError> {
         let start = std::time::Instant::now();
-        let base = resolved_base(dest);
-        LocalDirBackend::guard_path(&base)?;
-        if !base.exists() {
+        let base = resolved_base(dest)?;
+        if !base.is_dir() {
             return Ok(TestResult {
                 ok: false,
                 latency_ms: start.elapsed().as_millis() as u64,
@@ -74,10 +228,7 @@ impl TransferBackend for LocalDirBackend {
             return Err(TransferError::Cancelled);
         }
         // 注：local_dir 的 remote_base 即根，resolve_remote_full_path 里再做一次 dir 归一化
-        let mut dest_dest = dest.clone();
-        dest_dest.remote_base = resolved_base(dest).to_string_lossy().to_string();
-        let full = resolve_remote_full_path(job, &dest_dest)?;
-        LocalDirBackend::guard_path(&full)?;
+        let full = local_zip(dest, job)?;
         let part = part_path(&full);
         if let Some(parent) = part.parent() {
             std::fs::create_dir_all(parent)
@@ -108,9 +259,7 @@ impl TransferBackend for LocalDirBackend {
         _cred: Option<&Secret>,
         job: &TransferJob,
     ) -> Result<Option<u64>, TransferError> {
-        let mut dest_dest = dest.clone();
-        dest_dest.remote_base = resolved_base(dest).to_string_lossy().to_string();
-        let full = resolve_remote_full_path(job, &dest_dest)?;
+        let full = local_zip(dest, job)?;
         let part = part_path(&full);
         if !part.exists() {
             return Ok(None);
@@ -129,54 +278,72 @@ impl TransferBackend for LocalDirBackend {
         sha256_hex: &str,
         manifest: &RemoteManifestSidecar,
     ) -> Result<(), TransferError> {
-        let mut dest_dest = dest.clone();
-        dest_dest.remote_base = resolved_base(dest).to_string_lossy().to_string();
-        let full = resolve_remote_full_path(job, &dest_dest)?;
+        let full = local_zip(dest, job)?;
         let part = part_path(&full);
-        if !part.exists() {
-            return Err(TransferError::Io("part file missing".into()));
-        }
-        std::fs::rename(&part, &full)
-            .map_err(|e| TransferError::Io(format!("rename part->zip: {e}")))?;
-        let sidecar = full.with_extension("zip.sha256");
-        paths::write_file_restricted(&sidecar, sha256_hex.as_bytes())
-            .map_err(|e| TransferError::Io(format!("write checksum sidecar: {e}")))?;
-        let manifest_sidecar = full.with_extension("manifest.json");
+        let expected = sha256_hex.to_owned();
+        let expected_size = manifest.snapshot.size_bytes;
+        let mismatch = TransferError::IntegrityMismatch {
+            dest_id: dest.id.clone(),
+            snapshot_id: job.snapshot_id.clone(),
+        };
         let json = serde_json::to_vec_pretty(manifest)
             .map_err(|e| TransferError::Io(format!("serialize manifest sidecar: {e}")))?;
-        paths::write_file_restricted(&manifest_sidecar, &json)
-            .map_err(|e| TransferError::Io(format!("write manifest sidecar: {e}")))?;
-        Ok(())
+        tokio::task::spawn_blocking(move || {
+            // 长度相同不代表断点内容正确。校验失败丢弃坏断点，下次从零开始。
+            let part = tempfile::TempPath::try_from_path(part).map_err(io_error)?;
+            let (actual, len) = sha256_file(&part)?;
+            if len != expected_size || !actual.eq_ignore_ascii_case(&expected) {
+                return Err(mismatch);
+            }
+            if let Err(e) = part.persist_noclobber(&full) {
+                if e.error.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(io_error(e.error));
+                }
+                if sha256_file(&full)? != (actual, len) {
+                    return Err(mismatch);
+                }
+            }
+            for (path, bytes) in [
+                (full.with_extension("zip.sha256"), expected.as_bytes()),
+                (full.with_extension("manifest.json"), json.as_slice()),
+            ] {
+                use std::io::Write;
+                let mut tmp =
+                    tempfile::NamedTempFile::new_in(full.parent().unwrap()).map_err(io_error)?;
+                tmp.write_all(bytes).map_err(io_error)?;
+                tmp.as_file().sync_all().map_err(io_error)?;
+                paths::persist_file_restricted(tmp, &path).map_err(io_error)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| TransferError::Io(format!("local finalize worker: {e}")))?
     }
 
-    async fn apply_retention(&self, dest: &Destination, _cred: Option<&Secret>, keep: usize) -> Result<(), TransferError> {
-        let base = resolved_base(dest);
-        LocalDirBackend::guard_path(&base)?;
-        if !base.exists() {
-            return Ok(());
-        }
-        // 递归收集所有 <snapshot_id>.zip（路径模板会产生嵌套目录），按修改时间倒序保留 keep 个
-        let mut zips: Vec<PathBuf> = walkdir::WalkDir::new(&base)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .map(|e| e.into_path())
-            .filter(|p| {
-                p.extension().and_then(|s| s.to_str()) == Some("zip")
-                    && p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| {
-                        // 快照 id 形如 \d{8}_\d{6}(-\d+)?
-                        let mut parts = s.split('_');
-                        parts.next().is_some_and(|d| d.len() == 8 && d.chars().all(|c| c.is_ascii_digit()))
-                    })
-            })
-            .collect();
-        zips.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
-        zips.reverse();
-        for old in zips.into_iter().skip(keep) {
-            let sidecar = old.with_extension("zip.sha256");
-            let _ = std::fs::remove_file(&old);
-            let _ = std::fs::remove_file(&sidecar);
-        }
-        Ok(())
+    async fn apply_retention(
+        &self,
+        dest: &Destination,
+        _cred: Option<&Secret>,
+        keep: usize,
+    ) -> Result<(), TransferError> {
+        let base = resolved_base(dest)?;
+        tokio::task::spawn_blocking(move || prune(&base, keep, None))
+            .await
+            .map_err(|e| TransferError::Io(format!("local retention worker: {e}")))?
+    }
+
+    async fn retain_after_upload(
+        &self,
+        dest: &Destination,
+        _cred: Option<&Secret>,
+        job: &TransferJob,
+    ) -> Result<(), TransferError> {
+        let base = resolved_base(dest)?;
+        let current = local_zip(dest, job)?;
+        let keep = dest.keep_count;
+        tokio::task::spawn_blocking(move || prune(&base, keep, Some(&current)))
+            .await
+            .map_err(|e| TransferError::Io(format!("local retention worker: {e}")))?
     }
 
     async fn list_remote(
@@ -184,8 +351,7 @@ impl TransferBackend for LocalDirBackend {
         dest: &Destination,
         _cred: Option<&Secret>,
     ) -> Result<Vec<RemoteBackupEntry>, TransferError> {
-        let base = resolved_base(dest);
-        LocalDirBackend::guard_path(&base)?;
+        let base = resolved_base(dest)?;
         if !base.exists() {
             return Ok(vec![]); // 目录不存在 = 空列表，非错误
         }
@@ -241,8 +407,7 @@ impl TransferBackend for LocalDirBackend {
         if kind != entry.kind {
             return Err(TransferError::InvalidPath("entry kind mismatch".into()));
         }
-        let base = resolved_base(dest);
-        LocalDirBackend::guard_path(&base)?;
+        let base = resolved_base(dest)?;
         let full = base.join(&entry.key);
         if !full.starts_with(&base) {
             return Err(TransferError::InvalidPath("remote key escape".into()));
@@ -301,6 +466,7 @@ mod tests {
             id: "j".into(), snapshot_id: "20261217_093104".into(), installed_id: "i".into(),
             destination_id: "d".into(), source_key: "nginx".into(), software_name: "nginx".into(),
             software_version: "1.24".into(), snapshot_created_at: "2026-12-17T09:31:04+08:00".into(),
+            location_key: None,
             remote_path: Some(RemotePath { template: "x".into(), dir: "nginx/i/".into(), filename: "20261217_093104.zip".into() }),
             status: JobStatus::Queued, package_kind: Default::default(), bytes_total: 0, bytes_sent: 0, sha256: None,
             error_code: None, created_at: "t".into(), finished_at: None,
@@ -331,11 +497,12 @@ mod tests {
         // 分片 2（续传）
         let n = b.upload_chunk(&d, None, &job(), 6, b"world", &tok).await.unwrap();
         assert_eq!(n, 5);
-        b.finalize(&d, None, &job(), "deadbeef", &manifest()).await.unwrap();
+        let digest = crate::services::backup_transfer::integrity::sha256_reader(&b"hello world"[..]).unwrap();
+        b.finalize(&d, None, &job(), &digest, &manifest()).await.unwrap();
         let full = dir.path().join("nginx/i/20261217_093104.zip");
         assert_eq!(std::fs::read(&full).unwrap(), b"hello world");
         let side = dir.path().join("nginx/i/20261217_093104.zip.sha256");
-        assert_eq!(std::fs::read_to_string(&side).unwrap(), "deadbeef");
+        assert_eq!(std::fs::read_to_string(&side).unwrap(), digest);
         let ms = dir.path().join("nginx/i/20261217_093104.manifest.json");
         assert_eq!(
             serde_json::from_str::<RemoteManifestSidecar>(&std::fs::read_to_string(&ms).unwrap())

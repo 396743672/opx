@@ -1493,6 +1493,7 @@ export default {
   backupTransferKindSmb: 'SMB',
   backupTransferKindCloudApi: '网盘',
   backupTransferNameRequired: '请填写目的地名称',
+  backupTransferLocalPathHint: '请选择 OPX 目录之外的专用备份目录，填写绝对路径。请勿使用磁盘根目录。',
   backupTransferRemoteRequired: '请填写目标地址',
   backupTransferInvalidTemplateEmpty: '模板不能为空，选「默认」可恢复传统目录',
   backupTransferInvalidTemplateUnknown: '路径模板含未知变量',

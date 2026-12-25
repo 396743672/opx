@@ -181,53 +181,31 @@ async fn download_inner(
     phase(svc, &dest.id, snapshot_id, "verifying", downloaded.bytes_written, downloaded.bytes_written);
     verify_digest(&downloaded.sha256_hex, &expected, &dest.id, snapshot_id)?;
 
-    // 4. 原子落地（Windows 只读位由 persist_keeping_readonly 处理）
+    // 先在暂存区校验清单；旧版没有清单时仍允许手动补录。
+    let meta = manifest_bytes.as_deref()
+        .map(|bytes| parse_manifest_sidecar(bytes, snapshot_id)).transpose()?.map(|s| s.snapshot);
+    if meta.as_ref().is_some_and(|m| m.size_bytes != downloaded.bytes_written || m.format != "zip") {
+        return Err(TransferError::ManifestInvalid("zip size or format mismatch".into()));
+    }
+    let source = if meta.is_some() { ManifestSource::Sidecar } else { ManifestSource::None };
+
+    // 4. 与本地清单串行提交，不覆盖同名的其它快照。
     phase(svc, &dest.id, snapshot_id, "landing", downloaded.bytes_written, downloaded.bytes_written);
     let final_dir = paths::data_dir().join("backups").join(target_installed_id);
-    std::fs::create_dir_all(&final_dir)
-        .map_err(|e| TransferError::Io(format!("create backups dir: {e}")))?;
-    let final_zip = final_dir.join(format!("{snapshot_id}.zip"));
-    let mut candidate = tempfile::NamedTempFile::new_in(&final_dir)
-        .map_err(|e| TransferError::Io(format!("create landing temp: {e}")))?;
-    {
-        use std::io::Write;
-        let mut src = std::fs::File::open(&part)
-            .map_err(|e| TransferError::Io(format!("open staging zip: {e}")))?;
-        let dst = candidate.as_file_mut();
-        std::io::copy(&mut src, dst)
-            .map_err(|e| TransferError::Io(format!("copy to landing temp: {e}")))?;
-        dst.flush()
-            .map_err(|e| TransferError::Io(format!("flush landing temp: {e}")))?;
-        dst.sync_all()
-            .map_err(|e| TransferError::Io(format!("sync landing temp: {e}")))?;
-    }
-    paths::persist_keeping_readonly(candidate, &final_zip)
-        .map_err(|e| TransferError::Io(format!("persist zip: {e}")))?;
-
-    // 5. 重建 manifest（sidecar 自动；无 sidecar 留 None，等 import_remote_manifest）
-    let source = match manifest_bytes {
-        Some(bytes) => {
-            rebuild_manifest(target_installed_id, snapshot_id, &bytes)?;
-            ManifestSource::Sidecar
-        }
-        None => ManifestSource::None,
-    };
+    let installed_id = target_installed_id.to_owned();
+    let id = snapshot_id.to_owned();
+    let digest = downloaded.sha256_hex.clone();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        std::fs::create_dir_all(&final_dir)?;
+        let mut candidate = tempfile::NamedTempFile::new_in(&final_dir)?;
+        let mut src = std::fs::File::open(&part)?;
+        std::io::copy(&mut src, candidate.as_file_mut())?;
+        candidate.as_file().sync_all()?;
+        let keep = crate::utils::settings::read_settings().unwrap_or_default().snapshot_keep.max(1) as usize;
+        backup::land_download(&installed_id, &id, candidate, &digest, meta, keep)
+    }).await.map_err(|e| TransferError::Io(format!("download worker: {e}")))?
+        .map_err(|e| TransferError::Io(format!("commit download: {e:#}")))?;
     Ok((downloaded.bytes_written, downloaded.sha256_hex, source))
-}
-
-/// 解析 sidecar 并 upsert 进本地 manifest；schema 未知大声失败。
-fn rebuild_manifest(
-    target_installed_id: &str,
-    snapshot_id: &str,
-    bytes: &[u8],
-) -> Result<(), TransferError> {
-    let sidecar = parse_manifest_sidecar(bytes, snapshot_id)?;
-    let max_keep = crate::utils::settings::read_settings()
-        .unwrap_or_default()
-        .snapshot_keep
-        .max(1) as usize;
-    backup::upsert_snapshot_meta(target_installed_id, sidecar.snapshot, max_keep)
-        .map_err(|e| TransferError::Io(format!("upsert snapshot meta: {e:#}")))
 }
 
 /// 命令 `import_remote_manifest`：旧备份手动补录，zip 必须已落地。

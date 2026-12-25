@@ -57,6 +57,11 @@ pub trait TransferBackend: Send + Sync {
     /// 保留策略：按 keep 滚动删除旧远端 zip + sidecar。
     async fn apply_retention(&self, dest: &Destination, cred: Option<&Secret>, keep: usize) -> Result<(), TransferError>;
 
+    /// 后端可额外保护本次刚提交的对象，不因时间戳异常将其淘汰。
+    async fn retain_after_upload(&self, dest: &Destination, cred: Option<&Secret>, _job: &TransferJob) -> Result<(), TransferError> {
+        self.apply_retention(dest, cred, dest.keep_count).await
+    }
+
     /// 列出远端备份：递归扫描 dest.remote_base 下所有 `<snapshot_id>.zip`，
     /// 按 snapshot_id 倒序；目录不存在返回空列表（非错误）。
     async fn list_remote(
@@ -169,6 +174,7 @@ mod tests {
             id: "j".into(), snapshot_id: "20261217_093104".into(), installed_id: "i".into(),
             destination_id: "d".into(), source_key: "nginx".into(), software_name: "nginx".into(),
             software_version: "1.24".into(), snapshot_created_at: "2026-12-17T09:31:04+08:00".into(),
+            location_key: None,
             remote_path: Some(RemotePath { template: "{source_key}/{installed_id}/".into(), dir: "nginx/i/".into(), filename: "20261217_093104.zip".into() }),
             status: JobStatus::Queued, package_kind: Default::default(), bytes_total: 0, bytes_sent: 0, sha256: None,
             error_code: None, created_at: "t".into(), finished_at: None,

@@ -532,6 +532,7 @@ mod tests {
             software_name: "MySQL".into(),
             software_version: "8.4".into(),
             snapshot_created_at: "2026-12-18T12:00:00+08:00".into(),
+            location_key: None,
             remote_path: Some(crate::services::backup_transfer::model::RemotePath {
                 template: "x".into(),
                 dir: "2026/12/18/MySQL-8.4/".into(),

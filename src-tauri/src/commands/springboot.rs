@@ -192,6 +192,7 @@ pub async fn replace_springboot_jar(
         if app.status == opx_core::models::springboot::AppStatus::Running {
             return Err("运行中的应用不可换包".to_string());
         }
+        manager.exclusive_directory(&id).map_err(|e| e.to_string())?;
         let old_jar = std::path::PathBuf::from(&app.jar_path);
         let new_jar = std::path::Path::new(&new_jar_path);
         let (backup_path, new_version) =
@@ -235,6 +236,7 @@ pub async fn replace_springboot_jar_and_restart(
             }
         }
 
+        manager.exclusive_directory(&id).map_err(|e| e.to_string())?;
         let old_jar = std::path::PathBuf::from(&app.jar_path);
         let new_jar = std::path::Path::new(&new_jar_path);
         let (backup_path, new_version) =
@@ -735,38 +737,21 @@ pub async fn import_springboot_config(
                 "i18n:importAppDataFailed".to_string()
             })?;
 
-            // 恢复到本机数据目录 <data_dir>/springboot/<name>/。
-            // 不信任 manifest 里导出机的绝对路径（跨机器必然失效，会把文件写到错误位置）。
+            // 先校验应用与目录归属。新应用使用本机分配的 ID，不按导出机名称写目录。
             let app_data_dir = tmp_dir.join("apps").join(sanitize_name(&imported.name));
-            let local_dir = opx_core::utils::paths::data_dir()
-                .join("springboot")
-                .join(&imported.name);
-            let has_jar = app_data_dir.join("app.jar").exists();
-            if !has_jar {
-                warnings.push(format!(
-                    "{}: 导出包内未包含 JAR，仅导入了配置",
-                    imported.name
-                ));
-            }
-            if app_data_dir.exists() {
-                if let Err(e) = copy_dir_all(&app_data_dir, &local_dir) {
-                    warnings.push(format!("{}: 应用数据复制失败（{}）", imported.name, e));
+            let existing_app = existing.iter().find(|a| a.name == imported.name);
+            if let Some(app) = existing_app {
+                if let Err(e) = manager.exclusive_directory(&app.id) {
+                    warnings.push(format!("{}: {e}", imported.name));
                     continue;
                 }
             }
-
-            // log_path 归一化为本机相对路径（导出机的外部绝对路径在本机无意义）
-            let log_path = {
-                let rel = SpringBootManager::relativize_data_path(&imported.log_path);
-                if Path::new(&rel).is_absolute() {
-                    format!("springboot/{}/logs/console.log", imported.name)
-                } else {
-                    rel
-                }
-            };
-
-            // ponytail: 按名称匹配（应用名称唯一），id 随机器不同
-            let existing_app = existing.iter().find(|a| a.name == imported.name);
+            let has_jar = app_data_dir.join("app.jar").is_file();
+            if !has_jar {
+                warnings.push(format!("{}: 导出包内未包含 JAR", imported.name));
+                if existing_app.is_none() { continue; }
+            }
+            let log_path = existing_app.map(|a| a.log_path.clone()).unwrap_or_default();
             let outcome = if let Some(existing) = existing_app {
                 manager
                     .update_app(
@@ -778,7 +763,7 @@ pub async fn import_springboot_config(
                             program_args: Some(imported.program_args.clone()),
                             profile: Some(imported.profile.clone()),
                             env_vars: Some(imported.env_vars.clone()),
-                            port: imported.port,
+                            port: Some(imported.port),
                             log_path: Some(log_path),
                             dependencies: Some(imported.dependencies.clone()),
                             auto_start: Some(imported.auto_start),
@@ -796,13 +781,7 @@ pub async fn import_springboot_config(
                     )
                     .map_err(|e| e.to_string())
             } else {
-                // create_app 会把 src 的 jar 复制到 <data_dir>/springboot/<name>/app.jar；
-                // 用解压出的 jar 作 src，避免「源 = 目标」同路径复制。
-                let src_jar = if has_jar {
-                    app_data_dir.join("app.jar")
-                } else {
-                    local_dir.join("app.jar")
-                };
+                let src_jar = app_data_dir.join("app.jar");
                 manager
                     .create_app(CreateAppParams {
                         name: imported.name.clone(),
@@ -830,7 +809,16 @@ pub async fn import_springboot_config(
                     .map_err(|e| e.to_string())
             };
             match outcome {
-                Ok(_) => imported_count += 1,
+                Ok(app) => {
+                    if app_data_dir.is_dir() {
+                        let local_dir = manager.exclusive_directory(&app.id).map_err(|e| e.to_string())?;
+                        if let Err(e) = copy_dir_all(&app_data_dir, &local_dir) {
+                            warnings.push(format!("{}: 应用数据复制失败（{}）", imported.name, e));
+                            continue;
+                        }
+                    }
+                    imported_count += 1;
+                }
                 Err(e) => warnings.push(format!("{}: 导入失败（{}）", imported.name, e)),
             }
         }

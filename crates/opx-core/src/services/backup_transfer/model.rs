@@ -86,7 +86,7 @@ pub struct Destination {
     /// 远端相对目录模板；`None`/缺省 = `{source_key}/{installed_id}/`（旧配置零影响）。
     #[serde(default)]
     pub path_template: Option<String>,
-    #[serde(default = "default_keep_count")]
+    #[serde(default = "default_keep_count", deserialize_with = "destination_keep")]
     pub keep_count: usize,
     #[serde(default)]
     pub credential_backend_hint: Option<BackendKind>,
@@ -106,6 +106,33 @@ pub struct Destination {
     pub tls_mode: Option<String>,
     #[serde(default)]
     pub accept_invalid_certs: bool,
+}
+
+impl Destination {
+    /// 不因名称、自动上传开关等非位置设置的变化而失去幂等性。
+    pub(crate) fn location_key(&self) -> Result<String, TransferError> {
+        let bytes = serde_json::to_vec(&(
+            self.kind.as_str(),
+            &self.remote_base,
+            &self.path_template,
+            &self.host,
+            self.port,
+            &self.username,
+            &self.cloud_provider,
+        ))
+        .map_err(|e| TransferError::Io(e.to_string()))?;
+        super::integrity::sha256_reader(bytes.as_slice())
+    }
+}
+
+// 手改配置中的负数、小数或非数值不能让整个目的地列表无法加载。
+// 用非法值 0 隔离这条记录；保存和上传入口均会拒绝它。
+fn destination_keep<'de, D: serde::Deserializer<'de>>(de: D) -> Result<usize, D::Error> {
+    let value = serde_json::Value::deserialize(de)?;
+    Ok(value
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0))
 }
 
 fn default_keep_count() -> usize {
@@ -176,6 +203,9 @@ pub struct TransferJob {
     pub snapshot_created_at: String,
     #[serde(default)]
     pub remote_path: Option<RemotePath>,
+    /// 旧记录不含位置，不能作为当前目的地已有副本的证据。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location_key: Option<String>,
     pub status: JobStatus,
     /// 缺字段兼容旧 job（默认 Instance，§5.1）
     #[serde(default)]

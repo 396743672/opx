@@ -45,7 +45,7 @@ pub async fn list_node_apps(
 /// 桌面端由 dialog 返回本机路径直接填 `entry_path`；浏览器给不出路径，
 /// 于是先落到 `data_dir/uploads/node/`，再把该路径当 `entry_path` 交给
 /// `add_node_app`/`update_node_app`——它们本来就会把入口复制进
-/// `node-apps/<name>/<name>.js`，所以暂存文件只是一次中转，不参与运行。
+/// `node-apps/<id>/app.<ext>`，所以暂存文件只是一次中转，不参与运行。
 #[tauri::command]
 pub async fn upload_node_entry(name: String, data_base64: String) -> Result<String, String> {
     use base64::Engine as _;
@@ -105,7 +105,7 @@ pub async fn delete_node_app(
     manager: State<'_, Arc<NodeAppManager>>,
     id: String,
 ) -> Result<bool, String> {
-    Ok(manager.delete(&id))
+    manager.delete(&id)
 }
 
 #[tauri::command]

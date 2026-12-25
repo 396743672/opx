@@ -27,10 +27,17 @@ pub fn load_config() -> Result<DestinationsConfig, TransferError> {
     }
     let content = std::fs::read_to_string(&p)
         .map_err(|e| TransferError::Io(format!("read destinations: {e}")))?;
-    let cfg: DestinationsConfig = serde_json::from_str(&content)
+    let mut cfg: DestinationsConfig = serde_json::from_str(&content)
         .map_err(|e| TransferError::Io(format!("parse destinations: {e}")))?;
     if cfg.version != 1 {
         return Err(TransferError::ConfigVersion(cfg.version));
+    }
+    // 仅隔离非法条目，保留原值让用户编辑修正，其它目标继续可用。
+    for d in &mut cfg.items {
+        if super::validate_keep(d.keep_count).is_err() {
+            tracing::error!(dest_id = %d.id, keep = d.keep_count, "目的地保留数非法，已禁用");
+            d.enabled = false;
+        }
     }
     Ok(cfg)
 }
@@ -41,7 +48,7 @@ pub fn save_config(cfg: &DestinationsConfig) -> Result<(), TransferError> {
         .map_err(|e| TransferError::Io(format!("mkdir transfer dir: {e}")))?;
     let content = serde_json::to_string_pretty(cfg)
         .map_err(|e| TransferError::Io(format!("serialize destinations: {e}")))?;
-    std::fs::write(config_path(), content)
+    crate::utils::paths::write_config_atomic(&config_path(), content.as_bytes())
         .map_err(|e| TransferError::Io(format!("write destinations: {e}")))
 }
 
