@@ -56,7 +56,6 @@ import { ref, computed } from 'vue'
 import { Icon } from '@iconify/vue'
 import { open } from '@tauri-apps/plugin-dialog'
 import { isDesktop } from '@/utils/transport'
-import { invoke } from '@/utils/ipc'
 import { useI18n } from 'vue-i18n'
 import { toast } from '@/composables/useToast'
 import { useInstallStore } from '../stores/install'
@@ -98,13 +97,12 @@ async function selectFile() {
 async function install() {
   installing.value = true
   try {
-    const installId = await invoke('install_custom', {
+    const installId = await useInstallStore().startTask('install_custom', {
       params: {
         name: name.value.trim(),
         archive_path: archivePath.value,
       },
-    }) as string
-    useInstallStore().createTask(installId, 'custom', name.value.trim())
+    }, 'custom', name.value.trim())
     emit('installed', installId)
   } catch (e) {
     console.error('Failed to install:', e)

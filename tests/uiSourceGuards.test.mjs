@@ -111,8 +111,9 @@ test('useRunningSoftware detaches listeners from onUnmounted', () => {
   assert.match(src, /detachListeners\?\.\(\)/, 'onUnmounted must invoke detach')
 })
 
-test('SoftwareListPage surfaces the leftover old-version directory after an upgrade', () => {
-  const src = code(read('../src/modules/software-manager/pages/SoftwareListPage.vue'))
+test('App surfaces the leftover old-version directory even after switching pages during an upgrade', () => {
+  const src = code(read('../src/App.vue'))
+  assert.match(src, /installStore\.lastCompleted/)
   // 后端 install-progress 的 completed 事件带 leftover_path（旧版本目录删不掉时的路径）
   assert.match(src, /payload\.leftover_path/, 'install-progress completed must read leftover_path')
   assert.match(src, /toast\(/, 'leftover_path must be surfaced to the user')

@@ -696,6 +696,7 @@ mod tests {
                 entries: vec![],
             }),
             install_tasks: Default::default(),
+            install_progress: Default::default(),
         };
         let dir = root.path().join("data");
         fs::create_dir(&dir).unwrap();
@@ -833,6 +834,7 @@ mod tests {
                 entries: vec![],
             }),
             install_tasks: Default::default(),
+            install_progress: Default::default(),
         };
         let sink: Arc<dyn EventSink> = Arc::new(FanOutSink::new(vec![]));
         let publish = |content: &str| {
@@ -1012,6 +1014,7 @@ mod tests {
                 entries: vec![],
             }),
             install_tasks: Default::default(),
+            install_progress: Default::default(),
         };
         let sink: Arc<dyn EventSink> = Arc::new(FanOutSink::new(vec![]));
         let websites = WebsiteManager::with_store(root.path().join("websites.json"));

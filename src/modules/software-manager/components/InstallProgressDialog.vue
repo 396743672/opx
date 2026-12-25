@@ -1,99 +1,69 @@
 <template>
-  <div class="progress-toast" :class="{ collapsed }">
-    <div class="toast-head" @click="collapsed = !collapsed">
-      <div class="toast-title" :class="{ 'title-failed': task.phase === 'failed' }">
-        <Icon :icon="phaseIcon" class="phase-icon" />
-        <span>{{ phaseText }}</span>
-      </div>
-      <span class="toast-name">{{ task.name }}</span>
-      <div class="toast-head-actions">
-        <span class="tnum text-xs text-muted-foreground">{{ percentDisplay }}%</span>
-        <Icon :icon="collapsed ? 'mdi:chevron-up' : 'mdi:chevron-down'" class="text-muted-foreground" />
-      </div>
+  <div class="progress-toast">
+    <div class="toast-head">
+      <button class="task-toggle" :aria-expanded="!collapsed" @click="collapsed = !collapsed">
+        <span class="toast-title" :class="{ 'title-failed': failed }">
+          <Icon :icon="phaseIcon" />
+          {{ phaseText }}
+        </span>
+        <span class="toast-name" :title="task.name">{{ task.name }}</span>
+        <span v-if="task.percent != null && !missing && !failed" class="tnum text-xs text-muted-foreground">{{ task.percent }}%</span>
+        <Icon :icon="collapsed ? 'mdi:chevron-up' : 'mdi:chevron-down'" />
+      </button>
+      <button class="task-action" :title="dismissText" :aria-label="dismissText" @click="store.dismiss(task.id)">
+        <Icon :icon="missing || failed ? 'mdi:close' : 'mdi:eye-off-outline'" />
+      </button>
     </div>
     <div v-show="!collapsed" class="toast-body">
-      <div v-if="task.phase === 'failed' && task.error" class="error-line">
-        <Icon icon="mdi:alert-circle" />
-        <span>{{ task.error }}</span>
-      </div>
-      <div
-        class="prog-bar"
-        :class="{
-          indeterminate:
-            task.phase === 'building' || (task.total == null && task.phase === 'downloading'),
-        }"
-      >
-        <i :style="{ width: percentDisplay + '%' }"></i>
-      </div>
-      <div class="prog-stats">
-        <span v-if="task.phase === 'downloading'">
-          {{ formatSize(task.downloaded) }}
-          <span v-if="task.total != null">/ {{ formatSize(task.total) }}</span>
-        </span>
-        <span v-else-if="task.phase === 'extracting'">{{ $t('extracting') }}</span>
-        <span v-else-if="task.phase === 'building'">{{ $t('buildingHint') }}</span>
-        <span v-else-if="task.phase === 'failed'" class="text-destructive">{{ $t('installFailed') }}</span>
-        <span v-else class="text-success">{{ $t('installCompleted') }}</span>
-        <span class="tnum">{{ percentDisplay }}%</span>
-      </div>
+      <div v-if="failed" class="error-line">{{ task.error || $t('installFailed') }}</div>
+      <template v-else>
+        <div v-if="!missing" class="prog-bar" :class="{ indeterminate: task.percent == null }">
+          <i :style="{ width: (task.percent ?? 0) + '%' }"></i>
+        </div>
+        <div class="prog-stats">
+          <span v-if="missing">{{ $t('installRecordMissing') }}</span>
+          <span v-else-if="task.sync === 'unavailable'">{{ $t('installSyncUnavailable') }}</span>
+          <span v-else-if="task.phase === 'downloading'">
+            {{ formatSize(task.downloaded) }}
+            <template v-if="task.total != null">/ {{ formatSize(task.total) }}</template>
+          </span>
+          <span v-else-if="task.phase === 'building'">{{ $t('buildingHint') }}</span>
+          <span v-else>{{ $t('extracting') }}</span>
+          <button :disabled="task.checking" @click="store.recheck(task.id)">
+            {{ $t(task.checking ? 'checking' : 'recheckInstall') }}
+          </button>
+        </div>
+      </template>
     </div>
-    <button v-if="task.phase === 'failed' || task.phase === 'completed'" class="dialog-close toast-close" @click="close">
-      <Icon icon="mdi:close" />
-    </button>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { Icon } from '@iconify/vue'
 import { useI18n } from 'vue-i18n'
-import { useInstallStore } from '../stores/install'
+import { useInstallStore, type InstallTask } from '../stores/install'
 
 const { t } = useI18n()
-const installStore = useInstallStore()
+const store = useInstallStore()
+const props = defineProps<{ task: InstallTask }>()
 const collapsed = ref(false)
-
-function close() {
-  installStore.removeTask(props.task.id)
-}
-
-const props = defineProps<{
-  task: {
-    id: string
-    key: string
-    name: string
-    phase: string
-    downloaded: number
-    total: number | null
-    percent: number | null
-    error: string | null
-    installedId: string | null
-  }
-}>()
+const missing = computed(() => props.task.sync === 'missing')
+const failed = computed(() => props.task.phase === 'failed')
+const dismissText = computed(() => t(missing.value || failed.value ? 'close' : 'hideInstallTask'))
+watch([missing, failed], () => { collapsed.value = false })
 
 const phaseIcon = computed(() => {
+  if (missing.value) return 'mdi:help-circle-outline'
   if (props.task.phase === 'downloading') return 'mdi:download'
   if (props.task.phase === 'extracting') return 'mdi:package-variant-closed'
   if (props.task.phase === 'building') return 'mdi:hammer-wrench'
-  if (props.task.phase === 'completed') return 'mdi:check-circle'
   return 'mdi:alert-circle'
 })
-
 const phaseText = computed(() => {
-  if (props.task.phase === 'downloading') return t('downloading')
-  if (props.task.phase === 'extracting') return t('extracting')
-  if (props.task.phase === 'building') return t('building')
-  if (props.task.phase === 'completed') return t('installCompleted')
-  if (props.task.phase === 'failed') return t('installFailed')
-  return ''
-})
-
-const percentDisplay = computed(() => {
-  if (props.task.phase === 'downloading') return props.task.percent ?? 0
-  if (props.task.phase === 'extracting') return props.task.percent ?? 0
-  if (props.task.phase === 'building') return 100
-  if (props.task.phase === 'completed') return 100
-  return 0
+  if (missing.value) return t('installStatusUnknown')
+  if (failed.value) return t('installFailed')
+  return t(props.task.phase)
 })
 
 function formatSize(bytes: number): string {
@@ -108,39 +78,43 @@ function formatSize(bytes: number): string {
   border-radius: 8px;
   border: 1px solid var(--color-border);
   background: var(--color-card);
-  box-shadow: var(--shadow-popover);
-  padding: 10px 14px;
-  min-width: 320px;
-  max-width: 400px;
-  position: relative;
+  padding: 10px 12px;
 }
-.progress-toast.collapsed {
+button {
+  background: none;
+  border: none;
+  color: inherit;
   padding: 0;
+  cursor: pointer;
 }
-.toast-head {
+.toast-head, .task-toggle, .toast-title, .task-action {
   display: flex;
   align-items: center;
   gap: 8px;
-  cursor: pointer;
-  user-select: none;
-  padding: 10px 14px;
 }
-.collapsed .toast-head {
-  padding: 10px 14px;
+.task-toggle, .toast-name {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
 }
 .toast-title {
   font-size: 13px;
   font-weight: 600;
-  display: flex;
-  align-items: center;
   gap: 6px;
+}
+.toast-title, .task-toggle svg, .task-action {
   flex-shrink: 0;
 }
-.title-failed {
-  color: var(--color-destructive);
+.task-action {
+  justify-content: center;
+  color: var(--color-muted-foreground);
+  width: 24px;
+  height: 24px;
+  border-radius: 4px;
 }
-.phase-icon {
-  color: var(--color-primary);
+.task-action:hover {
+  background: var(--color-muted);
+  color: var(--color-foreground);
 }
 .toast-name {
   font-size: 12px;
@@ -148,32 +122,14 @@ function formatSize(bytes: number): string {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  flex: 1;
-  min-width: 0;
-}
-.toast-head-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
 }
 .toast-body {
-  padding: 0 14px 10px;
-}
-.error-line {
-  display: flex;
-  align-items: flex-start;
-  gap: 6px;
-  margin-bottom: 6px;
+  margin-top: 8px;
   font-size: 12px;
-  color: var(--color-destructive);
-  line-height: 1.4;
 }
-.error-line svg {
-  width: 14px;
-  height: 14px;
-  flex-shrink: 0;
-  margin-top: 1px;
+.title-failed, .error-line {
+  color: var(--color-destructive);
+  overflow-wrap: anywhere;
 }
 .prog-bar {
   height: 6px;
@@ -200,20 +156,16 @@ function formatSize(bytes: number): string {
 }
 .prog-stats {
   display: flex;
+  align-items: center;
   justify-content: space-between;
-  font-size: 11px;
+  gap: 12px;
   color: var(--color-muted-foreground);
 }
-/* 定位与尺寸覆盖全局 .dialog-close（scoped 带 [data-v-*]，特异性更高） */
-.toast-close {
-  position: absolute;
-  top: 8px;
-  right: 8px;
-  width: 22px;
-  height: 22px;
+.prog-stats button {
+  flex-shrink: 0;
+  color: var(--color-primary);
 }
-.toast-close svg {
-  width: 14px;
-  height: 14px;
+.prog-stats button:disabled {
+  cursor: wait;
 }
 </style>

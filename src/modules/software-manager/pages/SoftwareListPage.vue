@@ -119,24 +119,6 @@
       @close="backupTarget = null"
     />
   </div>
-
-  <!-- 右下角浮动进度通知容器（Teleport 到 body 确保 fixed 相对窗口） -->
-  <Teleport to="body">
-    <div v-if="installStore.activeTasks.length" class="progress-panel">
-      <div class="progress-panel-header" @click="allCollapsed = !allCollapsed">
-        <Icon icon="mdi:download" class="text-primary" />
-        <span>{{ $t('downloading') }} ({{ installStore.activeTasks.length }})</span>
-        <Icon :icon="allCollapsed ? 'mdi:chevron-up' : 'mdi:chevron-down'" class="text-muted-foreground ml-auto" />
-      </div>
-      <div v-show="!allCollapsed" class="progress-panel-body">
-        <InstallProgressDialog
-          v-for="task in installStore.activeTasks"
-          :key="task.id"
-          :task="task"
-        />
-      </div>
-    </div>
-  </Teleport>
 </template>
 
 <script setup lang="ts">
@@ -144,9 +126,7 @@ import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { onDataRefresh } from '@/composables/useDataRefresh'
 import { Icon } from '@iconify/vue'
 import { invoke } from '@/utils/ipc'
-import { listen, type UnlistenFn } from '@/utils/transport'
 import { useI18n } from 'vue-i18n'
-import { useToast } from '@/composables/useToast'
 import PageHeader from '@/components/PageHeader.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import SoftwareInstanceRow from '../components/SoftwareInstanceRow.vue'
@@ -161,7 +141,6 @@ import LogViewerDialog from '../components/LogViewerDialog.vue'
 import GlobalLogSearchDialog from '../components/GlobalLogSearchDialog.vue'
 import InstallationRepairDialog from '../components/InstallationRepairDialog.vue'
 import BackupRestoreDialog from '../components/BackupRestoreDialog.vue'
-import InstallProgressDialog from '../components/InstallProgressDialog.vue'
 import { useLifecycleStore } from '../stores/lifecycle'
 import { useInstallStore } from '../stores/install'
 import { SoftwareCategory, SoftwareStatus, type InstalledSoftware } from '@/models/software'
@@ -169,7 +148,6 @@ import type { UpgradeInfo } from '@/models/software'
 
 const lifecycleStore = useLifecycleStore()
 const { t } = useI18n()
-const { toast } = useToast()
 
 const installed = ref<InstalledSoftware[]>([])
 const showLogSearch = ref(false)
@@ -193,9 +171,7 @@ const installStore = useInstallStore()
 const upgradeMap = ref<Record<string, string>>({})
 // 实例 id → 可回滚的旧版本（该实例目录下存在 <ver>.bak 备份时）
 const rollbackMap = ref<Record<string, string>>({})
-const allCollapsed = ref(false)
 let pollTimer: ReturnType<typeof setInterval> | null = null
-let completedUnlisten: UnlistenFn | null = null
 
 function applyUpgrades(list: UpgradeInfo[]) {
   const map: Record<string, string> = {}
@@ -210,24 +186,29 @@ function applyUpgrades(list: UpgradeInfo[]) {
   rollbackMap.value = rb
 }
 
+let upgradeRequest = 0
 /** 内置检测先行返回；随后并行在线刷新，失败静默回退 */
 async function loadUpgrades() {
+  const request = ++upgradeRequest
   try {
     const list = await invoke<UpgradeInfo[]>('check_upgrades')
+    if (request !== upgradeRequest) return
     applyUpgrades(list)
-    refreshUpgrades(list.map((u) => u.key))
+    void refreshUpgrades(list.map((u) => u.key), request)
   } catch (e) {
     console.error('check_upgrades failed:', e)
   }
 }
 
-async function refreshUpgrades(keys: string[]) {
+async function refreshUpgrades(keys: string[], request: number) {
   const uniq = [...new Set(keys)]
   await Promise.allSettled(
     uniq.map((k) => invoke('fetch_remote_versions_for', { key: k })),
   )
   try {
-    applyUpgrades(await invoke<UpgradeInfo[]>('check_upgrades'))
+    if (request !== upgradeRequest) return
+    const list = await invoke<UpgradeInfo[]>('check_upgrades')
+    if (request === upgradeRequest) applyUpgrades(list)
   } catch (e) {
     console.error('refresh upgrades failed:', e)
   }
@@ -237,8 +218,7 @@ async function refreshUpgrades(keys: string[]) {
 async function onUpgrade(item: InstalledSoftware) {
   if (installStore.hasActiveTask(item.key)) return // 该软件已有安装/升级任务防重
   try {
-    const installId = (await invoke('upgrade_software', { installedId: item.id })) as string
-    installStore.createTask(installId, item.key, `升级 ${item.name}`)
+    await installStore.startTask('upgrade_software', { installedId: item.id }, item.key, `升级 ${item.name}`)
   } catch (e) {
     console.error('upgrade failed:', e)
   }
@@ -368,14 +348,18 @@ function mergeStatus(item: InstalledSoftware): InstalledSoftware {
   }
 }
 
+// 切页首次加载、定时轮询和安装完成刷新可能重叠，旧清单不能覆盖新结果。
+let installedRequest = 0
 async function loadInstalled() {
+  const request = ++installedRequest
   loading.value = true
   try {
-    installed.value = (await invoke('list_installed_software')) as InstalledSoftware[]
+    const list = await invoke<InstalledSoftware[]>('list_installed_software')
+    if (request === installedRequest) installed.value = list
   } catch (e) {
     console.error('Failed to load installed:', e)
   } finally {
-    loading.value = false
+    if (request === installedRequest) loading.value = false
   }
 }
 
@@ -488,25 +472,16 @@ onDataRefresh(() => {
   void loadUpgrades()
 })
 
-onMounted(async () => {
-  await installStore.initEvents()
-  await loadInstalled()
-  loadUpgrades()
-  // 30s 兜底轮询（事件丢失时仍能同步状态）
+onMounted(() => {
+  void loadInstalled()
+  void loadUpgrades()
+  // 同步注册，避免切页后才完成首次加载，留下无人清理的定时器。
   pollTimer = setInterval(loadInstalled, 30_000)
-  // 升级/安装完成时自动刷新已装列表与可升级徽标（与 RepositoryPage 模式一致）
-  completedUnlisten = await listen('install-progress', (event) => {
-    const payload = event.payload as any
-    if (payload.phase === 'completed') {
-      loadInstalled()
-      loadUpgrades()
-      // 旧版本目录删不掉（仍被占用）：后端在事件里带了路径，必须告诉用户去手动清理，
-      // 否则磁盘上悄悄留着一份孤儿目录用户无从得知。给 8s 让用户来得及读。
-      if (payload.leftover_path) {
-        toast(t('upgradeLeftoverLeft', { path: payload.leftover_path }), 'err', 8000)
-      }
-    }
-  })
+})
+
+watch(() => installStore.lastCompleted, () => {
+  void loadInstalled()
+  void loadUpgrades()
 })
 
 // 监听 lifecycle store 状态变更：当状态转为 Starting/Stopping/Stopped/Error/Running
@@ -532,14 +507,9 @@ watch(
 )
 
 onBeforeUnmount(() => {
-  installStore.cleanup()
   if (pollTimer) {
     clearInterval(pollTimer)
     pollTimer = null
-  }
-  if (completedUnlisten) {
-    completedUnlisten()
-    completedUnlisten = null
   }
 })
 </script>
@@ -585,45 +555,5 @@ onBeforeUnmount(() => {
   .instance-grid {
     grid-template-columns: repeat(2, 1fr);
   }
-}
-
-/* 右下角浮动进度面板 */
-.progress-panel {
-  position: fixed;
-  bottom: 16px;
-  right: 16px;
-  z-index: 100;
-  width: 360px;
-  border-radius: 10px;
-  border: 1px solid var(--color-border);
-  background: var(--color-popover);
-  box-shadow: var(--shadow-popover);
-  overflow: hidden;
-}
-.progress-panel-header {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 10px 14px;
-  font-size: 13px;
-  font-weight: 600;
-  cursor: pointer;
-  user-select: none;
-  background: var(--color-muted);
-}
-.progress-panel-header svg {
-  width: 16px;
-  height: 16px;
-}
-.ml-auto {
-  margin-left: auto;
-}
-.progress-panel-body {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 6px 8px;
-  max-height: 360px;
-  overflow-y: auto;
 }
 </style>

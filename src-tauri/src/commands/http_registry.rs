@@ -222,6 +222,15 @@ pub fn build_registry<R: tauri::Runtime>(handle: &tauri::AppHandle<R>) -> Regist
         })
     });
     let h = handle.clone();
+    reg.register("get_install_progress", move |_ctx, args| {
+        let h = h.clone();
+        Box::pin(async move {
+            let install_id: String = arg(&args, "install_id")?;
+            let st = h.state::<Arc<SoftwareManager>>();
+            val(software::get_install_progress(st, install_id))
+        })
+    });
+    let h = handle.clone();
     reg.register("get_software_status", move |_ctx, args| {
         let h = h.clone(); // Fn 闭包按调用克隆（future 须 'static）
         Box::pin(async move {

@@ -169,6 +169,15 @@ pub async fn apply_installation_repair(
         }).await.map_err(|e| format!("安装修复任务失败：{e}"))?
     })
 }
+/// 按本次安装/升级的任务 ID 补查最新进度。无记录不等于安装成功或失败。
+#[tauri::command]
+pub fn get_install_progress(
+    manager: State<'_, Arc<SoftwareManager>>,
+    install_id: String,
+) -> Option<serde_json::Value> {
+    manager.get_install_progress(&install_id)
+}
+
 /// 安装预置软件（在线镜像）
 #[tauri::command]
 pub async fn install_software(
@@ -181,7 +190,7 @@ pub async fn install_software(
     installer::register_install_audit(&install_id, "install", &params.key, &params.version);
     let manager_arc: Arc<SoftwareManager> = manager.inner().clone();
     let install_id_for_task = install_id.clone();
-    let sink = ctx.sink.clone();
+    let sink = manager_arc.track_install(&install_id, ctx.sink.clone());
     tauri::async_runtime::spawn(async move {
         installer::install_software(sink, manager_arc, params, install_id_for_task).await;
     });
@@ -189,7 +198,7 @@ pub async fn install_software(
 }
 
 /// 替换式升级：独占新版目录 → 下载 → 停旧 → 迁移与备份 → 原位更新记录。
-/// 返回安装任务 id（供前端 createTask 跟踪进度），进度/完成事件复用 install-progress。
+/// 返回安装任务 id（供前端跟踪和补查进度），进度/完成事件复用 install-progress。
 #[tauri::command]
 pub async fn upgrade_software(
     manager: State<'_, Arc<SoftwareManager>>,
@@ -206,7 +215,7 @@ pub async fn upgrade_software(
     let installed_id_for_task = installed_id.clone();
     let install_id_for_task = install_id.clone();
     // spawn 需 'static：先构造owned 的事件通道再move 进去。
-    let sink = ctx.sink.clone();
+    let sink = manager_arc.track_install(&install_id, ctx.sink.clone());
     tauri::async_runtime::spawn(async move {
         let audit_target_for_task = audit_target.clone();
         let r = do_upgrade(
@@ -490,7 +499,7 @@ pub async fn install_custom(
     installer::register_install_audit(&install_id, "install_custom", &params.name, "");
     let manager_arc: Arc<SoftwareManager> = manager.inner().clone();
     let install_id_for_task = install_id.clone();
-    let sink = ctx.sink.clone();
+    let sink = manager_arc.track_install(&install_id, ctx.sink.clone());
     tauri::async_runtime::spawn(async move {
         installer::install_custom(sink, manager_arc, params, install_id_for_task).await;
     });

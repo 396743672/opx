@@ -25,6 +25,7 @@
   <StopProgressDialog v-if="showStopProgress" />
   <ErrorDialog v-if="lifecycleStore.errorMessage" />
   <ConfirmDialog />
+  <InstallProgressPanel v-if="!needToken && lockStore.unlocked && !booting" />
   <ToastHost />
 </template>
 
@@ -41,6 +42,8 @@ import TokenGate from '@/components/TokenGate.vue'
 import { useSettingsStore } from '@/stores/settings'
 import { useSystemStore } from '@/stores/system'
 import { appBooting } from '@/composables/appBooting'
+import InstallProgressPanel from '@/modules/software-manager/components/InstallProgressPanel.vue'
+import { useInstallStore } from '@/modules/software-manager/stores/install'
 import { useLifecycleStore } from '@/modules/software-manager/stores/lifecycle'
 import { useLockStore } from '@/stores/lock'
 import { invoke } from '@/utils/ipc'
@@ -56,6 +59,7 @@ import type { FullMachineCompleted } from '@/models/fullmachine'
 const settingsStore = useSettingsStore()
 const systemStore = useSystemStore()
 const lifecycleStore = useLifecycleStore()
+const installStore = useInstallStore()
 const lockStore = useLockStore()
 const router = useRouter()
 const { t } = useI18n()
@@ -132,7 +136,21 @@ async function onChoose(choice: 'tray' | 'exit', remember: boolean) {
   }
 }
 
+// 安装任务的生命周期跨路由。页面只消费结果，不负责启停监听。
+function syncInstalls() {
+  if (!needToken.value && document.visibilityState === 'visible') installStore.syncTasks()
+}
+watch(() => router.currentRoute.value.fullPath, syncInstalls)
+watch(() => installStore.lastCompleted, (payload) => {
+  if (payload && payload.leftover_path && lockStore.unlocked && !needToken.value) {
+    toast(t('upgradeLeftoverLeft', { path: payload.leftover_path }), 'err', 8000)
+  }
+}, { flush: 'sync' })
+
 onMounted(async () => {
+  if (!needToken.value) void installStore.initEvents()
+  document.addEventListener('visibilitychange', syncInstalls)
+  window.addEventListener('focus', syncInstalls)
   // 冷首采样（本机实测 WMI/PDH/DXGI 约 2.6s）与设置加载并行：
   // 此时 OPX 启动遮罩仍在主界面之上，用户先看到 OPX，数据同时在后台拉取。
   // 最短展示 900ms：冷采样快时也能看清「正在加载监控数据」与进度条，不会一闪而过
@@ -274,6 +292,9 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  document.removeEventListener('visibilitychange', syncInstalls)
+  window.removeEventListener('focus', syncInstalls)
+  installStore.cleanup()
   systemStore.stopPolling()
   unlistenClose?.()
   unlistenStopComplete?.()

@@ -102,24 +102,6 @@
       @cancel="showCustomDialog = false"
       @installed="onInstalled"
     />
-
-    <!-- 右下角浮动进度通知容器（Teleport 到 body 确保 fixed 相对窗口） -->
-    <Teleport to="body">
-    <div v-if="installStore.activeTasks.length" class="progress-panel">
-      <div class="progress-panel-header" @click="allCollapsed = !allCollapsed">
-        <Icon icon="mdi:download" class="text-primary" />
-        <span>{{ $t('downloading') }} ({{ installStore.activeTasks.length }})</span>
-        <Icon :icon="allCollapsed ? 'mdi:chevron-up' : 'mdi:chevron-down'" class="text-muted-foreground ml-auto" />
-      </div>
-      <div v-show="!allCollapsed" class="progress-panel-body">
-        <InstallProgressDialog
-          v-for="task in installStore.activeTasks"
-          :key="task.id"
-          :task="task"
-        />
-      </div>
-    </div>
-    </Teleport>
   </div>
   <Teleport to="body">
     <div v-if="catalogStore.error" class="overlay" @click.self="catalogStore.error = null">
@@ -135,11 +117,10 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
+import { ref, computed, watch, onMounted } from 'vue'
 import { onDataRefresh } from '@/composables/useDataRefresh'
 import { Icon } from '@iconify/vue'
 import { invoke } from '@/utils/ipc'
-import { listen, type UnlistenFn } from '@/utils/transport'
 import { useI18n } from 'vue-i18n'
 import PageHeader from '@/components/PageHeader.vue'
 import EmptyState from '@/components/EmptyState.vue'
@@ -147,7 +128,6 @@ import SoftwareCard from '../components/SoftwareCard.vue'
 import CategoryTabs from '../components/CategoryTabs.vue'
 import type { CategoryTab } from '../components/CategoryTabs.vue'
 import InstallDialog from '../components/InstallDialog.vue'
-import InstallProgressDialog from '../components/InstallProgressDialog.vue'
 import CustomInstallDialog from '../components/CustomInstallDialog.vue'
 import { useCatalogStore } from '../stores/catalog'
 import { useInstallStore } from '../stores/install'
@@ -162,7 +142,6 @@ const installStore = useInstallStore()
 const showInstallDialog = ref(false)
 const showCustomDialog = ref(false)
 const selectedEntry = ref<CatalogEntry | null>(null)
-const allCollapsed = ref(false)
 const installedList = ref<InstalledSoftware[]>([])
 const defaultJreId = ref<string | null>(null)
 
@@ -204,8 +183,6 @@ watch(
   },
 )
 
-let completedUnlisten: UnlistenFn | null = null
-
 function getInstalledVersion(key: string): string | null {
   const found = installedList.value.find((s) => s.key === key && !s.is_custom)
   return found ? found.version : null
@@ -234,17 +211,16 @@ async function batchInstall() {
     for (const entry of entries) {
       const version =
         entry.versions.find((v) => v.version === entry.default_version) ?? entry.versions[0]
-      if (!version) continue
+      if (!version || !isSelectable(entry)) continue
       try {
-        const installId = await invoke('install_software', {
+        await installStore.startTask('install_software', {
           params: {
             key: entry.key,
             version: version.version,
             mirror_index: 0,
             set_as_default_jre: false,
           },
-        }) as string
-        installStore.createTask(installId, entry.key, `${entry.name} ${version.version}`)
+        }, entry.key, `${entry.name} ${version.version}`)
       } catch (e) {
         console.error(`Failed to install ${entry.key}:`, e)
       }
@@ -293,22 +269,26 @@ function openCustomInstall() {
 function onInstalled(_id: string) {
   showInstallDialog.value = false
   showCustomDialog.value = false
-  // 刷新已安装列表
-  loadInstalled()
+  // 命令返回仅代表受理；完成后的清单刷新统一由 lastCompleted 触发。
 }
 
+let installedRequest = 0
 async function loadInstalled() {
+  const request = ++installedRequest
   try {
-    installedList.value = await invoke('list_installed_software') as InstalledSoftware[]
+    const list = await invoke<InstalledSoftware[]>('list_installed_software')
+    if (request === installedRequest) installedList.value = list
   } catch (e) {
     console.error('Failed to load installed:', e)
   }
 }
 
+let jreRequest = 0
 async function loadDefaultJre() {
+  const request = ++jreRequest
   try {
     const settings = await invoke('get_settings') as AppSettings
-    defaultJreId.value = settings.jre_default_id ?? null
+    if (request === jreRequest) defaultJreId.value = settings.jre_default_id ?? null
   } catch (e) {
     console.error('Failed to load settings:', e)
   }
@@ -325,23 +305,11 @@ onMounted(async () => {
   await catalogStore.loadCatalog()
   await loadInstalled()
   await loadDefaultJre()
-  await installStore.initEvents()
-  // 监听安装完成事件，自动刷新已安装列表与默认 JRE
-  completedUnlisten = await listen('install-progress', (event) => {
-    const payload = event.payload as any
-    if (payload.phase === 'completed') {
-      loadInstalled()
-      loadDefaultJre()
-    }
-  })
 })
 
-onUnmounted(() => {
-  installStore.cleanup()
-  if (completedUnlisten) {
-    completedUnlisten()
-    completedUnlisten = null
-  }
+watch(() => installStore.lastCompleted, () => {
+  void loadInstalled()
+  void loadDefaultJre()
 })
 </script>
 
@@ -473,45 +441,5 @@ onUnmounted(() => {
 @keyframes spin {
   from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }
-}
-
-/* 右下角浮动进度面板 */
-.progress-panel {
-  position: fixed;
-  bottom: 16px;
-  right: 16px;
-  z-index: 100;
-  width: 360px;
-  border-radius: 10px;
-  border: 1px solid var(--color-border);
-  background: var(--color-popover);
-  box-shadow: var(--shadow-popover);
-  overflow: hidden;
-}
-.progress-panel-header {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 10px 14px;
-  font-size: 13px;
-  font-weight: 600;
-  cursor: pointer;
-  user-select: none;
-  background: var(--color-muted);
-}
-.progress-panel-header svg {
-  width: 16px;
-  height: 16px;
-}
-.ml-auto {
-  margin-left: auto;
-}
-.progress-panel-body {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 6px 8px;
-  max-height: 360px;
-  overflow-y: auto;
 }
 </style>

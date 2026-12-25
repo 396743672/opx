@@ -19,6 +19,7 @@ pub mod backup_scheduler;
 pub mod catalog;
 pub mod config_editor;
 pub mod health_check;
+mod install_progress;
 pub mod installer;
 pub mod lifecycle;
 pub mod log_viewer;
@@ -76,6 +77,7 @@ pub struct SoftwareManager {
     catalog: RwLock<Catalog>,
     installed: RwLock<InstalledSoftwareList>,
     install_tasks: Mutex<HashMap<String, InstallTaskState>>,
+    install_progress: Mutex<install_progress::InstallProgress>,
 }
 
 /// 启动对账：纠正跨启动残留的状态。
@@ -131,6 +133,7 @@ impl SoftwareManager {
             catalog: RwLock::new(builtin),
             installed: RwLock::new(installed),
             install_tasks: Mutex::new(HashMap::new()),
+            install_progress: Default::default(),
         }
     }
 
@@ -525,11 +528,12 @@ mod tests {
         InstalledSoftwareList { software: items }
     }
 
-    fn test_manager(items: Vec<InstalledSoftware>) -> SoftwareManager {
+    pub(super) fn test_manager(items: Vec<InstalledSoftware>) -> SoftwareManager {
         SoftwareManager {
             installed: RwLock::new(list(items)),
             catalog: RwLock::new(Catalog { updated_at: None, entries: vec![] }),
             install_tasks: Mutex::new(HashMap::new()),
+            install_progress: Default::default(),
         }
     }
 

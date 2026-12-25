@@ -212,19 +212,14 @@ async function refreshVersions() {
 async function install() {
   installing.value = true
   try {
-    const installId = await invoke('install_software', {
+    const installId = await useInstallStore().startTask('install_software', {
       params: {
         key: props.entry.key,
         version: selectedVersion.value.version,
         mirror_index: selectedMirrorIdx.value,
         set_as_default_jre: false,
       },
-    }) as string
-    useInstallStore().createTask(
-      installId,
-      props.entry.key,
-      `${props.entry.name} ${selectedVersion.value.version}`,
-    )
+    }, props.entry.key, `${props.entry.name} ${selectedVersion.value.version}`)
     emit('installed', installId)
   } catch (e) {
     console.error('Failed to install:', e)
