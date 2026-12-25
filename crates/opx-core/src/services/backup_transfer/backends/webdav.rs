@@ -1,11 +1,15 @@
 //! WebDAV 后端（reqwest 手写 REST，§8.4）：PROPFIND / MKCOL / PUT / DELETE。
 //!
-//! - 断点续传：优先 `Content-Range` 范围 PUT；服务端不支持 → 整文件重传（§6.1/§6.7）。
+//! - WebDAV 没有通用追加语义：一次流式 PUT 写入 .part，读回校验后 MOVE。
 //! - TLS：默认强制校验；`accept_invalid_certs=true` 仅在用户显式勾选后出现（§8.3）。
 //! - SSRF：协议白名单 + 拒绝内网元数据地址（§8.2）。
 
 use std::collections::HashSet;
-use std::io::Write;
+use std::sync::Arc;
+use tokio::io::AsyncWriteExt;
+use tokio_util::io::ReaderStream;
+use crate::event::EventSink;
+use super::super::event_degrade::{emit_progress, ProgressPayload};
 use std::path::Path;
 use std::time::Duration;
 
@@ -23,11 +27,18 @@ use crate::services::backup_transfer::model::{
     RemoteEntryKind, RemoteManifestSidecar, Secret, TestResult, TransferJob,
 };
 
-pub struct WebdavBackend;
+#[derive(Default)]
+pub struct WebdavBackend {
+    sink: Option<Arc<dyn EventSink>>,
+}
 
 impl WebdavBackend {
     pub fn new() -> Result<Self, TransferError> {
-        Ok(WebdavBackend)
+        Ok(Self::default())
+    }
+
+    pub(crate) fn with_sink(sink: Arc<dyn EventSink>) -> Self {
+        Self { sink: Some(sink) }
     }
 
     /// 校验 URL 协议白名单 + SSRF（§8.2）。
@@ -64,12 +75,99 @@ impl WebdavBackend {
         Ok(full)
     }
 
-    fn client_for(dest: &Destination) -> Result<reqwest::Client, TransferError> {
-        let mut b = reqwest::Client::builder().timeout(Duration::from_secs(60));
+    /// 所有阶段共用同一认证策略，客户端只访问已配置目的地，不使用服务端返回的 URL 发请求。
+    fn client_for(dest: &Destination, cred: Option<&Secret>) -> Result<reqwest::Client, TransferError> {
+        use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
+        let mut b = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(60));
         if dest.accept_invalid_certs {
             b = b.danger_accept_invalid_certs(true);
         }
+        if let Some(c) = cred {
+            // 兼容旧配置：未单独设置用户名时，凭据为完整的 user:password。
+            let pair = match dest.username.as_deref().filter(|s| !s.is_empty()) {
+                Some(user) => format!("{user}:{}", c.as_str()),
+                None => c.as_str().to_owned(),
+            };
+            let mut auth = HeaderValue::from_str(&format!("Basic {}", base64_encode(&pair)))
+                .map_err(|_| TransferError::AuthRequired)?;
+            auth.set_sensitive(true);
+            let mut headers = HeaderMap::new();
+            headers.insert(AUTHORIZATION, auth);
+            b = b.default_headers(headers);
+        }
         b.build().map_err(|e| TransferError::Io(format!("http client: {e}")))
+    }
+
+    async fn put_file(
+        &self, dest: &Destination, cred: Option<&Secret>, job: &TransferJob,
+        path: &Path, cancel: &CancellationToken,
+    ) -> Result<u64, TransferError> {
+        let client = Self::client_for(dest, cred)?;
+        let url = Self::join_url(dest, job, true)?;
+        let mut dir = Self::guard_url(dest)?;
+        let rp = job.remote_path.as_ref().ok_or_else(|| TransferError::InvalidPath("remote_path missing".into()))?;
+        for part in rp.dir.split('/').filter(|p| !p.is_empty()) {
+            dir.push('/');
+            dir.push_str(part);
+            let res = client.request(Method::from_bytes(b"MKCOL").unwrap(), &dir).send().await?;
+            if !res.status().is_success() && res.status().as_u16() != 405 {
+                return Err(TransferError::Io(format!("webdav MKCOL: {}", res.status())));
+            }
+        }
+        let file = tokio::fs::File::open(path).await
+            .map_err(|e| TransferError::Io(format!("open webdav source: {e}")))?;
+        let total = job.bytes_total;
+        let sink = self.sink.clone();
+        let job = job.clone();
+        let mut sent = 0u64;
+        let mut last = 0;
+        let stream = ReaderStream::with_capacity(file, 256 * 1024).inspect(move |item| {
+            if let (Ok(chunk), Some(sink)) = (item, &sink) {
+                sent += chunk.len() as u64;
+                let percent = (sent.saturating_mul(100) / total.max(1)).min(99) as u8;
+                if percent > last {
+                    last = percent;
+                    emit_progress(sink.as_ref(), &ProgressPayload {
+                        job_id: job.id.clone(), snapshot_id: job.snapshot_id.clone(),
+                        destination_id: job.destination_id.clone(), bytes_sent: sent,
+                        bytes_total: total, percent, phase: "uploading".into(),
+                    });
+                }
+            }
+        });
+        let req = client.put(url).header("Content-Type", "application/octet-stream")
+            .header("Content-Length", total).body(reqwest::Body::wrap_stream(stream));
+        let res = tokio::select! {
+            _ = cancel.cancelled() => return Err(TransferError::Cancelled),
+            res = req.send() => res?,
+        };
+        if !res.status().is_success() {
+            return Err(TransferError::Io(format!("webdav PUT: {}", res.status())));
+        }
+        Ok(total)
+    }
+
+    /// 成功响应不等于完整写入。流式读回临时对象，禁止把残缺包发布并触发本地清理。
+    async fn verify_part(
+        client: &reqwest::Client, url: &str, job: &TransferJob, expected: &str,
+    ) -> Result<(), TransferError> {
+        let res = client.get(url).send().await?.error_for_status()?;
+        let mut stream = res.bytes_stream();
+        let mut hasher = Sha256::new();
+        let mut total = 0;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            total += chunk.len() as u64;
+            hasher.update(&chunk);
+        }
+        if total != job.bytes_total || !hex(&hasher.finalize()).eq_ignore_ascii_case(expected) {
+            return Err(TransferError::IntegrityMismatch {
+                dest_id: job.destination_id.clone(), snapshot_id: job.snapshot_id.clone(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -79,10 +177,10 @@ impl TransferBackend for WebdavBackend {
         "webdav"
     }
 
-    async fn test(&self, dest: &Destination) -> Result<TestResult, TransferError> {
+    async fn test(&self, dest: &Destination, cred: Option<&Secret>) -> Result<TestResult, TransferError> {
         let start = std::time::Instant::now();
         let url = Self::guard_url(dest)?;
-        let client = Self::client_for(dest)?;
+        let client = Self::client_for(dest, cred)?;
         let resp = tokio::time::timeout(Duration::from_secs(15), async {
             client.request(Method::from_bytes(b"PROPFIND").unwrap(), &url)
                 .header("Depth", "0")
@@ -105,69 +203,41 @@ impl TransferBackend for WebdavBackend {
         cred: Option<&Secret>,
         job: &TransferJob,
         offset: u64,
-        chunk: &[u8],
+        _chunk: &[u8],
         cancel: &CancellationToken,
     ) -> Result<u64, TransferError> {
         if cancel.is_cancelled() {
             return Err(TransferError::Cancelled);
         }
-        let url = Self::join_url(dest, job, true)?;
-        let client = Self::client_for(dest)?;
-        let mut req = client.put(&url).header("Content-Type", "application/octet-stream");
-        if let Some(c) = cred {
-            req = req.header("Authorization", format!("Basic {}", base64_encode(c.as_str())));
+        if offset != 0 {
+            return Err(TransferError::InvalidState("webdav requires a complete PUT".into()));
         }
-        // Content-Range 范围 PUT（服务端不支持时通常整文件覆盖，此处作尽力续传）
-        if offset > 0 {
-            let end = offset + chunk.len() as u64 - 1;
-            req = req.header("Content-Range", format!("bytes {offset}-{end}/*"));
-        }
-        let resp = tokio::time::timeout(
-            Duration::from_secs(60),
-            req.body(chunk.to_vec()).send(),
-        )
-        .await
-        .map_err(|_| TransferError::Timeout)??;
-        if !resp.status().is_success() {
-            return Err(TransferError::Unreachable {
-                dest_id: dest.id.clone(),
-            });
-        }
-        Ok(chunk.len() as u64)
+        // 和百度后端一样直接使用 job 对应的源文件；返回整文件长度，runner 不再分片 PUT。
+        let path = super::super::service::job_zip_path(job);
+        self.put_file(dest, cred, job, &path, cancel).await
     }
 
     async fn remote_size(
         &self,
-        dest: &Destination,
-        job: &TransferJob,
+        _dest: &Destination,
+        _cred: Option<&Secret>,
+        _job: &TransferJob,
     ) -> Result<Option<u64>, TransferError> {
-        let url = Self::join_url(dest, job, true)?;
-        let client = Self::client_for(dest)?;
-        let resp = client
-            .request(Method::from_bytes(b"PROPFIND").unwrap(), &url)
-            .header("Depth", "0")
-            .send()
-            .await
-            .map_err(|_| TransferError::Unreachable { dest_id: dest.id.clone() })?;
-        if resp.status().as_u16() == 404 {
-            return Ok(None);
-        }
-        let text = resp.text().await.map_err(|e| TransferError::Io(format!("propfind body: {e}")))?;
-        // 从 CDATA/Content-Length 中解析；WebDAV 服务端差异大，失败返回 None（整文件重传）
-        let size = parse_propfind_content_length(&text);
-        Ok(size)
+        Ok(None) // 不支持安全续写，重试始终从头覆盖 .part。
     }
 
     async fn finalize(
         &self,
         dest: &Destination,
+        cred: Option<&Secret>,
         job: &TransferJob,
         sha256_hex: &str,
         manifest: &RemoteManifestSidecar,
     ) -> Result<(), TransferError> {
         let part_url = Self::join_url(dest, job, true)?;
         let final_url = Self::join_url(dest, job, false)?;
-        let client = Self::client_for(dest)?;
+        let client = Self::client_for(dest, cred)?;
+        Self::verify_part(&client, &part_url, job, sha256_hex).await?;
         // MOVE .part → .zip（WebDAV 同目录原子 rename 语义，Overwrite=T）
         let resp = client
             .request(Method::from_bytes(b"MOVE").unwrap(), &part_url)
@@ -208,29 +278,19 @@ impl TransferBackend for WebdavBackend {
         Ok(())
     }
 
-    async fn apply_retention(&self, dest: &Destination, keep: usize) -> Result<(), TransferError> {
-        // PROPFIND Depth=1 列目录 → 按名称中的 snapshot_id（含时间）倒序保留 keep 个
+    async fn apply_retention(&self, dest: &Destination, cred: Option<&Secret>, keep: usize) -> Result<(), TransferError> {
         let base = Self::guard_url(dest)?;
-        let client = Self::client_for(dest)?;
-        let resp = client
-            .request(Method::from_bytes(b"PROPFIND").unwrap(), &base)
-            .header("Depth", "infinity")
-            .send()
-            .await
-            .map_err(|_| TransferError::Unreachable { dest_id: dest.id.clone() })?;
-        if !resp.status().is_success() && resp.status().as_u16() != 207 {
-            return Err(TransferError::Io("webdav PROPFIND retention failed".into()));
-        }
-        let body = resp.text().await.map_err(|e| TransferError::Io(format!("propfind: {e}")))?;
-        let mut names: Vec<String> = parse_propfind_hrefs(&body)
-            .into_iter()
-            .filter(|h| h.ends_with(".zip") && !h.ends_with(".part"))
-            .collect();
-        names.sort(); // snapshot_id 形如 YYYYMMDD_HHMMSS，字典序即时间序
-        names.reverse();
-        for old in names.into_iter().skip(keep) {
-            let _ = client.delete(&old).send().await;
-            let _ = client.delete(format!("{old}.sha256")).send().await;
+        let client = Self::client_for(dest, cred)?;
+        let entries = self.list_remote(dest, cred).await?;
+        for old in entries.into_iter().skip(keep) {
+            // 只从本目的地拼接已校验的相对路径，不能将认证头转发给外部 href。
+            validate_remote_key(&old.key)?;
+            for key in [&old.key, &old.checksum_entry().key, &old.manifest_entry().key] {
+                let res = client.delete(format!("{base}/{key}")).send().await?;
+                if !res.status().is_success() && res.status().as_u16() != 404 {
+                    return Err(TransferError::RetentionFailed(format!("webdav DELETE: {}", res.status())));
+                }
+            }
         }
         Ok(())
     }
@@ -241,13 +301,10 @@ impl TransferBackend for WebdavBackend {
         cred: Option<&Secret>,
     ) -> Result<Vec<RemoteBackupEntry>, TransferError> {
         let base = Self::guard_url(dest)?;
-        let client = Self::client_for(dest)?;
-        let mut req = client
+        let client = Self::client_for(dest, cred)?;
+        let req = client
             .request(Method::from_bytes(b"PROPFIND").unwrap(), &base)
             .header("Depth", "infinity");
-        if let Some(c) = cred {
-            req = req.header("Authorization", format!("Basic {}", base64_encode(c.as_str())));
-        }
         let resp = tokio::time::timeout(Duration::from_secs(15), req.send())
             .await
             .map_err(|_| TransferError::Timeout)?
@@ -308,11 +365,8 @@ impl TransferBackend for WebdavBackend {
         }
         let base = Self::guard_url(dest)?;
         let url = format!("{base}/{}", entry.key);
-        let client = Self::client_for(dest)?;
-        let mut req = client.get(&url);
-        if let Some(c) = cred {
-            req = req.header("Authorization", format!("Basic {}", base64_encode(c.as_str())));
-        }
+        let client = Self::client_for(dest, cred)?;
+        let req = client.get(&url);
         let resp = tokio::time::timeout(Duration::from_secs(60), req.send())
             .await
             .map_err(|_| TransferError::Timeout)?
@@ -327,7 +381,7 @@ impl TransferBackend for WebdavBackend {
             std::fs::create_dir_all(parent)
                 .map_err(|e| TransferError::Io(format!("mkdir staging: {e}")))?;
         }
-        let mut out = std::fs::File::create(local_path)
+        let mut out = tokio::fs::File::create(local_path).await
             .map_err(|e| TransferError::Io(format!("create staging file: {e}")))?;
         let mut hasher = Sha256::new();
         let mut total = 0u64;
@@ -337,12 +391,12 @@ impl TransferBackend for WebdavBackend {
                 return Err(TransferError::Cancelled);
             }
             let chunk = chunk.map_err(|e| TransferError::Io(format!("webdav stream: {}", e.without_url())))?;
-            out.write_all(&chunk)
+            out.write_all(&chunk).await
                 .map_err(|e| TransferError::Io(format!("download write: {e}")))?;
             hasher.update(&chunk);
             total += chunk.len() as u64;
         }
-        out.flush().map_err(|e| TransferError::Io(format!("download flush: {e}")))?;
+        out.flush().await.map_err(|e| TransferError::Io(format!("download flush: {e}")))?;
         Ok(DownloadedFile {
             local_path: local_path.to_path_buf(),
             bytes_written: total,
@@ -470,6 +524,10 @@ fn parse_propfind_hrefs(xml: &str) -> Vec<String> {
     }
     out
 }
+
+#[cfg(test)]
+#[path = "webdav_tests.rs"]
+mod transfer_tests;
 
 #[cfg(test)]
 mod tests {

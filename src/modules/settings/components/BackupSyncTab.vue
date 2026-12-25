@@ -214,6 +214,7 @@
 </template>
 
 <script setup lang="ts">
+import { onDataRefresh } from '@/composables/useDataRefresh'
 import { computed, inject, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Icon } from '@iconify/vue'
@@ -628,13 +629,28 @@ onMounted(async () => {
     if (!active || e.payload.dest_id !== active.destId || e.payload.snapshot_id !== active.snapshotId) return
     completedEvent.value = e.payload // 保留裸 i18n:key 供可重试判定
   })
+  await refreshBackupData()
+})
+
+onDataRefresh(async () => {
+  restoreDestId.value = ''
+  restoreRemoteKey.value = ''
+  remoteEntries.value = []
+  targetInstalledId.value = ''
+  targetTouched.value = false
+  manualVisible.value = false
+  restoreResult.value = null
+  await refreshBackupData()
+})
+
+async function refreshBackupData() {
   await loadDestinations()
   try {
     instances.value = await invoke<InstalledSoftware[]>('list_installed_software')
   } catch {
     instances.value = []
   }
-})
+}
 
 /** 目的地在「备份目的地」tab 写入；v-show 常驻后需在切回时重读，否则保存后仍显示空态。 */
 async function loadDestinations() {

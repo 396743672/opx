@@ -74,12 +74,12 @@ impl TransferBackend for SftpBackend {
         "sftp"
     }
 
-    async fn test(&self, dest: &Destination) -> Result<TestResult, TransferError> {
+    async fn test(&self, dest: &Destination, cred: Option<&Secret>) -> Result<TestResult, TransferError> {
         let start = std::time::Instant::now();
         let dest = dest.clone();
-        let cred = None; // 连通性测试允许无凭证探测 TCP+handshake
+        let cred = cred.cloned();
         tokio::time::timeout(Duration::from_secs(15), async {
-            tokio::task::spawn_blocking(move || connect(&dest, cred))
+            tokio::task::spawn_blocking(move || connect(&dest, cred.as_ref()))
                 .await
                 .map_err(|e| TransferError::Io(format!("spawn: {e}")))?
         })
@@ -124,7 +124,8 @@ impl TransferBackend for SftpBackend {
             let mut file = sftp
                 .open_mode(
                     Path::new(&part),
-                    ssh2::OpenFlags::WRITE | ssh2::OpenFlags::CREATE,
+                    ssh2::OpenFlags::WRITE | ssh2::OpenFlags::CREATE
+                        | if offset == 0 { ssh2::OpenFlags::TRUNCATE } else { ssh2::OpenFlags::empty() },
                     0o644,
                     ssh2::OpenType::File,
                 )
@@ -144,12 +145,14 @@ impl TransferBackend for SftpBackend {
     async fn remote_size(
         &self,
         dest: &Destination,
+        cred: Option<&Secret>,
         job: &TransferJob,
     ) -> Result<Option<u64>, TransferError> {
+        let cred = cred.cloned();
         let dest = dest.clone();
         let job = job.clone();
         tokio::task::spawn_blocking(move || {
-            let sess = connect(&dest, None)?;
+            let sess = connect(&dest, cred.as_ref())?;
             let sftp = sess.sftp().map_err(|_| TransferError::Unreachable { dest_id: dest.id.clone() })?;
             let full = remote_path_str(&dest, &job)?;
             let part = format!("{full}.part");
@@ -165,10 +168,12 @@ impl TransferBackend for SftpBackend {
     async fn finalize(
         &self,
         dest: &Destination,
+        cred: Option<&Secret>,
         job: &TransferJob,
         sha256_hex: &str,
         manifest: &RemoteManifestSidecar,
     ) -> Result<(), TransferError> {
+        let cred = cred.cloned();
         let dest = dest.clone();
         let job = job.clone();
         let sha = sha256_hex.to_string();
@@ -176,7 +181,7 @@ impl TransferBackend for SftpBackend {
             .map_err(|e| TransferError::Io(format!("serialize manifest sidecar: {e}")))?;
         tokio::task::spawn_blocking(move || {
             use std::io::Write;
-            let sess = connect(&dest, None)?;
+            let sess = connect(&dest, cred.as_ref())?;
             let sftp = sess.sftp().map_err(|_| TransferError::Unreachable { dest_id: dest.id.clone() })?;
             let full = remote_path_str(&dest, &job)?;
             let part = format!("{full}.part");
@@ -212,11 +217,12 @@ impl TransferBackend for SftpBackend {
         .map_err(|e| TransferError::Io(format!("spawn: {e}")))?
     }
 
-    async fn apply_retention(&self, dest: &Destination, keep: usize) -> Result<(), TransferError> {
+    async fn apply_retention(&self, dest: &Destination, cred: Option<&Secret>, keep: usize) -> Result<(), TransferError> {
         // 远端保留：列目录 → 按 snapshot_id 倒序删旧 zip + sidecar（删失败告警不回滚）
+        let cred = cred.cloned();
         let dest = dest.clone();
         tokio::task::spawn_blocking(move || {
-            let sess = connect(&dest, None)?;
+            let sess = connect(&dest, cred.as_ref())?;
             let sftp = sess.sftp().map_err(|_| TransferError::Unreachable { dest_id: dest.id.clone() })?;
             let dirs: Vec<String> = dest.installed_ids.iter().map(|id| format!("./{id}")).collect();
             let mut zips: Vec<String> = Vec::new();

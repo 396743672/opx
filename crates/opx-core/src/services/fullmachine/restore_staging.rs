@@ -4,13 +4,10 @@
 //! 同一路径加白一次即可永久生效，不再因随机 uuid 每次重新拦截。tmp 是临时目录，
 //! 不占用 data/（软件运行数据），且 land_assets 整体替换 data/ 时不会误删 staging。
 //!
-//! 并发策略选「拒绝」：同一 snapshot_id 进程内只允许一个在途还原，第二个复用
-//! 既有 `InUse` 错误码/i18n 拒绝；不复用、不共享 staging，杜绝两个任务互相删文件。
-//! 上次崩溃残留的目录在守卫内先清后建，不会被误认为在途任务。
+//! 打包/还原共享同一组目标目录，不能只按 snapshot_id 互斥。未完成回滚的备份不能作为临时文件清理。
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use tokio::sync::{Mutex, MutexGuard};
 
 use crate::services::backup_transfer::restore_support::cleanup_staging;
 use crate::utils::paths;
@@ -53,35 +50,11 @@ fn validate_segment(snapshot_id: &str) -> Result<(), FullMachineError> {
     Ok(())
 }
 
-static INFLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static INFLIGHT: Mutex<()> = Mutex::const_new(());
 
-fn inflight() -> &'static Mutex<HashSet<String>> {
-    INFLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-/// 守卫 Drop 即释放名额（提前返回 / panic 也不残留）。
-#[derive(Debug)]
-pub(super) struct RestoreGuard {
-    snapshot_id: String,
-}
-
-impl Drop for RestoreGuard {
-    fn drop(&mut self) {
-        // 只操作内存集合、不做 IO；锁中毒时取回内部值，不让释放把主流程二次搞崩。
-        let mut set = inflight().lock().unwrap_or_else(|e| e.into_inner());
-        set.remove(&self.snapshot_id);
-    }
-}
-
-/// 同一 snapshot_id 只允许一个在途还原；第二个直接拒绝（错误码 i18n 不变）。
-pub(super) fn try_acquire(snapshot_id: &str) -> Result<RestoreGuard, FullMachineError> {
-    let mut set = inflight().lock().unwrap_or_else(|e| e.into_inner());
-    if !set.insert(snapshot_id.to_string()) {
-        return Err(FullMachineError::InUse(snapshot_id.to_string()));
-    }
-    Ok(RestoreGuard {
-        snapshot_id: snapshot_id.to_string(),
-    })
+/// 创建和还原互斥；只尝试一次，不让已过期的请求排队重放。
+pub fn try_acquire(operation: &str) -> Result<MutexGuard<'static, ()>, FullMachineError> {
+    INFLIGHT.try_lock().map_err(|_| FullMachineError::InUse(operation.to_owned()))
 }
 
 /// 建 tmp 父目录 → 清崩溃残留 → 建 staging。清理只在守卫持有者内进行，
@@ -92,8 +65,12 @@ pub(super) fn prepare_staging(staging: &Path) -> Result<(), FullMachineError> {
         .ok_or_else(|| FullMachineError::InvalidPath("staging parent".into()))?;
     std::fs::create_dir_all(parent)
         .map_err(|e| FullMachineError::Io(format!("create staging parent: {e}")))?;
+    if staging.join("seed-backup").try_exists().unwrap_or(true) {
+        tracing::error!(path = %staging.display(), "还原目录仍有原数据备份，请先检查上次还原结果");
+        return Err(FullMachineError::Io("unresolved restore backup".into()));
+    }
     cleanup_staging(staging);
-    std::fs::create_dir_all(staging)
+    std::fs::create_dir(staging)
         .map_err(|e| FullMachineError::Io(format!("create staging: {e}")))?;
     Ok(())
 }
@@ -150,12 +127,24 @@ mod tests {
         let id = "guard-dup-20261221_090000";
         let first = try_acquire(id).unwrap();
         let err = try_acquire(id).unwrap_err();
+        assert!(try_acquire("another-snapshot").is_err());
         // 复用既有错误码/词条，不新增 i18n（契约不变）
         assert_eq!(err, FullMachineError::InUse(id.to_string()));
         assert_eq!(err.i18n_name(), "fullmachineInUse");
         assert!(!err.is_retryable(), "并发冲突不可自动重试");
         drop(first);
         assert!(try_acquire(id).is_ok(), "守卫释放后应可再次还原");
+    }
+
+    #[test]
+    fn prepare_staging_preserves_unresolved_backup() {
+        let root = tempfile::tempdir().unwrap();
+        let staging = staging_dir_in(root.path(), ID).unwrap();
+        let seed = staging.join("seed-backup");
+        std::fs::create_dir_all(&seed).unwrap();
+        std::fs::write(seed.join("old"), b"original").unwrap();
+        assert!(prepare_staging(&staging).is_err());
+        assert_eq!(std::fs::read(seed.join("old")).unwrap(), b"original");
     }
 
     #[test]

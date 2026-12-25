@@ -60,27 +60,51 @@ export const useSettingsStore = defineStore('settings', () => {
     applyLanguage()
   }
 
+  // 还原期间禁止把旧的整份设置写回。先等已发出的保存完成，再允许后端替换文件。
+  const restoring = ref(false)
+  const pendingSaves = new Set<Promise<unknown>>()
+
+  async function beginRestore() {
+    restoring.value = true
+    await Promise.allSettled([...pendingSaves])
+  }
+
+  function endRestore() {
+    restoring.value = false
+  }
+
+  async function reloadAfterRestore() {
+    // 重读失败也不能保留旧对象，否则下一次切主题会覆盖已恢复的配置。
+    settings.value = null
+    await loadSettings()
+  }
+
   async function saveSettings() {
-    if (settings.value) {
-      await invoke('save_settings', { settings: settings.value })
+    if (!settings.value || restoring.value) return
+    const request = invoke('save_settings', { settings: settings.value })
+    pendingSaves.add(request)
+    try {
+      await request
+    } finally {
+      pendingSaves.delete(request)
     }
   }
 
   async function setTheme(mode: ThemeMode) {
-    if (!settings.value) return
+    if (!settings.value || restoring.value) return
     settings.value.theme = mode
     applyTheme()
     await saveSettings()
   }
 
   async function setSidebarCollapsed(v: boolean) {
-    if (!settings.value) return
+    if (!settings.value || restoring.value) return
     settings.value.sidebar_collapsed = v
     await saveSettings()
   }
 
   async function setLanguage(lang: Language) {
-    if (!settings.value) return
+    if (!settings.value || restoring.value) return
     settings.value.language = lang
     applyLanguage()
     await saveSettings()
@@ -99,6 +123,10 @@ export const useSettingsStore = defineStore('settings', () => {
     isDark,
     sidebarCollapsed,
     systemPrefersDark,
+    restoring,
+    beginRestore,
+    endRestore,
+    reloadAfterRestore,
     loadSettings,
     saveSettings,
     setTheme,

@@ -1611,7 +1611,7 @@ export default {
   fullmachinePhaseLanding: 'Writing to this machine',
   fullmachinePhaseDone: 'Done',
   fullmachineScheduleTitle: 'Scheduled full-machine baseline',
-  fullmachineScheduleDesc: 'Auto-create a full-machine baseline at an interval; manual first, scheduling optional',
+  fullmachineScheduleDesc: 'Create baselines on a schedule. Backups wait for managed software to stop; services will not be stopped automatically.',
   fullmachineScheduleEnabled: 'Enable scheduled full-machine baseline',
   fullmachineScheduleInterval: 'Interval (hours)',
   // IA fix (03-ia-fix-spec §5.1): destination labels / empty hint / redacted chip / schedule save
@@ -1629,7 +1629,7 @@ export default {
   fullmachineDeleted: 'Baseline deleted',
   fullmachineUploadCleaned: 'Upload complete — local baseline cleaned up',
   fullmachineUploadProgress: 'Upload progress',
-  fullmachineInUse: 'This baseline is uploading — it cannot be deleted yet',
+  fullmachineInUse: 'A backup, restore, or upload is in progress. Please try again later.',
   fullmachineSoftwareRunningConfirm: 'These managed apps are still running: {names}. They must be stopped before the baseline can be created. Continue?',
   fullmachineStopAndCreate: 'Stop and create',
   // Error codes (error.rs i18n_name)

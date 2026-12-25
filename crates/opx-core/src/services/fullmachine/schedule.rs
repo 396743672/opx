@@ -91,6 +91,48 @@ pub fn should_run(latest_created_at: Option<&str>, interval_hours: u64, now: chr
     elapsed_hours >= interval_hours as i64
 }
 
+/// 每个调度 tick 最多执行一次；没有用户确认时绝不自动停止正在运行的服务。
+pub async fn run_due(
+    transfer: &crate::services::backup_transfer::TransferService,
+    opx_version: &'static str,
+) -> Result<(), FullMachineError> {
+    let schedule = load()?;
+    if !schedule.enabled { return Ok(()); }
+    let uploaded = transfer.inner.state.lock().await.latest_uploaded_baseline();
+    let local = super::manifest::read_manifest().iter()
+        .filter_map(|meta| chrono::DateTime::parse_from_rfc3339(&meta.created_at).ok())
+        .max().map(|date| date.with_timezone(&chrono::Utc));
+    let latest = local.max(uploaded).map(|date| date.to_rfc3339());
+    if !should_run(latest.as_deref(), schedule.interval_hours, chrono::Utc::now()) {
+        return Ok(());
+    }
+    let guard = super::try_acquire("scheduled")?;
+    let manager = transfer.inner.manager.clone();
+    let sink = transfer.inner.sink.clone();
+    let created = tokio::task::spawn_blocking(move || {
+        use crate::models::software::SoftwareStatus;
+        use crate::services::software_manager::health_check::is_process_alive;
+        let _guard = guard;
+        if manager.get_installed().iter().any(|sw| {
+            matches!(sw.status, SoftwareStatus::Running | SoftwareStatus::Starting)
+                && sw.pid.is_some_and(is_process_alive)
+        }) {
+            tracing::info!("托管软件运行中，推迟定时整机备份");
+            return Ok(None);
+        }
+        super::pack::create_snapshot(
+            sink.as_ref(), opx_version, None, None, false, Some(schedule.keep_count),
+        ).map(Some)
+    }).await.map_err(|e| FullMachineError::PackFailed(format!("schedule worker: {e}")))??;
+    if let Some(meta) = created {
+        tracing::info!(snapshot_id = %meta.id, "定时整机备份完成");
+        if !schedule.dest_ids.is_empty() {
+            super::upload::enqueue_upload(transfer, &meta.id, &schedule.dest_ids).await?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

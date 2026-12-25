@@ -109,6 +109,7 @@
 </template>
 
 <script setup lang="ts">
+import { onDataRefresh } from '@/composables/useDataRefresh'
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { Icon } from '@iconify/vue'
 import { useI18n } from 'vue-i18n'
@@ -335,6 +336,18 @@ onMounted(async () => {
       testResults[d.id] = { ok: false, latency_ms: 0, error_code: e.payload.reason }
     }
   })
+  await refreshBackupData()
+})
+
+onDataRefresh(async () => {
+  dirtyIds.value = []
+  editingDest.value = null
+  wizardVisible.value = false
+  for (const id of Object.keys(testResults)) delete testResults[id]
+  await refreshBackupData()
+})
+
+async function refreshBackupData() {
   await load()
   try {
     instances.value = await invoke<InstalledSoftware[]>('list_installed_software')
@@ -346,7 +359,7 @@ onMounted(async () => {
   } catch {
     policy.value = null
   }
-})
+}
 
 onUnmounted(() => {
   unlistenDegraded?.()

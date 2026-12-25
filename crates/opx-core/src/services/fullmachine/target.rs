@@ -92,15 +92,17 @@ fn classify_required_dir(
     dir: &Path,
     name: &str,
 ) -> Result<(Vec<String>, Option<String>), FullMachineError> {
-    let Ok(meta) = std::fs::symlink_metadata(dir) else {
-        return Ok((Vec::new(), None)); // 不存在视为空
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), None)),
+        Err(e) => return Err(FullMachineError::Io(format!("stat {name}: {e}"))),
     };
     if meta.file_type().is_symlink() {
         return Ok((Vec::new(), Some(name.to_string()))); // 符号链接保守拒绝
     }
     if !meta.is_dir() {
-        // 文件形态（理论上 REQUIRED_EMPTY_DIRS 都是目录）：size > 0 视为非空
-        return Ok((Vec::new(), (meta.len() > 0).then(|| name.to_string())));
+        // 资产根必须是目录，零字节文件同样不能当成空目录覆盖。
+        return Ok((Vec::new(), Some(name.to_string())));
     }
 
     let mut runtime = Vec::new();
@@ -161,6 +163,22 @@ fn classify_required_dir(
         }
     }
     Ok((runtime, conflict))
+}
+
+/// 对已隔离的原目录复查，防止检查与移动之间出现新数据。
+pub(super) fn check_required_dir(
+    dir: &Path,
+    name: &str,
+    allow_runtime_config: bool,
+) -> Result<(), FullMachineError> {
+    let (runtime, conflict) = classify_required_dir(dir, name)?;
+    if let Some(conflict) = conflict {
+        return Err(FullMachineError::TargetNotEmpty(conflict));
+    }
+    if !allow_runtime_config && !runtime.is_empty() {
+        return Err(FullMachineError::TargetRuntimeConfig(runtime));
+    }
+    Ok(())
 }
 
 /// 检查还原目标是否满足"空"约束（§4.3）。

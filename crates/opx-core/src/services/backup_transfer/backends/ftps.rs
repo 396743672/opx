@@ -63,7 +63,7 @@ impl FtpsBackend {
         AsyncNativeTlsConnector::from(connector)
     }
 
-    /// 建连 + TLS 握手（不登录，连通性测试用）。
+    /// 建连 + TLS 握手（后续登录由 connect 统一完成）。
     async fn connect_tls(dest: &Destination) -> Result<AsyncNativeTlsFtpStream, TransferError> {
         let (host, port) = Self::endpoint(dest)?;
         let addr = format!("{host}:{port}");
@@ -199,9 +199,9 @@ impl TransferBackend for FtpsBackend {
         "ftps"
     }
 
-    async fn test(&self, dest: &Destination) -> Result<TestResult, TransferError> {
+    async fn test(&self, dest: &Destination, cred: Option<&Secret>) -> Result<TestResult, TransferError> {
         let start = std::time::Instant::now();
-        tokio::time::timeout(Duration::from_secs(15), Self::connect_tls(dest))
+        tokio::time::timeout(Duration::from_secs(15), Self::connect(dest, cred))
             .await
             .map_err(|_| TransferError::Timeout)??;
         Ok(TestResult {
@@ -241,11 +241,12 @@ impl TransferBackend for FtpsBackend {
     async fn remote_size(
         &self,
         dest: &Destination,
+        cred: Option<&Secret>,
         job: &TransferJob,
     ) -> Result<Option<u64>, TransferError> {
         let full = Self::full_path(dest, job, ".part")?;
         tokio::time::timeout(Duration::from_secs(30), async {
-            let mut stream = Self::connect(dest, None).await?;
+            let mut stream = Self::connect(dest, cred).await?;
             let size = stream.size(&full).await.ok().map(|n| n as u64);
             let _ = stream.quit().await;
             Ok(size)
@@ -257,6 +258,7 @@ impl TransferBackend for FtpsBackend {
     async fn finalize(
         &self,
         dest: &Destination,
+        cred: Option<&Secret>,
         job: &TransferJob,
         sha256_hex: &str,
         manifest: &RemoteManifestSidecar,
@@ -268,7 +270,7 @@ impl TransferBackend for FtpsBackend {
         let manifest_json = serde_json::to_vec_pretty(manifest)
             .map_err(|e| TransferError::Io(format!("serialize manifest sidecar: {e}")))?;
         tokio::time::timeout(Duration::from_secs(60), async {
-            let mut stream = Self::connect(dest, None).await?;
+            let mut stream = Self::connect(dest, cred).await?;
             stream
                 .rename(&part, &full)
                 .await
@@ -282,10 +284,10 @@ impl TransferBackend for FtpsBackend {
         .map_err(|_| TransferError::Timeout)?
     }
 
-    async fn apply_retention(&self, dest: &Destination, keep: usize) -> Result<(), TransferError> {
+    async fn apply_retention(&self, dest: &Destination, cred: Option<&Secret>, keep: usize) -> Result<(), TransferError> {
         let base = Self::base_dir(dest);
         let _ = tokio::time::timeout(Duration::from_secs(30), async {
-            let mut stream = match Self::connect(dest, None).await {
+            let mut stream = match Self::connect(dest, cred).await {
                 Ok(s) => s,
                 Err(_) => return Ok::<(), TransferError>(()),
             };

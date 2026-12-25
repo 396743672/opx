@@ -302,8 +302,9 @@ pub fn create_snapshot(
     name: Option<String>,
     note: Option<String>,
     include_logs: bool,
+    keep_count: Option<usize>,
 ) -> Result<FullMachineSnapshotMeta, FullMachineError> {
-    let result = create_snapshot_inner(sink, version, name, note, include_logs);
+    let result = create_snapshot_inner(sink, version, name, note, include_logs, keep_count);
     match &result {
         Ok(meta) => emit_completed(
             sink,
@@ -323,6 +324,7 @@ fn create_snapshot_inner(
     name: Option<String>,
     note: Option<String>,
     include_logs: bool,
+    keep_count: Option<usize>,
 ) -> Result<FullMachineSnapshotMeta, FullMachineError> {
     let app_root = paths::app_root();
     let dir = fullmachine_dir();
@@ -403,9 +405,9 @@ fn create_snapshot_inner(
         .map_err(|e| FullMachineError::PackFailed(format!("persist zip: {e}")))?;
 
     // 5. 写 manifest（滚动保留）
-    let keep = crate::utils::settings::read_settings()
-        .map(|s| s.snapshot_keep.max(1) as usize)
-        .unwrap_or(5);
+    let keep = keep_count.unwrap_or_else(|| {
+        crate::utils::settings::read_settings().map(|s| s.snapshot_keep.max(1) as usize).unwrap_or(5)
+    });
     let meta = FullMachineSnapshotMeta {
         id,
         created_at,

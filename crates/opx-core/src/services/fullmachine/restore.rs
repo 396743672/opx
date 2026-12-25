@@ -1,4 +1,4 @@
-//! 整机还原编排（§4.4 七步）：命令层校验 → 下 sidecar → 下载+sha → 空目录 →
+//! 整机还原编排（§4.4 七步）：目标预检 → 下 sidecar → 下载+sha → 复查 →
 //! 解压 → 原子替换（失败逆序回滚）→ token 重生（命令层）→ 增量扫描。
 //!
 //! 安全边界：`remote_key` 命令层 + core 双重校验；本地落点只由已校验的
@@ -29,6 +29,7 @@ pub async fn download_and_restore(
     remote_key: &str,
     current_version: &str,
     allow_runtime_config: bool,
+    finish: impl FnOnce(FullMachineRestoreResult) -> Result<FullMachineRestoreResult, FullMachineError> + Send + 'static,
 ) -> Result<FullMachineRestoreResult, FullMachineError> {
     // 0. 不可信 key 双重校验（命令层也会校验；这里是 core 边界）
     let (snapshot_id, kind) = crate::services::backup_transfer::model::validate_remote_key(remote_key)
@@ -45,15 +46,11 @@ pub async fn download_and_restore(
         .get(&dest.kind)
         .map_err(|e| from_transfer(&e))?;
 
-    // 同一 snapshot_id 进程内互斥：第二个并发还原复用既有 InUse 错误码拒绝，
-    // 不共享 staging，杜绝两个任务互相删文件（守卫 RAII 释放名额）。
-    let _guard = restore_staging::try_acquire(&snapshot_id)?;
+    let guard = std::sync::Arc::new(restore_staging::try_acquire(&snapshot_id)?);
     let staging = restore_staging::staging_dir(&snapshot_id)?;
-
-    // staging 位于 tmp/ 下，不在 check_target_empty 校验的资产根内，顺序无冲突。
     let app_root = paths::app_root();
-    let target_check = target::check_target_empty(&app_root, allow_runtime_config);
-
+    // 先返回覆盖确认或真实冲突，不为一次确认重复下载整个 ZIP。
+    target::check_target_empty(&app_root, allow_runtime_config)?;
     restore_staging::prepare_staging(&staging)?;
     let cancel = CancellationToken::new();
 
@@ -67,15 +64,18 @@ pub async fn download_and_restore(
         current_version,
         allow_runtime_config,
         &app_root,
-        target_check,
+        finish,
+        guard.clone(),
         &staging,
         &cancel,
     )
     .await;
 
-    // 成功与失败统一清理：zip / sidecar / expand / seed-backup 全部删除，
-    // 保留 tmp/fullmachine-restore/ 空目录（安全软件加白一次永久生效）。
-    restore_staging::cleanup_after_restore(&staging);
+    // 落地中断或回滚不完整时保留现场；下次 prepare_staging 也不会覆盖原数据。
+    if result.is_ok() || !staging.join("seed-backup").try_exists().unwrap_or(true) {
+        let dir = staging.clone();
+        let _ = tokio::task::spawn_blocking(move || restore_staging::cleanup_after_restore(&dir)).await;
+    }
     match &result {
         Ok(r) => emit_completed(
             svc.inner.sink.as_ref(),
@@ -100,7 +100,8 @@ async fn restore_inner(
     current_version: &str,
     allow_runtime_config: bool,
     app_root: &Path,
-    target_check: Result<(), FullMachineError>,
+    finish: impl FnOnce(FullMachineRestoreResult) -> Result<FullMachineRestoreResult, FullMachineError> + Send + 'static,
+    guard: std::sync::Arc<tokio::sync::MutexGuard<'static, ()>>,
     staging: &Path,
     cancel: &CancellationToken,
 ) -> Result<FullMachineRestoreResult, FullMachineError> {
@@ -152,47 +153,53 @@ async fn restore_inner(
     std::fs::rename(&part, &zip)
         .map_err(|e| FullMachineError::Io(format!("finalize zip: {e}")))?;
 
-    // 3. [空目录校验] 目标资产根必须空（settings/web-token 按裁决放行；
-    //    allow_runtime_config=true 时 dns-accounts.json / destinations.json 也放行）
-    //    判定在 staging 创建前已取快照，此处只按原时序返回结果（不改事件顺序/错误码）。
     emit(FullMachinePhase::VerifyingTarget, 0, 0);
-    target_check?;
-
-    // 4. [解压] 到 staging/expand，逐 entry 校验 zip slip / CRC / 符号链接
+    target::check_target_empty(app_root, allow_runtime_config)?;
     emit(FullMachinePhase::Extracting, 0, 0);
-    let expand = staging.join("expand");
-    std::fs::create_dir_all(&expand)
-        .map_err(|e| FullMachineError::Io(format!("mkdir expand: {e}")))?;
-    support::extract_zip(&zip, &expand)?;
-    let embedded = support::read_embedded_meta(&expand, snapshot_id)?;
-    support::check_version(&embedded.snapshot.opx_version, current_version)?;
-
-    // 5. [原子替换] apps → data → config → settings.json；失败逆序回滚。
-    //    staging 在 tmp/ 下，land_assets 整体替换 data/ 不会误删 expand/data 源。
-    emit(FullMachinePhase::Landing, 0, 0);
-    let expand_land = staging.join("expand");
-    let seed_backup = staging.join("seed-backup");
-    let (restored_roots, _journal) =
-        support::land_assets(&app_root, &expand_land, &seed_backup, allow_runtime_config)?;
-
-    // 6. [token] 由命令层调 load_or_generate()（core 不依赖 opx-http）
-    // 7. [增量扫描] 列出晚于基线 created_at 的增量 id（仅列出，不自动恢复）
-    let applied_incrementals = scan_incrementals(&embedded.snapshot.created_at);
-
-    // needs_refill：从内嵌 meta 的 redacted_fields + 还原后 settings 的 ddns_provider 派生
-    let settings = crate::utils::settings::read_settings().unwrap_or_default();
-    let needs_refill = redact::needs_refill_items(&embedded.snapshot.redacted_fields, &settings.ddns_provider);
-
-    emit(FullMachinePhase::Done, downloaded.bytes_written, downloaded.bytes_written);
-    Ok(FullMachineRestoreResult {
-        snapshot_id: snapshot_id.to_string(),
-        opx_version: embedded.snapshot.opx_version,
-        restored_roots,
-        needs_refill,
-        web_token_regenerated: false, // 命令层 load_or_generate 成功后置 true
-        applied_incrementals,
-        error_code: None,
-    })
+    let (svc, app_root, staging) = (svc.clone(), app_root.to_owned(), staging.to_owned());
+    let (snapshot_id, current_version) = (snapshot_id.to_owned(), current_version.to_owned());
+    tokio::task::spawn_blocking(move || {
+        // 解压、扫描、换入和命令层收尾均是同步 IO；取消等待也不能提前释放目录互斥。
+        let _guard = guard;
+        let expand = staging.join("expand");
+        std::fs::create_dir_all(&expand)
+            .map_err(|e| FullMachineError::Io(format!("mkdir expand: {e}")))?;
+        support::extract_zip(&zip, &expand)?;
+        let embedded = support::read_embedded_meta(&expand, &snapshot_id)?;
+        support::check_version(&embedded.snapshot.opx_version, &current_version)?;
+        let sink = svc.inner.sink.as_ref();
+        emit_progress(sink, &progress_payload(FullMachinePhase::Landing, 0, 0, Some(snapshot_id.clone())));
+        let seed = staging.join("seed-backup");
+        // 阻止目的地编辑在目录换入和内存同步之间写回旧配置。
+        let mut config = svc.inner.config.blocking_lock();
+        let (restored_roots, mut journal) = support::land_assets(&app_root, &expand, &seed, allow_runtime_config)?;
+        let result = (|| {
+            let new_config = crate::services::backup_transfer::config::load_config().map_err(|e| from_transfer(&e))?;
+            let policy = crate::services::backup_transfer::policy::resolve_policy().map_err(|e| from_transfer(&e))?;
+            let settings = crate::utils::settings::read_settings()
+                .map_err(|e| FullMachineError::Io(format!("read restored settings: {e}")))?;
+            let result = finish(FullMachineRestoreResult {
+                snapshot_id: snapshot_id.clone(),
+                opx_version: embedded.snapshot.opx_version,
+                restored_roots,
+                needs_refill: redact::needs_refill_items(&embedded.snapshot.redacted_fields, &settings.ddns_provider),
+                web_token_regenerated: false,
+                applied_incrementals: scan_incrementals(&embedded.snapshot.created_at),
+                error_code: None,
+            })?;
+            *config = new_config;
+            *svc.inner.policy.write().unwrap() = policy;
+            Ok(result)
+        })();
+        if result.is_err() {
+            support::rollback_landing(&app_root, &mut journal)?;
+            crate::services::backup_transfer::restore_support::cleanup_staging(&seed);
+        } else {
+            let bytes = downloaded.bytes_written;
+            emit_progress(sink, &progress_payload(FullMachinePhase::Done, bytes, bytes, Some(snapshot_id)));
+        }
+        result
+    }).await.map_err(|e| FullMachineError::Io(format!("restore worker: {e}")))?
 }
 
 /// 扫描 config/installed.json 中每个实例，列出 created_at 晚于基线的增量快照 id（§3.3）。

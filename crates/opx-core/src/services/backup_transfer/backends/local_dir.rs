@@ -43,7 +43,7 @@ impl TransferBackend for LocalDirBackend {
         "local_dir"
     }
 
-    async fn test(&self, dest: &Destination) -> Result<TestResult, TransferError> {
+    async fn test(&self, dest: &Destination, _cred: Option<&Secret>) -> Result<TestResult, TransferError> {
         let start = std::time::Instant::now();
         let base = resolved_base(dest);
         LocalDirBackend::guard_path(&base)?;
@@ -105,6 +105,7 @@ impl TransferBackend for LocalDirBackend {
     async fn remote_size(
         &self,
         dest: &Destination,
+        _cred: Option<&Secret>,
         job: &TransferJob,
     ) -> Result<Option<u64>, TransferError> {
         let mut dest_dest = dest.clone();
@@ -123,6 +124,7 @@ impl TransferBackend for LocalDirBackend {
     async fn finalize(
         &self,
         dest: &Destination,
+        _cred: Option<&Secret>,
         job: &TransferJob,
         sha256_hex: &str,
         manifest: &RemoteManifestSidecar,
@@ -147,7 +149,7 @@ impl TransferBackend for LocalDirBackend {
         Ok(())
     }
 
-    async fn apply_retention(&self, dest: &Destination, keep: usize) -> Result<(), TransferError> {
+    async fn apply_retention(&self, dest: &Destination, _cred: Option<&Secret>, keep: usize) -> Result<(), TransferError> {
         let base = resolved_base(dest);
         LocalDirBackend::guard_path(&base)?;
         if !base.exists() {
@@ -248,20 +250,24 @@ impl TransferBackend for LocalDirBackend {
         if !full.is_file() {
             return Err(TransferError::RemoteNotFound(entry.key.clone()));
         }
-        let source = std::fs::File::open(&full)
-            .map_err(|e| TransferError::Io(format!("open remote: {e}")))?;
-        if let Some(parent) = local_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| TransferError::Io(format!("mkdir staging: {e}")))?;
-        }
-        let mut out = std::fs::File::create(local_path)
-            .map_err(|e| TransferError::Io(format!("create staging file: {e}")))?;
-        let (bytes_written, sha256_hex) = sha256_copy(source, &mut out, cancel)?;
-        Ok(DownloadedFile {
-            local_path: local_path.to_path_buf(),
-            bytes_written,
-            sha256_hex,
-        })
+        let local_path = local_path.to_owned();
+        let cancel = cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            let source = std::fs::File::open(&full)
+                .map_err(|e| TransferError::Io(format!("open remote: {e}")))?;
+            if let Some(parent) = local_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| TransferError::Io(format!("mkdir staging: {e}")))?;
+            }
+            let mut out = std::fs::File::create(&local_path)
+                .map_err(|e| TransferError::Io(format!("create staging file: {e}")))?;
+            let (bytes_written, sha256_hex) = sha256_copy(source, &mut out, &cancel)?;
+            Ok(DownloadedFile {
+                local_path,
+                bytes_written,
+                sha256_hex,
+            })
+        }).await.map_err(|e| TransferError::Io(format!("local download worker: {e}")))?
     }
 }
 
@@ -321,11 +327,11 @@ mod tests {
         // 分片 1
         let n = b.upload_chunk(&d, None, &job(), 0, b"hello ", &tok).await.unwrap();
         assert_eq!(n, 6);
-        assert_eq!(b.remote_size(&d, &job()).await.unwrap(), Some(6));
+        assert_eq!(b.remote_size(&d, None, &job()).await.unwrap(), Some(6));
         // 分片 2（续传）
         let n = b.upload_chunk(&d, None, &job(), 6, b"world", &tok).await.unwrap();
         assert_eq!(n, 5);
-        b.finalize(&d, &job(), "deadbeef", &manifest()).await.unwrap();
+        b.finalize(&d, None, &job(), "deadbeef", &manifest()).await.unwrap();
         let full = dir.path().join("nginx/i/20261217_093104.zip");
         assert_eq!(std::fs::read(&full).unwrap(), b"hello world");
         let side = dir.path().join("nginx/i/20261217_093104.zip.sha256");

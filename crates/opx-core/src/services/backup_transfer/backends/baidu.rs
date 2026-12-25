@@ -28,7 +28,7 @@ use crate::services::backup_transfer::model::{
     snapshot_id_from_filename, validate_remote_key, BaiduDeviceCode, Destination, DownloadedFile,
     RemoteBackupEntry, RemoteEntryKind, RemoteManifestSidecar, Secret, TestResult, TransferJob,
 };
-use crate::services::backup_transfer::service::snapshot_zip_path;
+use crate::services::backup_transfer::service::job_zip_path;
 
 pub const BAIDU_PROVIDER: &str = "baidu";
 
@@ -553,7 +553,7 @@ impl TransferBackend for BaiduBackend {
         "cloud_api"
     }
 
-    async fn test(&self, dest: &Destination) -> Result<TestResult, TransferError> {
+    async fn test(&self, dest: &Destination, _cred: Option<&Secret>) -> Result<TestResult, TransferError> {
         let start = std::time::Instant::now();
         let token = self.token(&dest.id).await?;
         let base = dest.remote_base.trim().trim_end_matches('/').to_string();
@@ -587,7 +587,7 @@ impl TransferBackend for BaiduBackend {
             return Err(TransferError::Cancelled);
         }
         let dest_id = dest.id.clone();
-        let local = snapshot_zip_path(&job.installed_id, &job.snapshot_id);
+        let local = job_zip_path(job);
         let total = std::fs::metadata(&local)
             .map_err(|e| TransferError::Io(format!("stat zip: {e}")))?
             .len();
@@ -610,6 +610,7 @@ impl TransferBackend for BaiduBackend {
     async fn remote_size(
         &self,
         _dest: &Destination,
+        _cred: Option<&Secret>,
         _job: &TransferJob,
     ) -> Result<Option<u64>, TransferError> {
         // 百度按 block 上传、无远端 .part 追加语义：重试整文件重传（秒传会跳过已有内容）
@@ -619,6 +620,7 @@ impl TransferBackend for BaiduBackend {
     async fn finalize(
         &self,
         dest: &Destination,
+        _cred: Option<&Secret>,
         job: &TransferJob,
         sha256_hex: &str,
         manifest: &RemoteManifestSidecar,
@@ -640,7 +642,7 @@ impl TransferBackend for BaiduBackend {
         }
     }
 
-    async fn apply_retention(&self, dest: &Destination, keep: usize) -> Result<(), TransferError> {
+    async fn apply_retention(&self, dest: &Destination, _cred: Option<&Secret>, keep: usize) -> Result<(), TransferError> {
         let dest_id = dest.id.clone();
         let token = self.token(&dest_id).await?;
         let base = dest.remote_base.trim().trim_end_matches('/').to_string();
@@ -747,7 +749,9 @@ impl BaiduBackend {
         // 会话缺失（首次 / 重试从 0 开始）：precreate 建会话
         let need_new = offset == 0 || !self.sessions.lock().unwrap().contains_key(job_id);
         if need_new {
-            let block_md5s = compute_block_md5s(local)?;
+            let path = local.to_owned();
+            let block_md5s = tokio::task::spawn_blocking(move || compute_block_md5s(&path))
+                .await.map_err(|e| TransferError::Io(format!("block hash worker: {e}")))??;
             // 目录必须先建：precreate 要求父目录已存在（/apps/<app>/... 逐级 mkdir；已存在忽略）
             // /apps 是系统目录（errno 102 无权限），从 /apps/<应用名> 起建。
             let dir = remote_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");

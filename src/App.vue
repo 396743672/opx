@@ -265,6 +265,8 @@ onMounted(async () => {
     if (!p) return
     if (p.operation !== 'Restore') return
     if (p.status !== 'Succeeded') return
+    // 发起还原的窗口由命令返回路径负责重读；其他已打开的窗口也要丢弃旧设置。
+    if (!settingsStore.restoring) void settingsStore.reloadAfterRestore()
     dispatchDataRefresh()
   })
 

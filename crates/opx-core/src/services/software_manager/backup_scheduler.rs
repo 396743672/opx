@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use tokio::time::{Duration, Instant};
+use tokio::time::Duration;
 
 use crate::models::software::BackupMode;
 use crate::services::software_manager::{backup, SoftwareManager};
@@ -84,24 +84,25 @@ fn should_backup(installed_id: &str, minutes: u64) -> anyhow::Result<bool> {
 
 /// 后台调度主循环：每 `CHECK_INTERVAL_SECS` 检查一次所有已启用实例
 ///
-/// `transfer`：备份成功后自动上传钩子（§5.2）；四参一次到位，避免未来再改签名。
+/// `transfer`：备份成功后自动上传钩子（§5.2）。
 /// 全局 flag / destination.auto_upload 的三级开关在 `enqueue_after_snapshot` 内判定。
 pub async fn run_scheduler(
     manager: std::sync::Arc<SoftwareManager>,
     websites: std::sync::Arc<crate::services::website_manager::WebsiteManager>,
     sink: std::sync::Arc<dyn crate::event::EventSink>,
     transfer: std::sync::Arc<crate::services::backup_transfer::TransferService>,
+    opx_version: &'static str,
 ) {
     const CHECK_INTERVAL_SECS: u64 = 60;
     let mut tick = tokio::time::interval(Duration::from_secs(CHECK_INTERVAL_SECS));
-    // 首次立即执行，避免等待一个完整周期
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tick.tick().await; // 消耗初始化 tick
     loop {
         tick.tick().await;
-        let started = Instant::now();
+        let schedules = read_schedules();
         // 遍历已装软件，对启用了定时备份且到期的执行 Hot 备份
         for sw in manager.get_installed() {
-            let minutes = get_schedule(&sw.id);
+            let minutes = schedules.get(&sw.id).copied().unwrap_or(0);
             if minutes == 0 {
                 continue;
             }
@@ -123,7 +124,11 @@ pub async fn run_scheduler(
                 .unwrap_or_default()
                 .snapshot_keep
                 .max(1) as usize;
-            match backup::create_snapshot(&manager, &websites, &sink, &sw.id, BackupMode::Hot, None, None, max_keep) {
+            let (manager, websites, sink, id) = (manager.clone(), websites.clone(), sink.clone(), sw.id.clone());
+            let result = tokio::task::spawn_blocking(move || {
+                backup::create_snapshot(&manager, &websites, &sink, &id, BackupMode::Hot, None, None, max_keep)
+            }).await.unwrap_or_else(|e| Err(anyhow::anyhow!("backup worker: {e}")));
+            match result {
                 Ok(meta) => {
                     crate::services::software_manager::audit::record_full(
                         "backup_auto",
@@ -157,7 +162,10 @@ pub async fn run_scheduler(
                 }
             }
         }
-        let _ = started;
+        // 整机定时任务与实例无关：即使没有任何已安装软件也要检查。
+        if let Err(e) = crate::services::fullmachine::schedule::run_due(&transfer, opx_version).await {
+            tracing::warn!(error = %e.detail(), "定时整机备份未完成");
+        }
     }
 }
 

@@ -56,9 +56,15 @@ impl TransferState {
         let target = state_path();
         let mut candidate = tempfile::NamedTempFile::new_in(&dir)
             .map_err(|e| TransferError::Io(format!("temp state: {e}")))?;
-        let file = StateFile {
+        // 每个分片都写检查点，直接序列化借用视图，不复制全部历史任务。
+        #[derive(Serialize)]
+        struct StateView<'a> {
+            version: u32,
+            jobs: &'a HashMap<String, TransferJob>,
+        }
+        let file = StateView {
             version: STATE_VERSION,
-            jobs: self.jobs.clone(),
+            jobs: &self.jobs,
         };
         serde_json::to_writer_pretty(candidate.as_file_mut(), &file)
             .map_err(|e| TransferError::Io(format!("serialize state: {e}")))?;
@@ -81,6 +87,15 @@ impl TransferState {
 
     pub fn get_mut(&mut self, job_id: &str) -> Option<&mut TransferJob> {
         self.jobs.get_mut(job_id)
+    }
+
+    /// 上传成功会清理本地基线，调度仍需记得该基线的生成时间，不能每分钟重打包。
+    pub(crate) fn latest_uploaded_baseline(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.jobs.values()
+            .filter(|j| j.package_kind == super::model::PackageKind::FullMachine
+                && matches!(j.status, JobStatus::Succeeded | JobStatus::Skipped))
+            .filter_map(|j| chrono::DateTime::parse_from_rfc3339(&j.snapshot_created_at).ok())
+            .max().map(|t| t.with_timezone(&chrono::Utc))
     }
 
     pub fn list(&self, installed_id: Option<&str>) -> Vec<TransferJob> {

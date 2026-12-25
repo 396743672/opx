@@ -2,23 +2,24 @@
 //!
 //! 从 service.rs 拆出，保持单文件 ≤300 行。所有渲染输入只读 job 冻结字段。
 
-use std::io::{Read, Seek, SeekFrom};
+use std::io::SeekFrom;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
 
 use super::backend::TransferBackend;
 use super::config::{new_id, now_rfc3339};
-use super::credential::{cred_error, CredentialStore};
+use super::restore_support::resolve_cred;
 use super::error::TransferError;
 use super::event_degrade::{emit_completed, CompletedPayload, ProgressPayload};
-use super::integrity::{sha256_file, verify_sidecar};
+use super::integrity::sha256_file;
 use super::model::{
-    CloudMeta, JobStatus, PackageKind, RemoteManifestSidecar, TransferJob, TransferRecord,
+    CloudMeta, JobStatus, PackageKind, RemoteManifestSidecar, Secret, TransferJob, TransferRecord,
     SIDECAR_SCHEMA_VERSION,
 };
 use super::policy::{backoff_delay, random_jitter};
-use super::service::{fullmachine_zip_path, snapshot_zip_path, JobHandle, TransferService};
+use super::service::{job_zip_path, TransferService};
 use crate::event::EventSinkExt;
 
 /// 跑一个 job：并发门 → 重试循环 → 终态落盘 + 事件 + 保留策略。
@@ -35,8 +36,8 @@ pub(crate) async fn run_job(
     let backend = match svc.inner.backends.get(&dest.kind) {
         Ok(b) => b,
         Err(e) => {
-            mark_finished(svc, job_id, JobStatus::Failed, Some(e.to_i18n_key()));
-            emit_done(svc, job_id, &dest.id, JobStatus::Failed, Some(e.to_i18n_key()));
+            mark_finished(svc, job_id, JobStatus::Failed, Some(e.to_i18n_key())).await;
+            emit_done(svc, job_id, &dest.id, JobStatus::Failed, Some(e.to_i18n_key())).await;
             return;
         }
     };
@@ -48,7 +49,7 @@ pub(crate) async fn run_job(
             break Err(TransferError::Cancelled);
         }
         match attempt_upload(svc, job_id, dest, backend.as_ref(), &cancel).await {
-            Ok(()) => break Ok(()),
+            Ok(cred) => break Ok(cred),
             Err(e) => {
                 if e == TransferError::Cancelled || !e.is_retryable() || attempt >= max_retries {
                     break Err(e);
@@ -65,8 +66,8 @@ pub(crate) async fn run_job(
     drop(permit);
 
     match result {
-        Ok(()) => {
-            mark_finished(svc, job_id, JobStatus::Succeeded, None);
+        Ok(cred) => {
+            mark_finished(svc, job_id, JobStatus::Succeeded, None).await;
             audit_transfer(svc, job_id, dest, "ok", "").await;
             let finished = svc
                 .inner
@@ -91,7 +92,7 @@ pub(crate) async fn run_job(
                 },
             );
             // 重复快照查 state 命中 Succeeded 跳过（§5.2）；保留策略删失败告警不回滚上传
-            if let Err(e) = backend.apply_retention(dest, dest.keep_count).await {
+            if let Err(e) = backend.apply_retention(dest, cred.as_ref(), dest.keep_count).await {
                 tracing::warn!(dest_id = %dest.id, error = %e.detail(), "远端保留策略失败（上传已成功）");
             }
         }
@@ -104,9 +105,9 @@ pub(crate) async fn run_job(
             let code = e.to_i18n_key();
             let err_detail = e.detail();
             tracing::warn!(job_id = %job_id, dest_id = %dest.id, error = %err_detail, "传输失败");
-            mark_finished(svc, job_id, status, Some(code.clone()));
+            mark_finished(svc, job_id, status, Some(code.clone())).await;
             audit_transfer(svc, job_id, dest, "fail", &err_detail).await;
-            emit_done(svc, job_id, &dest.id, status, Some(code));
+            emit_done(svc, job_id, &dest.id, status, Some(code)).await;
         }
     }
 }
@@ -118,41 +119,38 @@ async fn attempt_upload(
     dest: &super::model::Destination,
     backend: &dyn TransferBackend,
     cancel: &CancellationToken,
-) -> Result<(), TransferError> {
-    let job = svc
-        .inner
-        .state
-        .lock()
-        .await
-        .get(job_id)
-        .cloned()
-        .ok_or_else(|| TransferError::JobNotFound(job_id.to_string()))?;
-    let local = match job.package_kind {
-        PackageKind::Instance => snapshot_zip_path(&job.installed_id, &job.snapshot_id),
-        PackageKind::FullMachine => fullmachine_zip_path(&job.snapshot_id),
-    };
+) -> Result<Option<Secret>, TransferError> {
+    let mut job = svc.get_job(job_id).await?;
+    let cred = resolve_cred(svc, dest)?;
+    let local = job_zip_path(&job);
     if !local.exists() {
         return Err(TransferError::SnapshotNotFound(job.snapshot_id.clone()));
     }
 
     // 1. hashing
     emit_phase(svc, job_id, &dest.id, &job.snapshot_id, "hashing", 0, job.bytes_total);
-    let (hash, total) = sha256_file(&local)?;
+    let path = local.clone();
+    let (hash, total) = tokio::task::spawn_blocking(move || sha256_file(&path))
+        .await.map_err(|e| TransferError::Io(format!("hash worker: {e}")))??;
+    if job.sha256.as_ref().is_some_and(|expected| !expected.eq_ignore_ascii_case(&hash)) {
+        return Err(TransferError::IntegrityMismatch { dest_id: dest.id.clone(), snapshot_id: job.snapshot_id });
+    }
+    job.bytes_total = total;
     {
-        let mut st = svc.inner.state.lock().await;
+        let mut st = svc.inner.state.clone().lock_owned().await;
         if let Some(j) = st.get_mut(job_id) {
             j.sha256 = Some(hash.clone());
             j.bytes_total = total;
         }
-        st.persist()?;
+        persist_state(st, None).await?;
     }
 
     // 2. connecting + 续传点对齐
     emit_phase(svc, job_id, &dest.id, &job.snapshot_id, "connecting", 0, total);
-    let remote = backend.remote_size(dest, &job).await?;
+    let remote = backend.remote_size(dest, cred.as_ref(), &job).await?;
     let resumed = match remote {
-        Some(remote_n) => remote_n.min(job.bytes_sent),
-        None => 0,
+        Some(n) if n == job.bytes_sent && n <= total => n,
+        _ => 0,
     };
     if remote.is_some_and(|r| r != resumed) {
         tracing::warn!(
@@ -164,15 +162,10 @@ async fn attempt_upload(
     }
 
     // 3. 分片上传
-    let cred = svc
-        .inner
-        .credentials
-        .get(&dest.id)
-        .map_err(|e| cred_error(&dest.id, e))?;
     let chunk_size = svc.inner.policy.read().unwrap().chunk_size;
-    let mut file = std::fs::File::open(&local)
+    let mut file = tokio::fs::File::open(&local).await
         .map_err(|e| TransferError::Io(format!("open local zip: {e}")))?;
-    file.seek(SeekFrom::Start(resumed))
+    file.seek(SeekFrom::Start(resumed)).await
         .map_err(|e| TransferError::Io(format!("seek local: {e}")))?;
     let mut buf = vec![0u8; chunk_size];
     let mut offset = resumed;
@@ -181,7 +174,7 @@ async fn attempt_upload(
             return Err(TransferError::Cancelled);
         }
         let n = file
-            .read(&mut buf)
+            .read(&mut buf).await
             .map_err(|e| TransferError::Io(format!("read local: {e}")))?;
         if n == 0 {
             break;
@@ -189,15 +182,18 @@ async fn attempt_upload(
         let written = backend
             .upload_chunk(dest, cred.as_ref(), &job, offset, &buf[..n], cancel)
             .await?;
+        if written == 0 || written > total.saturating_sub(offset) {
+            return Err(TransferError::Io("invalid upload offset".into()));
+        }
         offset += written;
         // 每片成功后原子写 offset（含 bytes_sent）
         {
-            let mut st = svc.inner.state.lock().await;
+            let mut st = svc.inner.state.clone().lock_owned().await;
             if let Some(j) = st.get_mut(job_id) {
                 j.bytes_sent = offset;
                 j.status = JobStatus::Running;
             }
-            st.persist()?;
+            persist_state(st, None).await?;
         }
         let percent = if total == 0 { 100 } else { (offset * 100 / total) as u8 };
         emit_progress(
@@ -217,6 +213,10 @@ async fn attempt_upload(
         }
     }
 
+    if cancel.is_cancelled() { return Err(TransferError::Cancelled); }
+    if offset != total {
+        return Err(TransferError::Io("snapshot length changed during upload".into()));
+    }
     // 4. verifying：finalize（.part → .zip + sidecar）
     emit_phase(
         svc,
@@ -255,12 +255,9 @@ async fn attempt_upload(
         snapshot,
         cloud,
     };
-    backend.finalize(dest, &job, &hash, &manifest).await?;
+    backend.finalize(dest, cred.as_ref(), &job, &hash, &manifest).await?;
 
-    // 5. 复核 sidecar 内容（明文 hex，非敏感）
-    verify_sidecar(format!("{hash}\n").as_bytes(), &hash)?;
-
-    // 6. done
+    // 远端校验由后端在提交前完成，不再把本地 hash 与自身比较。
     emit_phase(
         svc,
         job_id,
@@ -270,7 +267,7 @@ async fn attempt_upload(
         total,
         total,
     );
-    Ok(())
+    Ok(cred)
 }
 
 /// 上传终态写入操作记录（审计日志）：target = `软件名 版本 → 目的地名`，
@@ -315,20 +312,25 @@ async fn audit_transfer(
     );
 }
 
-fn mark_finished(
+/// 分片检查点和终态串行写盘；fsync 和历史记录 IO 不占用异步工作线程。
+async fn persist_state(
+    st: tokio::sync::OwnedMutexGuard<super::state::TransferState>,
+    history: Option<TransferRecord>,
+) -> Result<(), TransferError> {
+    tokio::task::spawn_blocking(move || {
+        st.persist()?;
+        if let Some(rec) = history { st.append_history(&rec)?; }
+        Ok(())
+    }).await.map_err(|e| TransferError::Io(format!("persist worker: {e}")))?
+}
+
+async fn mark_finished(
     svc: &TransferService,
     job_id: &str,
     status: JobStatus,
     error_code: Option<String>,
 ) {
-    let mut st = match svc.inner.state.try_lock() {
-        Ok(s) => s,
-        Err(_) => {
-            // 正被其他状态变更持有：终态与历史会丢，至少留下可排查日志
-            tracing::warn!(job_id = %job_id, "终态写入跳过：state 正被占用");
-            return;
-        }
-    };
+    let mut st = svc.inner.state.clone().lock_owned().await;
     if let Some(job) = st.get_mut(job_id) {
         job.status = status;
         job.error_code = error_code;
@@ -345,15 +347,14 @@ fn mark_finished(
             created_at: job.created_at.clone(),
             finished_at: job.finished_at.clone(),
         };
-        if let Err(e) = st.append_history(&rec) {
-            tracing::warn!(job_id = %job_id, error = %e.detail(), "写入传输历史失败");
+        if let Err(e) = persist_state(st, Some(rec)).await {
+            tracing::error!(job_id, error = %e.detail(), "传输终态或历史写入失败");
         }
+    } else {
+        drop(st);
+        tracing::error!(job_id, "找不到已完成的传输任务");
     }
-    let _ = st.persist();
-    let handles = svc.inner.handles.try_lock();
-    if let Ok(mut h) = handles {
-        h.remove(job_id);
-    }
+    svc.inner.handles.lock().await.remove(job_id);
 }
 
 fn emit_phase(
@@ -393,7 +394,7 @@ fn emit_progress(
     );
 }
 
-fn emit_done(
+async fn emit_done(
     svc: &TransferService,
     job_id: &str,
     dest_id: &str,
@@ -411,9 +412,10 @@ fn emit_done(
     let snap = svc
         .inner
         .state
-        .try_lock()
-        .ok()
-        .and_then(|st| st.get(job_id).map(|j| j.snapshot_id.clone()))
+        .lock()
+        .await
+        .get(job_id)
+        .map(|j| j.snapshot_id.clone())
         .unwrap_or_default();
     emit_completed(
         svc.inner.sink.as_ref(),
@@ -425,12 +427,6 @@ fn emit_done(
             error_code,
         },
     );
-}
-
-// JobHandle 导入仅为类型可达性（runner 通过 handles 注册表操作取消令牌）
-#[allow(dead_code)]
-fn _handle_ref(h: &JobHandle) -> &CancellationToken {
-    &h.cancel
 }
 
 /// 为整机 job 构造 sidecar 用的 `SnapshotMeta`（§5.1）：优先读整机 manifest，

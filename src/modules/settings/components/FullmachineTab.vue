@@ -13,6 +13,8 @@ import { formatBytes } from '@/utils/format'
 import { i18n } from '@/utils/i18n'
 import { confirmAsync } from '@/composables/useConfirm'
 import { toast } from '@/composables/useToast'
+import { onDataRefresh } from '@/composables/useDataRefresh'
+import { useSettingsStore } from '@/stores/settings'
 import { showFullmachineRefill } from '@/composables/fullmachineRefill'
 import {
   createFullMachineSnapshot, deleteFullMachineSnapshot, downloadAndRestoreFullMachine,
@@ -29,6 +31,7 @@ import type {
 } from '@/models/backupTransfer'
 
 const { t } = useI18n()
+const settingsStore = useSettingsStore()
 const route = useRoute()
 const router = useRouter()
 /** 跨 tab 引导：SettingsPage provide 的 setTab；脱离父级时降级 router.push */
@@ -391,6 +394,7 @@ async function restoreFullMachine() {
   fmBegin('restoring', snapshotId, fmRestoreDestId.value)
   fmLastAction.value = 'restore'
   try {
+    await settingsStore.beginRestore()
     // 横幅唯一数据源 = 命令返回；completed 事件仅终态信号，不携带 needs_refill/token/增量。
     let res: FullMachineRestoreResult
     try {
@@ -411,12 +415,18 @@ async function restoreFullMachine() {
       if (!confirmed) return
       res = await downloadAndRestoreFullMachine(fmRestoreDestId.value, fmRestoreRemoteKey.value, true)
     }
+    try {
+      await settingsStore.reloadAfterRestore()
+    } catch (e) {
+      toast(String(e), 'err')
+    }
     showFullmachineRefill(res)
     fmProgress.value = { phase: 'done', bytes_done: 0, bytes_total: 0, percent: 100, snapshot_id: res.snapshot_id }
     fmCompleted.value = { status: 'Succeeded', operation: 'Restore', snapshot_id: res.snapshot_id }
   } catch (e) {
     fmFail(String(e))
   } finally {
+    settingsStore.endRestore()
     fmEnd()
   }
 }
@@ -467,6 +477,14 @@ async function saveFullMachineSchedule() {
 async function loadDestinations() {
   try { destinations.value = await listDestinations() } catch { destinations.value = [] }
 }
+
+onDataRefresh(async () => {
+  fmRestoreDestId.value = ''
+  fmRestoreRemoteKey.value = ''
+  fmRemoteEntries.value = []
+  fmUploadDestIds.value = []
+  await Promise.all([loadDestinations(), loadFullMachineSchedule(), loadFullMachineSnapshots()])
+})
 
 onMounted(async () => {
   await loadDestinations()

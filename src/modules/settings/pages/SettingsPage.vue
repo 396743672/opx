@@ -657,6 +657,7 @@ import CategoryTabs, { type CategoryTab } from '@/modules/software-manager/compo
 import IntegerSettingInput from '../components/IntegerSettingInput.vue'
 import BackupSyncTab from '../components/BackupSyncTab.vue'
 import BackupDestinationsTab from '../components/BackupDestinationsTab.vue'
+import { onDataRefresh } from '@/composables/useDataRefresh'
 import FullmachineTab from '../components/FullmachineTab.vue'
 import FullmachineRefillBanner from '../components/FullmachineRefillBanner.vue'
 import { validInteger, validIntegerChanges, webPortFor, type IntegerInputs } from '../integerSettings'
@@ -688,9 +689,15 @@ function refreshBackupTabData(tab: string) {
   if (tab === 'backupSync') void bsTabRef.value?.refreshDestinations()
 }
 
+// KeepAlive 返回时 setup 不会重跑；显式深链优先，普通返回保留原 tab 和任务进度。
+watch(() => [route.path, route.query.tab] as const, ([path, tab]) => {
+  if (path !== '/settings' || tab == null) return
+  activeTab.value = TAB_KEYS.includes(tab as (typeof TAB_KEYS)[number]) ? String(tab) : 'general'
+})
+
 watch(activeTab, (tab) => {
-  // replace：切 Tab 不该污染浏览器历史
-  router.replace({ query: { ...route.query, tab } })
+  if (route.path !== '/settings') return
+  if (route.query.tab !== tab) void router.replace({ query: { ...route.query, tab } })
   refreshBackupTabData(tab)
 })
 
@@ -911,6 +918,15 @@ onMounted(async () => {
   } catch {
     autostartValue.value = false
   }
+  await refreshAccess()
+  // 端口冲突等启动失败 → 后端 emit web-server-error，横幅显示（D6 明确报错）
+  unlistenServerError = await listen<string>('web-server-error', (e) => {
+    webServerErrorMsg.value = e.payload ?? ''
+  })
+  await loadLocalAddresses()
+})
+
+async function refreshAccess() {
   // token / 扫码 URL 两端都加载：HTTP 入口已放行（受 Bearer 保护），
   // Web 页展示的 token 就是当前会话持有的那一个，不扩大权限面。
   try {
@@ -919,12 +935,9 @@ onMounted(async () => {
     webToken.value = ''
   }
   await loadAccessUrls()
-  // 端口冲突等启动失败 → 后端 emit web-server-error，横幅显示（D6 明确报错）
-  unlistenServerError = await listen<string>('web-server-error', (e) => {
-    webServerErrorMsg.value = e.payload ?? ''
-  })
-  await loadLocalAddresses()
-})
+}
+
+onDataRefresh(refreshAccess)
 
 onUnmounted(() => {
   unlistenServerError?.()
@@ -973,10 +986,16 @@ async function disableLock() {
 }
 
 
+let saveTimer: ReturnType<typeof setTimeout> | undefined
+let hydrating = false
+watch(() => settingsStore.restoring, () => clearTimeout(saveTimer), { flush: 'sync' })
+onUnmounted(() => clearTimeout(saveTimer))
 watch(
   () => settingsStore.settings,
   (s) => {
+    clearTimeout(saveTimer)
     if (s) {
+      hydrating = true
       themeValue.value = (s.theme as ThemeMode) || 'auto'
       languageValue.value = (s.language as Language) || 'zh-CN'
       closeActionValue.value = s.close_window_action
@@ -1015,31 +1034,31 @@ watch(
       webEnabledValue.value = s.web_enabled ?? false
       webLanAccessValue.value = s.web_lan_access ?? false
       serviceBindValue.value = s.service_bind_address ?? ''
+      void nextTick(() => { hydrating = false })
     }
   },
-  { immediate: true }
+  { immediate: true, flush: 'sync' }
 )
 
 watch(languageValue, (lang) => {
-  settingsStore.setLanguage(lang)
+  if (!hydrating) void settingsStore.setLanguage(lang)
 })
 
 watch(themeValue, (mode) => {
-  settingsStore.setTheme(mode)
+  if (!hydrating) void settingsStore.setTheme(mode)
 })
-
-let saveTimer: ReturnType<typeof setTimeout> | undefined
 
 watch(
   [closeActionValue, askOnCloseValue, githubProxyValue, proxyValue, autoCheckUpdateValue, acmeStagingValue, integerInputs, monitorCollectIntervalValue, monitorAnimationModeValue, monitorChartFpsValue, monitorHistoryWindowValue, monitorBackgroundIntervalValue, monitorReduceWhenHiddenValue, webhookUrlValue, webhookFormatValue, webhookSecretValue, smtpEnabledValue, smtpHostValue, smtpUserValue, smtpPassValue, smtpToValue, ddnsEnabledValue, ddnsProviderValue, ddnsCloudflareTokenValue, ddnsAliyunKeyValue, ddnsAliyunSecretValue, ddnsDnspodIdValue, ddnsDnspodKeyValue, ddnsHuaweiKeyValue, ddnsHuaweiSecretValue, ddnsDomainsText, ddnsIpv6Value, webEnabledValue, webLanAccessValue, serviceBindValue],
   () => {
+    if (hydrating || settingsStore.restoring) return
     clearTimeout(saveTimer)
     saveTimer = setTimeout(save, 400)
   }
 )
 
 async function save() {
-  if (!settingsStore.settings) return
+  if (!settingsStore.settings || settingsStore.restoring) return
   settingsStore.settings.close_window_action = closeActionValue.value
   settingsStore.settings.ask_on_close = askOnCloseValue.value
   settingsStore.settings.github_proxy_url = githubProxyValue.value

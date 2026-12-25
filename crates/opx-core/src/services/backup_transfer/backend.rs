@@ -22,7 +22,7 @@ pub trait TransferBackend: Send + Sync {
     fn kind(&self) -> &'static str;
 
     /// 连通性测试（带 15s 超时，由调用方保证）。
-    async fn test(&self, dest: &Destination) -> Result<TestResult, TransferError>;
+    async fn test(&self, dest: &Destination, cred: Option<&Secret>) -> Result<TestResult, TransferError>;
 
     /// 上传单个分片；offset > 0 表示续传。返回本次已写字节数。
     async fn upload_chunk(
@@ -39,6 +39,7 @@ pub trait TransferBackend: Send + Sync {
     async fn remote_size(
         &self,
         dest: &Destination,
+        cred: Option<&Secret>,
         job: &TransferJob,
     ) -> Result<Option<u64>, TransferError>;
 
@@ -47,13 +48,14 @@ pub trait TransferBackend: Send + Sync {
     async fn finalize(
         &self,
         dest: &Destination,
+        cred: Option<&Secret>,
         job: &TransferJob,
         sha256_hex: &str,
         manifest: &RemoteManifestSidecar,
     ) -> Result<(), TransferError>;
 
     /// 保留策略：按 keep 滚动删除旧远端 zip + sidecar。
-    async fn apply_retention(&self, dest: &Destination, keep: usize) -> Result<(), TransferError>;
+    async fn apply_retention(&self, dest: &Destination, cred: Option<&Secret>, keep: usize) -> Result<(), TransferError>;
 
     /// 列出远端备份：递归扫描 dest.remote_base 下所有 `<snapshot_id>.zip`，
     /// 按 snapshot_id 倒序；目录不存在返回空列表（非错误）。
@@ -151,13 +153,13 @@ mod tests {
     #[async_trait]
     impl TransferBackend for Fake {
         fn kind(&self) -> &'static str { "local_dir" }
-        async fn test(&self, _d: &Destination) -> Result<TestResult, TransferError> {
+        async fn test(&self, _d: &Destination, _cred: Option<&Secret>) -> Result<TestResult, TransferError> {
             Ok(TestResult { ok: true, latency_ms: 1, error_code: None })
         }
         async fn upload_chunk(&self, _d: &Destination, _c: Option<&Secret>, _j: &TransferJob, _o: u64, chunk: &[u8], _x: &CancellationToken) -> Result<u64, TransferError> { Ok(chunk.len() as u64) }
-        async fn remote_size(&self, _d: &Destination, _j: &TransferJob) -> Result<Option<u64>, TransferError> { Ok(None) }
-        async fn finalize(&self, _d: &Destination, _j: &TransferJob, _s: &str, _m: &RemoteManifestSidecar) -> Result<(), TransferError> { Ok(()) }
-        async fn apply_retention(&self, _d: &Destination, _k: usize) -> Result<(), TransferError> { Ok(()) }
+        async fn remote_size(&self, _d: &Destination, _cred: Option<&Secret>, _j: &TransferJob) -> Result<Option<u64>, TransferError> { Ok(None) }
+        async fn finalize(&self, _d: &Destination, _cred: Option<&Secret>, _j: &TransferJob, _s: &str, _m: &RemoteManifestSidecar) -> Result<(), TransferError> { Ok(()) }
+        async fn apply_retention(&self, _d: &Destination, _cred: Option<&Secret>, _k: usize) -> Result<(), TransferError> { Ok(()) }
         async fn list_remote(&self, _d: &Destination, _c: Option<&Secret>) -> Result<Vec<RemoteBackupEntry>, TransferError> { Ok(vec![]) }
         async fn download_remote(&self, _d: &Destination, _c: Option<&Secret>, _e: &RemoteBackupEntry, _p: &Path, _x: &CancellationToken) -> Result<DownloadedFile, TransferError> { Err(TransferError::RemoteNotFound("fake".into())) }
     }

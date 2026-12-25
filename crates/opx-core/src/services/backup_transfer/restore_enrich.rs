@@ -218,7 +218,7 @@ mod tests {
         fn kind(&self) -> &'static str {
             "local_dir"
         }
-        async fn test(&self, _d: &Destination) -> Result<TestResult, TransferError> {
+        async fn test(&self, _d: &Destination, _cred: Option<&Secret>) -> Result<TestResult, TransferError> {
             Ok(TestResult { ok: true, latency_ms: 0, error_code: None })
         }
         async fn upload_chunk(
@@ -235,6 +235,7 @@ mod tests {
         async fn remote_size(
             &self,
             _d: &Destination,
+            _cred: Option<&Secret>,
             _j: &TransferJob,
         ) -> Result<Option<u64>, TransferError> {
             Ok(None)
@@ -242,13 +243,14 @@ mod tests {
         async fn finalize(
             &self,
             _d: &Destination,
+            _cred: Option<&Secret>,
             _j: &TransferJob,
             _s: &str,
             _m: &RemoteManifestSidecar,
         ) -> Result<(), TransferError> {
             Ok(())
         }
-        async fn apply_retention(&self, _d: &Destination, _k: usize) -> Result<(), TransferError> {
+        async fn apply_retention(&self, _d: &Destination, _cred: Option<&Secret>, _k: usize) -> Result<(), TransferError> {
             Ok(())
         }
         async fn list_remote(

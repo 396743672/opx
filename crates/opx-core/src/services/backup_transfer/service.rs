@@ -45,6 +45,14 @@ pub fn fullmachine_zip_path(snapshot_id: &str) -> PathBuf {
         .join(format!("{snapshot_id}.zip"))
 }
 
+/// 所有后端都按包类型取同一个本地源，避免整机任务误读实例备份目录。
+pub(crate) fn job_zip_path(job: &TransferJob) -> PathBuf {
+    match job.package_kind {
+        PackageKind::Instance => snapshot_zip_path(&job.installed_id, &job.snapshot_id),
+        PackageKind::FullMachine => fullmachine_zip_path(&job.snapshot_id),
+    }
+}
+
 pub(crate) struct JobHandle {
     pub(crate) cancel: CancellationToken,
 }
@@ -76,7 +84,7 @@ impl TransferService {
         let credentials = Arc::new(ResolvingCredentialStore::new(sink.clone()));
         let mut backends = BackendRegistry::new();
         backends.register(Arc::new(super::backends::local_dir::LocalDirBackend));
-        backends.register(Arc::new(super::backends::webdav::WebdavBackend));
+        backends.register(Arc::new(super::backends::webdav::WebdavBackend::with_sink(sink.clone())));
         backends.register(Arc::new(super::backends::sftp::SftpBackend));
         backends.register(Arc::new(super::backends::ftps::FtpsBackend::new()));
         // 百度网盘后端直接持有凭据库句柄（OAuth token 刷新后写回）
@@ -172,7 +180,8 @@ impl TransferService {
             .cloned()
             .ok_or_else(|| TransferError::NoDestination)?;
         let backend = self.inner.backends.get(&dest.kind)?;
-        tokio::time::timeout(std::time::Duration::from_secs(15), backend.test(&dest))
+        let cred = super::restore_support::resolve_cred(self, &dest)?;
+        tokio::time::timeout(std::time::Duration::from_secs(15), backend.test(&dest, cred.as_ref()))
             .await
             .map_err(|_| TransferError::Timeout)?
     }

@@ -1602,7 +1602,7 @@ export default {
   fullmachinePhaseLanding: '写入本机',
   fullmachinePhaseDone: '完成',
   fullmachineScheduleTitle: '定时整机基线',
-  fullmachineScheduleDesc: '按间隔自动生成整机基线，手动为主、定时可选',
+  fullmachineScheduleDesc: '按间隔自动生成整机基线。托管软件运行时推迟备份，不会自动停服。',
   fullmachineScheduleEnabled: '启用定时整机基线',
   fullmachineScheduleInterval: '生成间隔（小时）',
   // IA 修复（03-ia-fix-spec §5.1）：目的地标签区分 / 空态引导 / 脱敏 chip / 定时保存提示
@@ -1620,7 +1620,7 @@ export default {
   fullmachineDeleted: '整机基线已删除',
   fullmachineUploadCleaned: '上传完成，本地基线已清理',
   fullmachineUploadProgress: '上传进度',
-  fullmachineInUse: '该基线正在上传，暂不能删除',
+  fullmachineInUse: '整机备份、还原或上传正在进行，请稍后重试',
   fullmachineSoftwareRunningConfirm: '以下托管软件仍在运行：{names}。创建前需要先停止它们，确定继续吗？',
   fullmachineStopAndCreate: '停止并创建',
   // 错误码（error.rs i18n_name）

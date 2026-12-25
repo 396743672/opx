@@ -100,21 +100,28 @@ pub async fn create_fullmachine_snapshot(
     include_logs: Option<bool>,
     stop_running: Option<bool>,
 ) -> Result<FullMachineSnapshotMeta, String> {
-    let running = running_alive_software(&ctx.software.get_installed());
-    if !running.is_empty() && stop_running != Some(true) {
-        let names = running.iter().map(|s| s.name.clone()).collect();
-        return Err(FullMachineError::SoftwareRunning(names).to_i18n_key());
-    }
-    if stop_running == Some(true) {
-        err(stop_running_software(ctx.software.as_ref(), &ctx.sink, &running))?;
-    }
-    err(pack::create_snapshot(
-        ctx.sink.as_ref(),
-        opx_version(),
-        name,
-        note,
-        include_logs.unwrap_or(false),
-    ))
+    let ctx = ctx.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let _guard = err(opx_core::services::fullmachine::try_acquire("create"))?;
+        let running = running_alive_software(&ctx.software.get_installed());
+        if !running.is_empty() && stop_running != Some(true) {
+            let names = running.iter().map(|s| s.name.clone()).collect();
+            return Err(FullMachineError::SoftwareRunning(names).to_i18n_key());
+        }
+        if stop_running == Some(true) {
+            err(stop_running_software(ctx.software.as_ref(), &ctx.sink, &running))?;
+        }
+        err(pack::create_snapshot(
+            ctx.sink.as_ref(),
+            opx_version(),
+            name,
+            note,
+            include_logs.unwrap_or(false),
+            None,
+        ))
+    })
+    .await
+    .map_err(|e| FullMachineError::PackFailed(format!("pack worker: {e}")).to_i18n_key())?
 }
 
 #[cfg(test)]
@@ -227,7 +234,7 @@ mod tests {
             || unreachable!("token 失败后不应执行 reload"),
         )
         .expect_err("token 重生失败必须返回命令级错误");
-        assert!(key.starts_with("i18n:"), "实际错误串: {key}");
+        assert!(matches!(key, FullMachineError::Io(_)));
     }
 }
 
@@ -270,12 +277,12 @@ fn finalize_restore(
     mut result: FullMachineRestoreResult,
     regen_token: impl FnOnce() -> std::io::Result<String>,
     reload_all: impl FnOnce(),
-) -> Result<FullMachineRestoreResult, String> {
+) -> Result<FullMachineRestoreResult, FullMachineError> {
     match regen_token() {
         Ok(_) => result.web_token_regenerated = true,
         Err(e) => {
             tracing::error!(error = %e, "整机还原后 web token 重生失败");
-            return Err(FullMachineError::Io(format!("web token regen: {e}")).to_i18n_key());
+            return Err(FullMachineError::Io(format!("web token regen: {e}")));
         }
     }
     reload_all();
@@ -327,18 +334,16 @@ pub async fn download_and_restore_fullmachine(
     }
     // 省略视为 false：默认不覆盖运行时配置，只有弹窗确认后才放行。
     let allow_runtime_config = allow_runtime_config.unwrap_or(false);
-    let result = err(restore::download_and_restore(
+    let ctx = ctx.inner().clone();
+    // 先完成 token 和 manager 重载，再由 core 提交配置缓存、发唯一终态事件。
+    err(restore::download_and_restore(
         &svc,
         &dest_id,
         &remote_key,
         opx_version(),
         allow_runtime_config,
-    )
-    .await)?;
-
-    // core 落地成功 → token 重生（写文件走 write_file_restricted，单一事实源）
-    // → 重建各 manager 内存快照（否则前端刷新事件拉到的还是 new() 时的旧空列表）。
-    finalize_restore(result, opx_http::token::load_or_generate, || reload_all_managers(&ctx))
+        move |result| finalize_restore(result, opx_http::token::load_or_generate, || reload_all_managers(&ctx)),
+    ).await)
 }
 
 /// 读取整机定时配置（缺省 = enabled:false）。
